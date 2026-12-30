@@ -130,6 +130,20 @@ class Preview(unittest.TestCase):
         with patch.dict(server._UPLOADS,{"local":{"kind":"video","remote":False}}):
             self.assertEqual(self.request("/api/extract",{"video_upload_id":"local"},True,True)[0],400)
 
+    def test_remote_results(self):
+        uid="d"*12
+        fixture={"video":"sample/clip.mp4","keyframes":[{"frame_path":"sample/frames/one.jpg"}]}
+        job={"remote":True,"result":fixture,"status":"done"}
+        with tempfile.TemporaryDirectory() as d, patch.object(server,"RUNS_DIR",Path(d)), patch.dict(server._JOBS,{uid:job}):
+            folder=Path(d)/uid
+            folder.mkdir()
+            (folder/"timeline.json").write_text(json.dumps(fixture),encoding="utf-8")
+            for tail in ("","/download/timeline.json"):
+                code,_,data=self.request("/api/jobs/"+uid+tail,remote=True,auth=True)
+                self.assertEqual(code,200)
+                self.assertTrue(b"sample/" not in data and b"one.jpg" in data)
+            self.assertEqual(fixture["video"],"sample/clip.mp4")
+
     def test_links(self):
         self.assertEqual(video.normalize_video_url("分享 bv1JE411F741。"),"https://www.bilibili.com/video/BV1JE411F741")
         self.assertEqual(video.normalize_video_url("分享 https://b23.tv/abc。"),"https://b23.tv/abc")

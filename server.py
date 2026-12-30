@@ -451,6 +451,16 @@ class AccessGate:
             return bool(session and self.sessions.get(session.value, 0) > time.monotonic())
 
 
+def _remote_result(value):
+    """远端只需要文件名和同源资源地址，不应带出本机目录。"""
+    if isinstance(value, dict):
+        return {k: Path(v).name if k in ("video", "frame_path") and isinstance(v, str)
+                else _remote_result(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_remote_result(item) for item in value]
+    return value
+
+
 class VideoIntelHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     timeout = 60
@@ -577,6 +587,8 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def _send_json(self, payload: dict[str, Any], status: int = 200) -> None:
+        if getattr(self, "remote", False):
+            payload = _remote_result(payload)
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self._send_bytes(raw, "application/json; charset=utf-8", status=status)
 
@@ -825,8 +837,11 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": False, "error": "文件不存在"}, status=404)
                 return
             mime = "text/markdown; charset=utf-8" if fname.endswith(".md") else "application/json; charset=utf-8"
+            body = target.read_bytes()
+            if self.remote and fname == "timeline.json":
+                body = json.dumps(_remote_result(json.loads(body)), ensure_ascii=False).encode("utf-8")
             self._send_bytes(
-                target.read_bytes(),
+                body,
                 mime,
                 status=200,
                 extra_headers={"Content-Disposition": f'attachment; filename="{fname}"'},

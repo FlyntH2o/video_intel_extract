@@ -112,7 +112,7 @@ def mask_api_key(key: str) -> str:
     raw = str(key or "").strip()
     if not raw:
         return ""
-    if len(raw) <= 6:
+    if len(raw) <= 10:
         return "***"
     prefix = raw[:3]
     suffix = raw[-4:]
@@ -178,6 +178,8 @@ def _norm_base_url(url: str) -> str:
     parsed = urlparse(raw)
     if parsed.scheme and parsed.netloc:
         path = parsed.path.rstrip("/")
+        if parsed.username is not None or parsed.query or parsed.fragment:
+            return ""
         return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}{path}"
     return raw.rstrip("/").lower()
 
@@ -259,7 +261,7 @@ def sanitize_pool_for_api(cfg: dict[str, Any], cooldown_map: dict[str, float] | 
                 "id": n["id"],
                 "name": n["name"],
                 "provider": n["provider"],
-                "base_url": n["base_url"],
+                "base_url": _norm_base_url(n["base_url"]),
                 "model": n["model"],
                 "capabilities": list(n.get("capabilities") or ["text"]),
                 "thinking_mode": n.get("thinking_mode", "off"),
@@ -403,11 +405,7 @@ class ApiPoolClient:
         try:
             data = self._http_post_json(endpoint, api_key, payload, timeout=timeout)
         except HTTPError as exc:
-            err_body = ""
-            try:
-                err_body = exc.read().decode("utf-8", errors="ignore").lower()
-            except Exception:
-                pass
+            exc.close()
             if exc.code in (400, 422) and extra:
                 # 自动剥离不被支持的思考模式参数并记住该节点
                 with self._lock:
@@ -415,7 +413,6 @@ class ApiPoolClient:
                 clean_payload = {k: v for k, v in payload.items() if k not in extra}
                 data = self._http_post_json(endpoint, api_key, clean_payload, timeout=timeout)
             else:
-                setattr(exc, "_vie_err_body", err_body[:200])
                 raise
 
         choices = data.get("choices") or []
