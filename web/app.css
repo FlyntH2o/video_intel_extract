@@ -1897,3 +1897,42 @@ html[data-capsule-theme="proglow"] .vie-group {
     background:var(--vie-surface);backdrop-filter:none;
   }
 }
+
+/* 视频库与批量任务 */
+#videoUrlInput {resize:none; line-height:22px; padding:8px 64px 8px 38px; min-width:0}
+#pasteVideo {display:block;position:absolute;right:6px;border:0;border-radius:20px;padding:6px 10px;background:var(--vie-step-4);color:var(--vie-ink);cursor:pointer}
+#library {width:min(660px,94vw);max-height:85dvh;background:var(--vie-sheet);color:var(--vie-ink);padding:18px;border:1px solid var(--vie-rim);border-radius:20px;box-shadow:var(--vie-shadow);overflow-wrap:anywhere}
+#library::backdrop {background:rgb(0 0 0 / .44)}
+[data-capsule-theme=proglow] #library {border-color:rgba(var(--vie-glow-rgb),.55);box-shadow:var(--vie-shadow),0 0 36px rgba(var(--vie-glow-rgb),.18)}
+.lib-head,.lib-row {display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px}
+.lib-head {justify-content:space-between}
+#library label {display:inline-flex;align-items:center;gap:4px;min-height:36px;font-size:13px}
+#query {width:100%}
+#format {width:auto}
+#question {flex:1;min-width:120px}
+#preview,#answers {max-height:42dvh;overflow:auto;white-space:pre-wrap;background:var(--vie-inset);padding:14px;border-radius:12px;line-height:1.65}
+#estimate,#lib-ask p {font-size:13px;color:var(--vie-muted)}
+#hits .lib-row,#queueRows .lib-row {border-bottom:1px solid var(--vie-border);padding:6px 0;margin:0}
+.lib-link {text-align:left;color:inherit;background:transparent;border:0;cursor:pointer;flex:1;min-width:0;white-space:pre-line;font:inherit;overflow-wrap:anywhere;line-height:1.6;padding:8px}
+.lib-link:hover {background:var(--vie-hover)}
+#answers .lib-link {color:var(--vie-glow-text);background:var(--vie-glow-tonal-ink);padding:2px 6px;border-radius:8px}
+#completedToast {position:fixed;bottom:18px;right:16px;background:var(--vie-sheet);z-index:80;box-shadow:var(--vie-shadow)}
+#cueGroup {width:48px;color:var(--vie-ink);background:var(--vie-step-3);border:1px solid var(--vie-border);border-radius:10px;height:30px}
+#library mark,.vie-app mark {background:#ffe486;color:#292000;border-radius:3px}
+@container (max-width:535px) {
+  .vie-transcript .vie-sub-toolbar-left .vie-seg-ctrl button {padding:4px 1px;font-size:11px;min-width:36px;min-height:36px}
+  .vie-transcript .vie-sub-toolbar-left .vie-seg-ctrl {padding:0;gap:0}
+  .vie-transcript .vie-sub-toolbar-left,.vie-transcript .vie-sub-toolbar-right {gap:2px}
+  .vie-transcript .vie-sub-toolbar-right .vie-soft-btn {padding:3px;min-width:36px;min-height:36px}
+  .vie-transcript .vie-sub-toolbar-single {gap:2px}
+  #cueGroup {width:39px;font-size:11px;height:36px}
+  #subMoreBtn svg {display:none}
+}
+@media (max-width:760px) {
+  #library {padding:12px}
+  #library .vie-seg-ctrl button {padding:8px 6px;font-size:12px}
+  #openLibrary {padding:5px;font-size:12px}
+  #openSettingsBtn span {display:none}
+  #openSettingsBtn {padding:8px}
+  #videoUrlInput {padding-block:12px}
+}

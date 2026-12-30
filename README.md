@@ -6,7 +6,7 @@
 
 **本地优先、极度省词元的视频多模态省流工作台 —— 把长视频压成图文时间轴与精华热评**
 
-[![Version](https://img.shields.io/badge/Version-0.1.0--alpha.17-6366f1?style=flat-square)](#快速开始)
+[![Version](https://img.shields.io/badge/Version-0.1.0--alpha.18-6366f1?style=flat-square)](#快速开始)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-38bdf8?style=flat-square)](#快速开始)
 [![Mode](https://img.shields.io/badge/Local--First-Zero%20Telemetry-10b981?style=flat-square)](#隐私与安全)
 [![Suite](https://img.shields.io/badge/HaGemini%20Suite-HaTLDW-818cf8?style=flat-square)](#致谢与免责声明)
@@ -57,6 +57,13 @@
 </div>
 
 ---
+
+## 视频库与批量任务
+
+- 链接或 BV 号用 Shift+Enter 换行，回车提交。队列按顺序执行，可逐条取消。本次进程退出后队列不保留，已完成的时间轴仍可检索。
+- Ctrl+K 或 Cmd+K 搜标题、链接和画面要点。深搜包含字幕和评论。索引保存在 runs/search.sqlite3。点字幕命中可定位原帧，分组可选 1、3、5、10 条。
+- 处理队列面板内可勾选导出内容，历史多选可合并 Markdown 或 EPUB。EPUB 内嵌配图，文字格式只提供图片路径。词元量按 UTF-8 字节粗估。
+- 追问和主题高光仅在主动提交时向配置的文本节点发送问题及相关字幕、画面文字，最多取 16000 字符。记录保存在对应任务的 questions.json。系统通知须主动启用。
 
 ## 快速开始
 

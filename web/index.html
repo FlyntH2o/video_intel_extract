@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#17191e">
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="apple-touch-icon" href="/icon-192.png">
-  <title>视频多模态提取工作台 · 0.1.0-alpha.17</title>
+  <title>视频多模态提取工作台 · 0.1.0-alpha.18</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2032%2032%22%3E%3Crect%20width%3D%2232%22%20height%3D%2232%22%20rx%3D%228%22%20fill%3D%22%231d4ed8%22%2F%3E%3Crect%20x%3D%226%22%20y%3D%229%22%20width%3D%2220%22%20height%3D%2214%22%20rx%3D%223%22%20fill%3D%22none%22%20stroke%3D%22%23ffffff%22%20stroke-width%3D%222%22%2F%3E%3Cpath%20d%3D%22M13.5%2013l6%203-6%203z%22%20fill%3D%22%23ffffff%22%2F%3E%3C%2Fsvg%3E">
   <link rel="stylesheet" href="/app.css">
 </head>
@@ -23,7 +23,7 @@
         </span>
         <div class="vie-brand-text">
           <h1>视频多模态提取</h1>
-          <span class="vie-version-pill" id="versionBadge">0.1.0-alpha.17</span>
+          <span class="vie-version-pill" id="versionBadge">0.1.0-alpha.18</span>
         </div>
         <span class="vie-status-pill" id="healthPill" role="status">
           <span class="vie-status-dot" aria-hidden="true"></span>
@@ -48,6 +48,7 @@
           <button type="button" class="vie-swatch" data-glow="red" aria-label="红色辉光" title="红"></button>
         </div>
         <div class="vie-topbar-actions" role="group" aria-label="快捷配置入口">
+          <button type="button" class="vie-soft-btn vie-btn-compact" id="openLibrary" title="处理队列 · 搜索与历史 Ctrl+K · 导出 · 追问"><span><span class="vie-long-label">处理</span>队列</span><span id="queueCount"></span></button>
           <button type="button" class="vie-soft-btn vie-btn-compact" id="openPoolBtn">
             <span class="vie-pool-dot" id="poolStatusDot" aria-hidden="true"></span>
             <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -57,7 +58,7 @@
             <span>免费 API 池</span>
             <span class="vie-tabular" id="poolCountBadge">0</span>
           </button>
-          <button type="button" class="vie-soft-btn vie-btn-compact" id="openSettingsBtn" aria-controls="settingsModal" aria-expanded="false">
+          <button type="button" class="vie-soft-btn vie-btn-compact" id="openSettingsBtn" aria-label="设置" aria-controls="settingsModal" aria-expanded="false">
             <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"></path>
             </svg>
@@ -92,7 +93,7 @@
             <circle cx="11" cy="11" r="7"></circle>
             <path d="M21 21l-4.35-4.35"></path>
           </svg>
-          <input type="text" id="videoUrlInput" aria-label="视频链接或 BV 号" autocapitalize="off" spellcheck="false" class="vie-hero-input" placeholder="粘贴 B 站链接 / BV 号 / b23.tv / YouTube 链接">
+          <textarea rows="1" id="videoUrlInput" aria-label="视频链接或 BV 号" autocapitalize="off" spellcheck="false" class="vie-hero-input" placeholder="视频链接或 BV · Shift+Enter 换行"></textarea>
           <button type="button" class="vie-paste" id="pasteVideo">粘贴</button>
         </div>
 
@@ -346,6 +347,7 @@
               </div>
             </div>
             <div class="vie-sub-toolbar-right">
+              <select id="cueGroup" aria-label="每段字幕条数" title="每段字幕条数"><option>1</option><option>3</option><option>5</option><option>10</option></select>
               <button type="button" class="vie-soft-btn vie-btn-compact" id="copySubBtn" disabled aria-label="复制纯字幕"><span>复制</span></button>
               <div class="vie-sub-more-wrap">
                 <button type="button" class="vie-soft-btn vie-btn-compact" id="subMoreBtn" aria-haspopup="menu" aria-expanded="false" aria-controls="subMoreMenu" aria-label="更多字幕操作">
@@ -915,6 +917,44 @@
 
   <!-- 视口自适应单例悬浮 ? 气泡 -->
   <div class="vie-tooltip" id="vieTooltip" role="tooltip" hidden></div>
-  <script src="/app.js"></script>
+  <script defer src="/app.js"></script>
+  <dialog id="library" aria-label="视频工作台">
+    <div class="lib-head"><div class="vie-seg-ctrl">
+      <button data-panel="history">搜索与历史</button><button data-panel="queue">队列</button>
+      <button data-panel="export">导出</button><button data-panel="ask">追问</button>
+    </div><button class="vie-soft-btn" id="libClose" aria-label="关闭">×</button></div>
+    <p id="libError" role="status" hidden></p>
+    <section id="lib-history">
+      <input id="query" type="search" class="vie-input" placeholder="搜索标题、链接或画面要点" aria-label="搜索视频">
+      <div class="lib-row"><label><input id="deep" type="checkbox"> 深度搜索字幕和评论</label>
+      <button class="vie-soft-btn" id="combine" disabled>合并导出</button></div>
+      <div id="hits"></div><button id="newLink" class="vie-accent-btn" hidden>立即提取此链接</button>
+    </section>
+    <section id="lib-queue" hidden>
+      <label><input id="notify" type="checkbox"> 完成时发送系统通知</label>
+      <div id="queueRows"></div>
+    </section>
+    <section id="lib-export" hidden>
+      <div class="lib-row" id="fields">
+        <label><input type="checkbox" value="subs" checked> 字幕</label>
+        <label><input type="checkbox" value="screen" checked> 画面增量</label>
+        <label><input type="checkbox" value="vision" checked> 视觉描述</label>
+        <label><input type="checkbox" value="comments"> 热评树</label>
+        <label><input type="checkbox" value="image"> 关键帧配图</label>
+      </div>
+      <pre id="preview"></pre><p id="estimate"></p>
+      <div class="lib-row"><select id="format" class="vie-input" aria-label="导出格式">
+      <option value="md">Markdown</option><option value="epub">EPUB 3</option>
+      <option value="txt">TXT</option><option value="srt">SRT · 仅字幕</option><option value="json">JSON</option>
+      </select><button id="copyExport" class="vie-soft-btn">复制文本</button><button id="saveExport" class="vie-accent-btn">下载</button></div>
+    </section>
+    <section id="lib-ask" hidden>
+      <p>仅在提交时将问题和本视频的字幕、画面文字摘要发送到已配置的文本节点。</p>
+      <div id="answers"></div>
+      <div class="lib-row"><input id="question" class="vie-input" placeholder="输入主题或问题" aria-label="主题或问题">
+      <button id="highlights" class="vie-soft-btn">主题高光</button><button id="ask" class="vie-accent-btn">提问</button></div>
+    </section>
+  </dialog>
+  <button id="completedToast" class="vie-soft-btn" hidden></button>
 </body>
 </html>

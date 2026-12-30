@@ -54,10 +54,10 @@ class Preview(unittest.TestCase):
                 self.assertIn("manifest+json", headers["Content-Type"])
                 self.assertEqual(json.loads(data)["share_target"]["method"],"GET")
             if path == "/sw.js":
-                self.assertIn(b"vie-shell-alpha17-v1", data)
+                self.assertIn(b"vie-shell-alpha18-v1", data)
             if path.endswith("health"):
                 self.assertIn("ocr_device", json.loads(data))
-                self.assertEqual(json.loads(data)["version"], "0.1.0-alpha.17")
+                self.assertEqual(json.loads(data)["version"], "0.1.0-alpha.18")
         self.assertEqual(self.request("/server.py")[0], 404)
 
     def test_remote(self):
@@ -440,6 +440,90 @@ class Preview(unittest.TestCase):
             self.assertTrue(res["markdown_compact"] and res["markdown_full"])
             for name in ("timeline_report.md","timeline_report_compact.md","timeline_report_full.md","timeline.json"):
                 self.assertGreater((out/name).stat().st_size,0)
+
+
+    def test_batch(self):
+        bv="BV1JE411F741"
+        batch=dict(video_url=bv, video_urls=[bv,video.normalize_video_url(bv),"https://youtu.be/example"],vlm_source="off")
+        with patch.object(server,'_enqueue_job',side_effect=['a'*12,'b'*12]) as enqueue:
+            code,_,data=self.request("/api/extract",batch)
+            self.assertEqual(code,200)
+            self.assertEqual(json.loads(data)['job_ids'],['a'*12,'b'*12])
+            batch['video_urls'].append("bad")
+            self.assertEqual(self.request("/api/extract",batch)[0],400)
+            self.assertEqual(enqueue.call_count,2)
+
+    def test_serial_and_cancel(self):
+        entered, release = threading.Event(), threading.Event()
+        order = []
+        def runner(uid, params):
+            entered.set()
+            release.wait(5)
+            order.append(uid)
+        with patch.object(server, '_JOBS', {}), patch.object(server,'_run_job',runner):
+            first = server._enqueue_job({}, False)
+            self.assertTrue(entered.wait(2))
+            second = server._enqueue_job({}, False)
+            third = server._enqueue_job({}, False)
+            try:
+                self.assertEqual(server._JOBS[second]['status'],'queued')
+                self.assertEqual(self.request('/api/jobs/'+second+'/cancel',{})[0],200)
+                self.assertEqual(server._JOBS[second]['status'],'cancelled')
+            finally:
+                release.set()
+                server._SERIAL.submit(lambda:None).result(timeout=5)
+            self.assertEqual(order,[first,third])
+
+    def test_library(self):
+        import zipfile
+        import xml.etree.ElementTree as ET
+        from unittest.mock import Mock
+        import library_tools as lib
+        with tempfile.TemporaryDirectory() as tmp, patch.object(server,'RUNS_DIR',Path(tmp)):
+            root=Path(tmp)
+            ids=['a'*12,'b'*12]
+            data=dict(source_meta=dict(title="测试标题 & 资料",url="https://example.org/a"),
+                      soft_subtitles=[dict(start_sec=7,end_sec=9,text="原话中文检索")],
+                      keyframes=[dict(timestamp_sec=6,frame_path='image.jpg',screen_text='画面重点',visual_desc='说明')],
+                      comments=[dict(content='热评',replies=[dict(content='回复')])])
+            for uid in ids:
+                d=root/uid
+                (d/'frames').mkdir(parents=True)
+                (d/'timeline.json').write_text(json.dumps(data),encoding='utf-8')
+                (d/'frames/image.jpg').write_bytes(b'frame')
+            self.assertEqual(len(lib.search(root,'测试标题',False)),2)
+            self.assertFalse(lib.search(root,'中文',False))
+            self.assertEqual(lib.search(root,'中文检索',True)[0]['sec'],7)
+            self.assertEqual(len(lib.search(root,'回复',True)),2)
+            self.assertEqual(self.request('/api/library/search',dict(q='画面'))[0],200)
+            self.assertEqual(self.request('/api/library/open',dict(id='../'))[0],400)
+            self.assertEqual(self.request('/api/library/search',{},remote=True,auth=True)[0],403)
+            text=lib.render(root,ids,['subs','comments'],'md')
+            self.assertEqual(text.count('原话'),2)
+            self.assertNotIn('说明',text)
+            self.assertIn('00:00:07,000',lib.render(root,ids[:1],['subs'],'srt'))
+            book=lib.render(root,ids,['image','subs'],'epub')
+            with zipfile.ZipFile(io.BytesIO(book)) as z:
+                self.assertEqual(z.infolist()[0].filename,'mimetype')
+                self.assertEqual(z.infolist()[0].compress_type,0)
+                self.assertEqual(z.read('mimetype'),b'application/epub+zip')
+                for file in ('META-INF/container.xml','content.opf','nav.xhtml','c0.xhtml','c1.xhtml'):
+                    ET.fromstring(z.read(file))
+                self.assertEqual(len([s for s in z.namelist() if s.endswith('.jpg')]),2)
+            client=Mock()
+            client.available_nodes.return_value=[]
+            with self.assertRaises(ValueError):
+                lib.assistant(root,ids[0],'ask','问题',client)
+            client.chat_completion.assert_not_called()
+            client.available_nodes.return_value=[{}]
+            client.chat_completion.return_value=('答案 [00:07]','')
+            result=lib.assistant(root,ids[0],'ask','问题',client)
+            self.assertEqual(lib.assistant(root,ids[0],'history','',client),result)
+            client.chat_completion.return_value=('答案 [00:17]','')
+            with self.assertRaises(ValueError):
+                lib.assistant(root,ids[0],'highlights','主题',client)
+            (root/ids[0]/'timeline.json').unlink()
+            self.assertEqual(len(lib.search(root,'测试标题',False)),1)
 
 if __name__=="__main__":
     unittest.main()

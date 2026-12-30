@@ -972,7 +972,7 @@
     });
 
     $('videoUrlInput').addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' && !$('runBtn').disabled) {
+      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !$('runBtn').disabled) {
         e.preventDefault();
         startExtract();
       }
@@ -1482,7 +1482,13 @@
       document.querySelectorAll('[data-sub-version]').forEach((b) => setChoice(b, b.dataset.subVersion === 'raw'));
     }
 
-    const list = getActiveSubtitles().slice().sort((a,b) => a.start_sec - b.start_sec);
+    const cues = getActiveSubtitles().slice().sort((a,b) => a.start_sec - b.start_sec);
+    const size = Number($('cueGroup').value);
+    const list = [];
+    for (let i=0; i<cues.length; i+=size) {
+      const group = cues.slice(i,i+size);
+      list.push({...group[0], end_sec:group.at(-1).end_sec, text:group.map(c=>c.text).join(' ')});
+    }
     const box = $('subtitlesBox');
     review.active = null;
     review.captions = list;
@@ -1504,6 +1510,7 @@
         ? `定位到 #${matched + 1} · ${clockLabel(review.times[matched])}`
         : clockLabel(review.starts[i]);
       row.title = frameHint;
+      if (para && size>1) row.append(clockLabel(review.starts[i])+' ');
       if (para) {
         row.tabIndex = 0;
         row.setAttribute('role','button');
@@ -1577,7 +1584,7 @@
       }
     });
     document.addEventListener('keydown', e => {
-      if (!review.frames.length || $('tabFrames').hidden || !$('settingsModal').hidden ||
+      if ($('library').open || !review.frames.length || $('tabFrames').hidden || !$('settingsModal').hidden ||
           $('logDialog').open || !$('quickPopover').hidden || e.isComposing || e.defaultPrevented ||
           e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || e.target.isContentEditable ||
           e.target.closest('input,textarea,select,[data-input-mode]')) return;
@@ -1847,6 +1854,7 @@
         if (data.status === 'done') {
           finish('', data.result?.timings?.total_sec);
           renderResults(data.result);
+          complete(jobId);
           const frames = data.result.keyframes || [];
           const n = frames.filter(f => f.visual_desc?.trim()).length;
           const vision = data.result.vision;
@@ -1881,7 +1889,8 @@
   async function startExtract() {
     setError('');
     const raw = $('videoUrlInput').value.trim();
-    const videoUrlVal = sharedVideo(raw) || raw;
+    const links = videoLines(raw);
+    const videoUrlVal = links[0] || raw;
     const videoPathVal = $('videoPathInput').value.trim();
 
     if (state.inputMode === 'url') {
@@ -1933,6 +1942,7 @@
 
       if (state.inputMode === 'url') {
         payload.video_url = videoUrlVal;
+        if (links.length > 1) payload.video_urls = links;
         payload.quality = state.quality;
         payload.bili_cdn = state.biliCdn;
         payload.bili_threads = state.params.biliThreads;
@@ -1962,6 +1972,8 @@
       });
       const data = await resp.json();
       if (!resp.ok || !data.ok) throw new Error(data.error || `启动失败 (${resp.status})`);
+      for (const id of data.job_ids || [data.job_id]) watched.add(id);
+      updateQueue();
       state.currentJobId = data.job_id;
       $('stopBtn').hidden = false;
       $('stopBtn').disabled = false;
@@ -2623,13 +2635,13 @@
     }
     $('pasteVideo').onclick = async () => {
       try {
-        const video = sharedVideo(await navigator.clipboard.readText());
+        const video = videoLines(await navigator.clipboard.readText()).join('\n');
         if (!video) { setError('剪贴板中未识别到视频链接或 BV 号'); return; }
         input.value = video;
         setError('');
       } catch {
         input.focus();
-        setError('请在输入框内长按粘贴');
+        setError('请在输入框内手动粘贴');
       }
     };
     if ('serviceWorker' in navigator) {
@@ -2798,6 +2810,313 @@
     }
   }
 
+  function videoLines(raw) {
+    return [...new Set(raw.split(/\r?\n/).flatMap(line => {
+      const links = line.split(/\s+/).map(s => sharedVideo(s) || (/^https?:\/\/\S+$/i.test(s) ? s : '')).filter(Boolean);
+      return links.length ? links : [sharedVideo(line)].filter(Boolean);
+    }))];
+  }
+
+  const selectedIds = new Set();
+  const watched = new Set();
+  let panel = '', searchSeq = 0, exportSeq = 0, queueTimer, queuePending = false;
+  let exportIds = [], toastTimer;
+
+  function libError(message = '') {
+    $('libError').textContent = message;
+    $('libError').hidden = !message;
+  }
+
+  async function libraryRequest(action, body) {
+    const response = await fetch('/api/library/' + action, {
+      method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)
+    });
+    if (response.ok && body.format === 'epub') return response.blob();
+    const data = await response.json();
+    if (!data.ok) throw new Error(data.error || '读取失败');
+    return data;
+  }
+
+  function linkButton(text, action) {
+    const btn = document.createElement('button');
+    btn.className = 'lib-link';
+    btn.textContent = text;
+    btn.onclick = action;
+    return btn;
+  }
+
+  function markText(root, word) {
+    if (!word) return;
+    const pattern = new RegExp(word.replace(/[.*+?^$()|[\]\\{}]/g, '\\$&'), 'gi');
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    const nodes = [];
+    while (walker.nextNode()) nodes.push(walker.currentNode);
+    for (const node of nodes) {
+      const value = node.data;
+      const frag = document.createDocumentFragment();
+      let pos = 0;
+      for (const match of value.matchAll(pattern)) {
+        const mark = document.createElement('mark');
+        mark.textContent = match[0];
+        frag.append(value.slice(pos,match.index),mark);
+        pos = match.index + match[0].length;
+      }
+      if (pos) {
+        frag.append(value.slice(pos));
+        node.replaceWith(frag);
+      }
+    }
+  }
+
+  async function openResult(hit, word = '') {
+    try {
+      const data = state.remote ? await (await fetch('/api/jobs/'+hit.id)).json()
+        : await libraryRequest('open',{id:hit.id});
+      if (!data.result) throw new Error('结果尚未就绪');
+      clearTimeout(state.pollTimer);
+      state.currentJobId = hit.id;
+      stopElapsedTimer();
+      $('runBtn').disabled = false;
+      $('runBtnLabel').textContent = '开始提取';
+      $('stopBtn').hidden = true;
+      $('library').close();
+      renderResults(data.result);
+      $('framesTab').click();
+      if (hit.kind === 'soft' || hit.kind === 'hard') {
+        document.querySelector('[data-sub-source="'+hit.kind+'"]').click();
+        const i = review.starts.findLastIndex(t => t <= hit.sec);
+        if (i >= 0) {
+          const cue = $('subtitlesBox').querySelector('[data-cue="'+i+'"]');
+          cue?.click();
+          if (review.frames.length) showFrame(floorFrameIndex(review.times,hit.sec),i);
+          cue?.scrollIntoView({block:'center'});
+        }
+        markText($('subtitlesBox'),word);
+      } else if (hit.kind === 'comments') {
+        $('commentsTab').click();
+        markText($('tabComments'),word);
+        $('tabComments').querySelector('mark')?.scrollIntoView({block:'center'});
+      } else if (hit.sec != null) {
+        showFrame(floorFrameIndex(review.times,hit.sec));
+        markText($('tabFrames'),word);
+      }
+      showStatus(hit.kind === 'url' ? hit.title+' · '+hit.url : data.result.video_name || '已完成');
+      markText($('logStatus'),word);
+      markText($('markdownPre'),word);
+    } catch (e) { setError(e.message); libError(e.message); }
+  }
+
+  async function searchLibrary() {
+    const seq = ++searchSeq;
+    const q = $('query').value.trim();
+    const box = $('hits');
+    libError();
+    $('newLink').hidden = true;
+    try {
+      const {rows} = await libraryRequest('search',{q,deep:$('deep').checked});
+      if (seq !== searchSeq) return;
+      box.replaceChildren();
+      for (const hit of rows) {
+        const row = document.createElement('div');
+        row.className = 'lib-row';
+        const pick = document.createElement('input');
+        pick.type = 'checkbox';
+        pick.checked = selectedIds.has(hit.id);
+        pick.setAttribute('aria-label','选择 '+hit.title);
+        pick.onchange = () => {
+          if (pick.checked) selectedIds.add(hit.id);
+          else selectedIds.delete(hit.id);
+          box.querySelectorAll('input').forEach((el,i) => el.checked = selectedIds.has(rows[i].id));
+          $('combine').disabled = !selectedIds.size;
+        };
+        const hint = hit.sec == null ? '' : clockLabel(hit.sec)+' · ';
+        const btn = linkButton(hit.title+(hit.text ? '\n'+hint+hit.text : ''),()=>openResult(hit,q));
+        markText(btn,q);
+        row.append(pick,btn);
+        box.append(row);
+      }
+      if (!rows.length) box.textContent = '暂无匹配视频';
+      $('newLink').hidden = !!rows.length || videoLines(q).length !== 1;
+    } catch(e) { if (seq===searchSeq) libError(e.message); }
+  }
+
+  function complete(id) {
+    if (!watched.delete(id)) return;
+    const toast = $('completedToast');
+    toast.textContent = '提取完成 · 查看结果';
+    toast.hidden = false;
+    toast.onclick = () => { toast.hidden = true; openResult({id}); };
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(()=>toast.hidden=true,5500);
+    if ($('notify').checked && window.Notification?.permission === 'granted') {
+      try {
+        const note = new Notification('视频提取完成',{silent:true});
+        note.onclick = () => { window.focus(); openResult({id}); note.close(); };
+      } catch { $('notify').checked = false; }
+    }
+  }
+
+  async function updateQueue() {
+    if (queuePending) return;
+    clearTimeout(queueTimer);
+    queuePending = true;
+    try {
+      const response = await fetch('/api/queue');
+      if (!response.ok) throw new Error('队列不可用');
+      const {rows} = await response.json();
+      const names = {queued:'排队',running:'运行',done:'完成',cancelled:'已取消',error:'失败',cancelling:'中止中'};
+      const box = $('queueRows');
+      box.replaceChildren();
+      let active = 0;
+      for (const job of rows.slice().reverse()) {
+        const id = job.job_id;
+        const live = ['queued','running','cancelling'].includes(job.status);
+        if (live) {active++; watched.add(id);}
+        else if (job.status==='done') complete(id);
+        else watched.delete(id);
+        const row = document.createElement('div');
+        row.className = 'lib-row';
+        const btn = linkButton((names[job.status] || job.status)+' '+job.percent+'% · '+(job.label || id),()=>openResult({id}));
+        btn.disabled = job.status !== 'done';
+        row.append(btn);
+        if (live) row.append(linkButton('取消',async()=>{
+          await fetch('/api/jobs/'+id+'/cancel',{method:'POST'});
+          updateQueue();
+        }));
+        box.append(row);
+      }
+      if (!rows.length) box.textContent = '队列为空';
+      $('queueCount').textContent = active ? ' '+active : '';
+    } catch { if(panel==='queue') libError('无法读取队列'); }
+    finally {
+      queuePending = false;
+      if (watched.size || panel==='queue') queueTimer = setTimeout(updateQueue,1800);
+    }
+  }
+
+  function exportBody(format) {
+    return {ids:exportIds,format,fields:[...$('fields').querySelectorAll(':checked')].map(e=>e.value)};
+  }
+
+  async function previewExport() {
+    const seq = ++exportSeq;
+    const fmt = $('format').value;
+    $('preview').textContent = '';
+    $('estimate').textContent = '';
+    $('saveExport').disabled = $('copyExport').disabled = true;
+    libError();
+    try {
+      const data = await libraryRequest('export',exportBody(fmt==='epub'?'md':fmt));
+      if (seq!==exportSeq) return;
+      $('preview').textContent = data.text;
+      const chars = Array.from(data.text).length;
+      const tokens = Math.ceil(new TextEncoder().encode(data.text).length/3);
+      $('estimate').textContent = exportIds.length+' 部视频 · '+chars+' 字符 · 约 '+tokens+' 词元';
+      $('saveExport').disabled = $('copyExport').disabled = false;
+    } catch(e) { if(seq===exportSeq) libError(e.message); }
+  }
+
+  async function ask(mode) {
+    const id = state.currentJobId;
+    if (!id || !state.currentResult) return libError('请先打开视频结果');
+    $('ask').disabled = $('highlights').disabled = true;
+    libError();
+    try {
+      const {rows} = await libraryRequest('assistant',{id,mode,question:$('question').value});
+      if (id!==state.currentJobId) return;
+      $('answers').replaceChildren();
+      for (const row of rows) {
+        const title = document.createElement('strong');
+        title.textContent = row.question;
+        $('answers').append(title,'\n');
+        for (const part of row.answer.split(/(\[\d+:\d{2}\])/)) {
+          const m = part.match(/^\[(\d+):(\d{2})\]$/);
+          $('answers').append(m ? linkButton(part,()=>{
+            $('library').close();
+            $('framesTab').click();
+            showFrame(floorFrameIndex(review.times,Number(m[1])*60+Number(m[2])));
+          }) : part);
+        }
+        $('answers').append('\n\n');
+      }
+      $('answers').scrollTop = $('answers').scrollHeight;
+    } catch(e) { libError(e.message); }
+    finally { $('ask').disabled = $('highlights').disabled = false; }
+  }
+
+  function showLibrary(name, ids) {
+    panel = state.remote ? 'queue' : name;
+    libError();
+    for (const btn of document.querySelectorAll('[data-panel]')) {
+      const active = btn.dataset.panel===panel;
+      setChoice(btn,active);
+      btn.hidden = state.remote && !active;
+      $('lib-'+btn.dataset.panel).hidden = !active;
+    }
+    if (!$('library').open) $('library').showModal();
+    if (panel==='history') { $('query').focus(); searchLibrary(); }
+    if (panel==='queue') updateQueue();
+    if (panel==='ask') { $('answers').replaceChildren(); ask('history'); }
+    if (panel==='export') {
+      exportIds = ids || (state.currentResult ? [state.currentJobId] : []);
+      for (const option of $('format').options) option.disabled = exportIds.length>1 && !['md','epub'].includes(option.value);
+      if ($('format').selectedOptions[0].disabled) $('format').value='md';
+      previewExport();
+    }
+  }
+
+  function bindLibrary() {
+    $('openLibrary').onclick = () => showLibrary('queue');
+    $('libClose').onclick = () => $('library').close();
+    $('library').onclose = () => {panel='';};
+    document.querySelectorAll('[data-panel]').forEach(btn=>btn.onclick=()=>showLibrary(btn.dataset.panel));
+    $('cueGroup').onchange = renderSubtitles;
+    document.addEventListener('keydown',e=>{
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase()==='k') {
+        e.preventDefault();
+        showLibrary('history');
+      }
+    });
+    let debounce;
+    $('query').oninput = () => {
+      clearTimeout(debounce);
+      ++searchSeq;
+      debounce=setTimeout(searchLibrary,180);
+    };
+    $('deep').onchange = searchLibrary;
+    $('newLink').onclick = () => {
+      $('library').close();
+      document.querySelector('[data-input-mode=url]').click();
+      $('videoUrlInput').value = videoLines($('query').value)[0];
+      startExtract();
+    };
+    $('notify').onchange = async e => {
+      if (!e.target.checked) return;
+      try { e.target.checked = await Notification.requestPermission()==='granted'; }
+      catch { e.target.checked=false; }
+      if (!e.target.checked) libError('系统通知不可用，完成时仍会在页内提示');
+    };
+    $('combine').onclick = () => showLibrary('export',[...selectedIds]);
+    $('fields').onchange = $('format').onchange = previewExport;
+    $('copyExport').onclick = async () => {
+      try { await navigator.clipboard.writeText($('preview').textContent); libError('已复制'); }
+      catch { libError('请直接选择预览文本复制'); }
+    };
+    $('saveExport').onclick = async () => {
+      const fmt = $('format').value;
+      try {
+        const blob = fmt==='epub' ? await libraryRequest('export',exportBody(fmt)) :
+          new Blob([$('preview').textContent],{type:'text/plain;charset=utf-8'});
+        const a = document.createElement('a');
+        a.href=URL.createObjectURL(blob);
+        a.download='HaTLDW.'+fmt;
+        a.click();
+        setTimeout(()=>URL.revokeObjectURL(a.href),30000);
+      } catch(e) { libError(e.message); }
+    };
+    updateQueue();
+  }
+
   function init() {
     restoreSavedCookiePath();
     loadPreferences();
@@ -2813,6 +3132,7 @@
     bindThemeControls();
     bindInputModeControls();
     bindSharing();
+    bindLibrary();
     bindDropzone('videoDropzone', 'videoFileInput', 'videoFileName', 'videoFileHint', 'video');
     bindDropzone('subDropzone', 'subFileInput', 'subFileName', 'subFileHint', 'subtitle');
     bindSteppers();

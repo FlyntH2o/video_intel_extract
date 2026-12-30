@@ -70,7 +70,7 @@ class BrowserReview(unittest.TestCase):
         if path in ("", "app.js", "app.css"):
             route.fulfill(path=WEB / (path or "index.html"))
         elif path == "api/health":
-            route.fulfill(json={"ok": True, "version": "0.1.0-alpha.17", "ytdlp_available": True, "ocr_backend": "rapidocr", "ocr_device": "DirectML GPU"})
+            route.fulfill(json={"ok": True, "version": "0.1.0-alpha.18", "ytdlp_available": True, "ocr_backend": "rapidocr", "ocr_device": "DirectML GPU"})
         elif path == "api/pool":
             route.fulfill(json={"ok": True, "nodes": [], "available_count": 1, "vision_available_count": 1})
         elif path == "api/extract":
@@ -128,12 +128,15 @@ class BrowserReview(unittest.TestCase):
             .filter(n=> n.getClientRects().length && Math.min(boxSize(n).width,boxSize(n).height)<35.99)
             .map(n=>n.id||String(n.className));
           function boxSize(n){return n.getBoundingClientRect()}
-          return {x:document.documentElement.scrollWidth-innerWidth,overflow,short,log:log.height,
+          const centers = [...document.querySelectorAll('.vie-sub-toolbar-single button,#cueGroup')]
+            .filter(n=>n.getClientRects().length).map(n=>boxSize(n).top+boxSize(n).height/2);
+          return {row:Math.max(...centers)-Math.min(...centers),x:document.documentElement.scrollWidth-innerWidth,overflow,short,log:log.height,
             side:screen.right<=subs.left,below:box('#frameRail').bottom<=subs.top, flags:box('#frameRail').width};
         }""")
         self.capture(p, key)
         self.assertEqual(info["x"], 0, info)
         self.assertFalse(info["overflow"], info)
+        self.assertLessEqual(info["row"], 3, info)
         self.assertTrue(info["below" if width < 500 else "side"], info)
         self.assertLessEqual(info["log"], 48)
         if width < 500:
@@ -152,6 +155,51 @@ class BrowserReview(unittest.TestCase):
         p.mouse.move(1,1)
         p.mouse.up()
         self.assertEqual(style, ["none","none"] if disabled else ["brightness(0.8)", "0.97"], (selector, style))
+
+
+    def test_library(self):
+        for w,h in [(1440,900),(1280,800),(390,844)]:
+            p=self.start(w,h)
+            calls=[]
+            def mock(route):
+                path=route.request.url.split('/')[-1]
+                if path=='search':
+                    route.fulfill(json=dict(ok=True,rows=[dict(id=JOB,title='测试视频',kind='soft',sec=14,text='片段 8')]))
+                elif path=='open':
+                    route.fulfill(json=dict(ok=True,result=self.data))
+                elif path=='export':
+                    route.fulfill(json=dict(ok=True,text='视频字幕'))
+                elif path=='assistant':
+                    calls.append(route.request.post_data_json['mode'])
+                    route.fulfill(json=dict(ok=True,rows=[dict(question='问题',answer='参见 [00:14]')]))
+                else:
+                    route.fulfill(json=dict(ok=True,rows=[]))
+            p.route('**/api/library/*',mock)
+            p.route('**/api/queue',mock)
+            p.fill('#videoUrlInput','BV1JE411F741')
+            p.press('#videoUrlInput','End')
+            p.press('#videoUrlInput','Shift+Enter')
+            self.assertIn('\n',p.input_value('#videoUrlInput'))
+            p.keyboard.press('Control+k')
+            p.fill('#query','片段')
+            p.check('#deep')
+            p.locator('#hits mark').first.click()
+            p.wait_for_selector('#subtitlesBox mark')
+            for size in (1,3,5,10):
+                p.select_option('#cueGroup',str(size))
+                self.assertEqual(p.locator('[data-cue]').count(),60//size)
+                self.assertIn('片段 60',p.inner_text('#subtitlesBox'))
+            p.locator('[data-cue="1"]').click()
+            self.assertIn('3.png',p.get_attribute('#frameImage','src'))
+            p.click('#openLibrary')
+            p.click('[data-panel="export"]')
+            p.wait_for_selector('#preview:not(:empty)')
+            p.click('[data-panel="ask"]')
+            p.wait_for_selector('#answers .lib-link')
+            self.assertEqual(calls,['history'])
+            p.click('#answers .lib-link')
+            self.assertFalse(self.errors,self.errors)
+            p.context.close()
 
     def test_matrix(self):
         for w,h in [(1280,800),(1440,900),(390,844)]:
@@ -173,6 +221,13 @@ class BrowserReview(unittest.TestCase):
                         self.assertEqual(p.get_attribute("html","data-page-scheme"),scheme)
                         self.assertEqual(p.get_attribute("html","data-capsule-theme"),theme)
                         self.check_layout(p,w,key)
+                        p.click('#openLibrary')
+                        self.assertTrue(p.locator('#library').evaluate("""d=>{
+                          const y=[...document.querySelectorAll('.vie-topbar-actions > button')]
+                            .filter(b=>b.getClientRects().length).map(b=>b.getBoundingClientRect().top+b.offsetHeight/2);
+                          return d.scrollWidth<=d.clientWidth+1 && Math.max(...y)-Math.min(...y)<=3
+                        }"""),key)
+                        p.click('#libClose')
                         def geometry():
                             return p.evaluate("""() => ['.vie-results-head','#copyMdBtn','#downloadJsonBtn','#tabFrames'].map(s=>{
                               const r=document.querySelector(s).getBoundingClientRect();return [r.height,r.width,r.left,r.top+scrollY]})""")

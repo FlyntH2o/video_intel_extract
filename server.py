@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-视频内容多模态提取工具本地 Web 服务（0.1.0-alpha.17）
+视频内容多模态提取工具本地 Web 服务（0.1.0-alpha.18）
 - 仅使用 Python 标准库（ThreadingHTTPServer），严格绑定 127.0.0.1
 - 支持链接直扒（yt-dlp＋B 站多 CDN＋多级树状热评）与本地视频/字幕上传双模式
 - 预留 POST /api/ingest/bilibili 接收队列，并支持 POST /api/ingest/bilibili/run 一键触发提取
@@ -19,6 +19,9 @@ import mimetypes
 import re
 import shutil
 import threading
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+import library_tools as library
 import time
 import sys
 import uuid
@@ -94,6 +97,17 @@ MAX_JSON_BYTES = 16 * 1024 * 1024  # 16 MiB
 
 _JOBS: dict[str, dict[str, Any]] = {}
 _JOBS_LOCK = threading.Lock()
+_SERIAL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="extraction")
+
+
+def _dispatch(uid, params):
+    with _JOBS_LOCK:
+        job = _JOBS[uid]
+        if job["cancel_event"].is_set():
+            return
+        job["status"] = "running"
+    _run_job(uid, params)
+
 _UPLOADS: dict[str, dict[str, Any]] = {}
 _UPLOADS_LOCK = threading.Lock()
 
@@ -334,7 +348,7 @@ def _run_job(job_id: str, params: dict[str, Any]) -> None:
 
 def _active_jobs():
     with _JOBS_LOCK:
-        return sum(bool(job.get("busy")) or job["status"] in ("running", "cancelling") for job in _JOBS.values())
+        return sum(bool(job.get("busy")) or job["status"] in ("queued", "running", "cancelling") for job in _JOBS.values())
 
 
 def _enqueue_job(params: dict[str, Any], has_stage0: bool) -> str:
@@ -344,7 +358,8 @@ def _enqueue_job(params: dict[str, Any], has_stage0: bool) -> str:
         _JOBS[job_id] = {
             "job_id": job_id,
             "remote": params.get("remote", False),
-            "status": "running",
+            "status": "queued",
+            "label": params.get("video_url", "").split("?")[0][:140] or "本地视频",
             "has_stage0": has_stage0,
             "stage": init_stage,
             "percent": 1,
@@ -361,8 +376,7 @@ def _enqueue_job(params: dict[str, Any], has_stage0: bool) -> str:
             "result": None,
             "cancel_event": threading.Event(),
         }
-    worker = threading.Thread(target=_run_job, args=(job_id, params), daemon=True)
-    worker.start()
+        _SERIAL.submit(_dispatch, job_id, params)
     return job_id
 
 
@@ -729,6 +743,13 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
             self._send_bytes(_FAVICON_SVG.encode("utf-8"), "image/svg+xml; charset=utf-8", status=200)
             return
 
+        if path == "/api/queue":
+            with _JOBS_LOCK:
+                rows = [{k: job.get(k) for k in ("job_id","label","status","percent","created_at")}
+                        for job in _JOBS.values() if not self.remote or job.get("remote")]
+            self._send_json({"ok": True, "rows": rows})
+            return
+
         if path == "/api/health":
             self._send_json(
                 {
@@ -888,6 +909,31 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
         if not self._check_origin_guard(path):
             return
 
+        if path.startswith("/api/library/"):
+            if self.remote:
+                return self._deny(403, "历史与助手仅限本机")
+            try:
+                body = self._read_json_body()
+                if path == "/api/library/search":
+                    rows = library.search(RUNS_DIR, str(body.get("q","")), body.get("deep") is True)
+                    return self._send_json({"ok": True, "rows": rows})
+                if path == "/api/library/open":
+                    return self._send_json({"ok": True, "result": library.read_job(RUNS_DIR, body["id"])})
+                if path == "/api/library/export":
+                    fmt = body["format"]
+                    content = library.render(RUNS_DIR, body["ids"], body["fields"], fmt)
+                    if fmt == "epub":
+                        return self._send_bytes(content, "application/epub+zip")
+                    return self._send_json({"ok": True, "text": content})
+                if path == "/api/library/assistant":
+                    rows = library.assistant(RUNS_DIR, body["id"], body["mode"], body.get("question",""), _POOL_CLIENT)
+                    return self._send_json({"ok": True, "rows": rows})
+            except ValueError as exc:
+                return self._deny(400, str(exc)[:100])
+            except (OSError, sqlite3.Error, KeyError, AttributeError, TypeError):
+                return self._deny(400, "本地资料不可用，请检查任务")
+            return self._deny(404, "接口不存在")
+
         m_cancel = re.fullmatch(r"/api/jobs/([a-f0-9]{12})/cancel", path)
         if m_cancel:
             job_id = m_cancel.group(1)
@@ -903,6 +949,10 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
                     return
                 if isinstance(ev, threading.Event):
                     ev.set()
+                if st == "queued":
+                    job["status"] = "cancelled"
+                    job["finished_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                    return self._send_json({"ok": True, "job_id": job_id, "status": "cancelled"})
                 job["logs"].append(
                     {
                         "ts": time.strftime("%H:%M:%S"),
@@ -1346,8 +1396,16 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
                     if not Path(c_file).expanduser().is_file():
                         self._send_json({"ok": False, "error": "指定的本地 cookies.txt 文件不存在"}, status=400)
                         return
-                job_id = _enqueue_job(params, has_stage0=True)
-                self._send_json({"ok": True, "job_id": job_id, "has_stage0": True})
+                urls = [params["video_url"]]
+                if body.get("video_urls"):
+                    if self.remote or ingest_file or not isinstance(body["video_urls"], list):
+                        return self._deny(400, "仅支持本机链接列表")
+                    try:
+                        urls = list(dict.fromkeys(normalize_video_url(url) for url in body["video_urls"]))
+                    except ValueError:
+                        return self._deny(400, "列表含无效链接，请检查后重新提交")
+                ids = [_enqueue_job(dict(params,video_url=url), has_stage0=True) for url in urls]
+                self._send_json({"ok": True, "job_id": ids[0], "job_ids": ids, "has_stage0": True})
                 return
 
             # 本地文件模式
