@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-视频内容多模态提取工具本地 Web 服务（0.1.0-alpha.10）
+视频内容多模态提取工具本地 Web 服务（0.1.0-alpha.11）
 - 仅使用 Python 标准库（ThreadingHTTPServer），严格绑定 127.0.0.1
 - 支持链接直扒（yt-dlp＋B 站多 CDN＋多级树状热评）与本地视频/字幕上传双模式
 - 预留 POST /api/ingest/bilibili 接收队列，并支持 POST /api/ingest/bilibili/run 一键触发提取
@@ -260,6 +260,7 @@ def _run_job(job_id: str, params: dict[str, Any]) -> None:
                 "source_meta": source_meta,
                 "video_name": (source_meta or {}).get("title") or video_path.name,
                 "keyframes": keyframes_ui,
+                "vision": res["vision"],
                 "subtitles_count": res["subtitles_count"],
                 "soft_subtitles": res.get("soft_subtitles") or [],
                 "hard_subtitles": res.get("hard_subtitles") or [],
@@ -730,7 +731,7 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
             cfg = load_pool_config(POOL_CONFIG_PATH)
             safe = sanitize_pool_for_api(cfg, _POOL_CLIENT.get_cooldowns_snapshot())
             if self.remote:
-                safe = {k: safe[k] for k in ("enabled_count", "vision_enabled_count") if k in safe}
+                safe = {k: safe[k] for k in ("enabled_count", "vision_enabled_count", "available_count", "vision_available_count", "retry_after_sec") if k in safe}
             self._send_json({"ok": True, **safe})
             return
 

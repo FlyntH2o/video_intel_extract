@@ -1,0 +1,346 @@
+"""可选的离线浏览器验收。仅拦截合成数据，绝不访问运行中的工作台。"""
+from io import BytesIO
+from pathlib import Path
+import json
+import os
+import unittest
+
+from PIL import Image, ImageDraw
+
+try:
+    from playwright.sync_api import sync_playwright
+except ImportError:
+    sync_playwright = None
+
+
+WEB = Path(__file__).resolve().parent / "web"
+BASE = "http://127.0.0.1:17171/"
+JOB = "a" * 12
+
+
+def sample_image(i):
+    image = Image.new("RGB", (640, 360), (16, 29 + i % 45, 54))
+    draw = ImageDraw.Draw(image)
+    for x in range(0, 640, 24):
+        y = 110 + (x // 24 * 13 + i * 19) % 165
+        draw.rounded_rectangle((x + 4, y, x + 20, 310), radius=3, fill=(67, 144, 178 + i % 60))
+    draw.text((25, 30), f"Chapter {i+1:02}   /   Signal analysis", fill="white", font_size=27)
+    buf = BytesIO()
+    image.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def sample_result(frames=16, count=60):
+    lines = [dict(start_sec=i * 2, end_sec=i * 2 + 1.8, text=f"片段 {i+1}   观察不同时间段的信号变化。") for i in range(count)]
+    return {
+        "keyframes": [dict(index=i+1, timestamp_sec=i * 6 + .5,
+                           frame_url=f"/api/jobs/{JOB}/frames/{i}.png",
+                           screen_text=f"Chapter {i+1:02}    Signal analysis", visual_desc="蓝色柱状图",
+                           diff_score=.32, blur_score=81.6, ocr_boxes=2) for i in range(frames)],
+        "soft_subtitles": lines, "subtitles_count": len(lines),
+        "hard_subtitles": [dict(start_sec=0, end_sec=20, text="画面字幕")],
+        "polished_subtitles": [dict(start_sec=1, end_sec=6, text="整理后的字幕")],
+        "markdown": "合成报告", "comments": [], "timings": {"total_sec": 12.5},
+        "json_url": f"/api/jobs/{JOB}/download/timeline.json",
+    }
+
+
+@unittest.skipUnless(sync_playwright, "浏览器验收需已有 Playwright 与 Chrome")
+class BrowserReview(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.pw = sync_playwright().start()
+        cls.browser = cls.pw.chromium.launch(channel="chrome", headless=True,
+                                              args=["--disable-background-networking"])
+        cls.report = []
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.browser.close()
+        cls.pw.stop()
+        print(json.dumps(cls.report))
+
+    def mock(self, route):
+        url = route.request.url
+        if not url.startswith(BASE):
+            route.abort()
+            return
+        path = url[len(BASE):].split("?")[0]
+        if path in ("", "app.js", "app.css"):
+            route.fulfill(path=WEB / (path or "index.html"))
+        elif path == "api/health":
+            route.fulfill(json={"ok": True, "version": "0.1.0-alpha.11", "ytdlp_available": True, "ocr_backend": "rapidocr"})
+        elif path == "api/pool":
+            route.fulfill(json={"ok": True, "nodes": [], "available_count": 1, "vision_available_count": 1})
+        elif path == "api/extract":
+            self.polls = 0
+            route.fulfill(json={"ok": True, "job_id": JOB})
+        elif path == f"api/jobs/{JOB}":
+            self.polls += 1
+            running = self.polls == 1
+            route.fulfill(json=dict(ok=True, status="running" if running else "done",
+                                    percent=43 if running else 100, result=self.data,
+                                    logs=[dict(ts="01:23:45", message="OCR 识别第 7/16 张")]))
+        elif path.startswith(f"api/jobs/{JOB}/frames/"):
+            route.fulfill(body=sample_image(int(Path(path).stem)), content_type="image/png")
+        else:
+            route.fulfill(status=404)
+
+    def start(self, w, h):
+        ctx = self.browser.new_context(viewport=dict(width=w, height=h), has_touch=w < 500,
+                                       is_mobile=w < 500, service_workers="block")
+        ctx.grant_permissions(["clipboard-read", "clipboard-write"],origin=BASE.rstrip("/"))
+        self.addCleanup(ctx.close)
+        page = ctx.new_page()
+        page.set_default_timeout(4000)
+        self.errors = []
+        page.on("pageerror", lambda e: self.errors.append(str(e)))
+        page.route("**/*", self.mock)
+        page.goto(BASE + "?text=BV1JE411F741")
+        page.wait_for_selector("#healthPill.is-ok")
+        self.data = sample_result()
+        return page
+
+    def run_job(self, p):
+        p.locator("#runBtn").click()
+        p.wait_for_function("document.querySelector('#progressPct').textContent==='43%'")
+        self.assertIn("7/16", p.inner_text("#logStatus"))
+        p.wait_for_function("document.querySelector('#progressPct').textContent==='100%'")
+        self.assertFalse(self.errors, self.errors)
+
+    def capture(self, p, name):
+        if folder := os.getenv("VIE_TEST_SHOTS"):
+            p.screenshot(path=Path(folder) / (name + ".png"))
+
+    def check_layout(self, p, width, key):
+        p.evaluate("window.scrollTo(0,0)")
+        p.wait_for_timeout(175)
+        info = p.evaluate("""() => {
+          const box = s => document.querySelector(s).getBoundingClientRect();
+          const log = box('.vie-progress-strip'), screen=box('.vie-screen'), subs=box('.vie-transcript');
+          const overflow = [...document.querySelectorAll('.vie-app, .vie-review, .vie-review *, .vie-results-head, .vie-progress-strip')]
+            .filter(n => n.clientWidth && n.scrollWidth > n.clientWidth + 2 && n.id!=='frameRail' && getComputedStyle(n).textOverflow!=='ellipsis')
+            .map(n=>n.id||String(n.className));
+          const short = [...document.querySelectorAll('.vie-results-panel button, .vie-results-panel a, .vie-progress-strip button')]
+            .filter(n=> n.getClientRects().length && Math.min(boxSize(n).width,boxSize(n).height)<35.99)
+            .map(n=>n.id||String(n.className));
+          function boxSize(n){return n.getBoundingClientRect()}
+          return {x:document.documentElement.scrollWidth-innerWidth,overflow,short,log:log.height,
+            side:screen.right<=subs.left,below:box('#frameRail').bottom<=subs.top, flags:box('#frameRail').width};
+        }""")
+        self.capture(p, key)
+        self.assertEqual(info["x"], 0, info)
+        self.assertFalse(info["overflow"], info)
+        self.assertTrue(info["below" if width < 500 else "side"], info)
+        self.assertLessEqual(info["log"], 48)
+        if width < 500:
+            self.assertFalse(info["short"], info)
+        self.report.append([key, info["log"], info["x"], info["flags"]])
+
+    def press(self, p, selector, disabled=False):
+        target = p.locator(selector).first
+        target.scroll_into_view_if_needed()
+        box = target.bounding_box()
+        x, y = box["x"]+box["width"]/2, box["y"]+box["height"]/2
+        p.mouse.move(x, y)
+        p.mouse.down()
+        p.wait_for_timeout(125)
+        style = target.evaluate("el=>[getComputedStyle(el).filter,getComputedStyle(el).scale]")
+        p.mouse.move(1,1)
+        p.mouse.up()
+        self.assertEqual(style, ["none","none"] if disabled else ["brightness(0.8)", "0.97"], (selector, style))
+
+    def test_matrix(self):
+        for w,h in [(1280,800),(1440,900),(390,844)]:
+            p = self.start(w,h)
+            self.run_job(p)
+            self.assertEqual(p.locator("#frameSegments > span").count(),16)
+            self.assertEqual(p.locator("[data-tab]").count(),3)
+            for scheme in ("dark","light"):
+                for theme in ("native","proglow"):
+                    key=f"{w}-{scheme}-{theme}"
+                    with self.subTest(key=key):
+                        if w==390:
+                            p.locator("#themeToggle").tap()
+                        p.locator(f"[data-scheme={scheme}]").click()
+                        p.locator(f"[data-texture={theme}]").click()
+                        if w==390:
+                            p.locator("#themeToggle").tap()
+                        self.assertEqual(p.get_attribute("html","data-page-scheme"),scheme)
+                        self.assertEqual(p.get_attribute("html","data-capsule-theme"),theme)
+                        self.check_layout(p,w,key)
+                        def geometry():
+                            return p.evaluate("""() => ['.vie-results-head','#copyMdBtn','#downloadJsonBtn','#tabFrames'].map(s=>{
+                              const r=document.querySelector(s).getBoundingClientRect();return [r.height,r.width,r.left,r.top+scrollY]})""")
+                        copy=p.locator("#copyMdBtn")
+                        copy.scroll_into_view_if_needed()
+                        before=geometry()
+                        copy.click()
+                        p.wait_for_selector("#copyMdBtn.is-copied")
+                        p.wait_for_timeout(175)
+                        self.assertEqual(geometry(),before)
+                        self.assertEqual(p.evaluate("navigator.clipboard.readText()"),"合成报告")
+                        self.assertEqual(p.evaluate("""()=>['poolStatusDot','pillPoolDot'].map(id=>getComputedStyle(document.getElementById(id)).backgroundColor)"""),["rgb(52, 168, 83)"]*2)
+                        self.assertIn("主评 25 条",p.inner_text("#pillCommentsText"))
+                        self.assertNotIn("/",p.inner_text("#pillCommentsText"))
+                        if w==390:
+                            p.locator("#frameRail").evaluate("el=>el.closest('.vie-player').scrollIntoView()")
+                            p.wait_for_timeout(120)
+                            self.capture(p,key+"-review")
+                            self.touch(p)
+                        else:
+                            for btn in ["#runBtn","#pillOcr","[data-tab=comments]","#toggleLogsBtn","#nextFrame","#reextractSubBtn","#copyMdBtn"]:
+                                self.press(p,btn)
+                            self.press(p,"#prevFrame",True)
+                            p.locator("#openSettingsBtn").click()
+                            self.press(p,"#closeSettingsBtn")
+                            p.keyboard.press("Escape")
+                        self.assertFalse(self.errors, self.errors)
+            p.context.close()
+
+    def touch(self, p):
+        target=p.locator("#nextFrame")
+        target.scroll_into_view_if_needed()
+        r=target.bounding_box()
+        session=p.context.new_cdp_session(p)
+        session.send("Input.dispatchTouchEvent",dict(type="touchStart",touchPoints=[dict(x=r["x"]+18,y=r["y"]+18)]))
+        p.wait_for_timeout(120)
+        brightness=target.evaluate("el=>getComputedStyle(el).filter")
+        session.send("Input.dispatchTouchEvent",dict(type="touchEnd",touchPoints=[]))
+        session.detach()
+        self.assertEqual(brightness,"brightness(0.8)")
+        p.wait_for_timeout(180)
+        self.assertEqual(p.get_attribute("#frameRail","aria-valuenow"),"2")
+        p.locator("#prevFrame").tap()
+
+    def test_seek(self):
+        for w,h in [(1280,800),(390,844)]:
+            p=self.start(w,h)
+            self.run_job(p)
+            rail=p.locator("#frameRail")
+            rail.evaluate("n=>n.closest('.vie-player').scrollIntoView()")
+            pos=rail.bounding_box()
+            def xy(i):
+                return (pos["x"]+(i+.5)*pos["width"]/16,pos["y"]+14)
+            p.mouse.move(*xy(6))
+            self.assertIn("#7",p.inner_text("#frameHint"))
+            p.mouse.click(*xy(4))
+            self.assertEqual(rail.get_attribute("aria-valuenow"),"5")
+            p.mouse.move(*xy(1))
+            p.mouse.down()
+            p.mouse.move(*xy(14),steps=6)
+            p.mouse.up()
+            self.assertEqual(rail.get_attribute("aria-valuenow"),"15")
+            self.assertEqual(p.get_attribute("[aria-current=true]","data-cue"),"42")
+            p.wait_for_function("""()=>{const r=document.querySelector('[aria-current=true]').getBoundingClientRect();
+              const b=document.querySelector('#subtitlesBox').getBoundingClientRect();
+              return r.top >= b.top && r.bottom <= b.bottom && r.bottom <= innerHeight}""")
+            self.capture(p,str(w)+"-seek")
+            p.locator('[data-cue="43"]').click()
+            self.assertEqual(rail.get_attribute("aria-valuenow"),"15")
+            self.assertEqual(p.get_attribute("[aria-current=true]","data-cue"),"43")
+            p.locator('[data-cue="3"]').click()
+            self.assertEqual(rail.get_attribute("aria-valuenow"),"2")
+            self.assertTrue(p.get_attribute("#frameImage","src").endswith("/1.png"))
+            p.keyboard.press("ArrowRight")
+            self.assertEqual(rail.get_attribute("aria-valuenow"),"3")
+            p.keyboard.press("ArrowLeft")
+            self.assertEqual(rail.get_attribute("aria-valuenow"),"2")
+            p.locator("#frameInfo summary").click()
+            self.assertIn("蓝色柱状图",p.inner_text("#frameDescription"))
+            p.locator("#frameInfo summary").click()
+            p.locator("[data-sub-view=paragraph]").click()
+            p.locator('[data-cue="15"]').click()
+            self.assertEqual(rail.get_attribute("aria-valuenow"),"6")
+            p.locator("[data-sub-source=hard]").click()
+            self.assertIn("画面字幕",p.inner_text("#subtitlesBox"))
+            p.locator("[data-sub-version=polished]").click()
+            self.assertIn("整理后的字幕",p.inner_text("#subtitlesBox"))
+            self.assertTrue(p.locator("#downloadSubSrtBtn").get_attribute("href").endswith(".srt"))
+            p.locator("#reextractSubBtn").click()
+            self.assertTrue(p.locator("#reextractSubPanel").is_visible())
+            p.locator("#polishSubBtn").click()
+            self.assertTrue(p.locator("#polishSubPanel").is_visible())
+            p.locator("#videoUrlInput").focus()
+            p.keyboard.press("ArrowRight")
+            self.assertEqual(rail.get_attribute("aria-valuenow"),"6")
+            self.assertFalse(self.errors, self.errors)
+            p.context.close()
+
+    def test_log(self):
+        for w,h in [(1440,900),(390,844)]:
+            p=self.start(w,h)
+            self.run_job(p)
+            btn=p.locator("#toggleLogsBtn")
+            self.assertEqual(btn.locator("svg").count(),1)
+            self.assertFalse(btn.inner_text().strip())
+            hint=p.locator(".vie-log-hint")
+            if w>500:
+                btn.hover()
+                self.assertEqual(hint.evaluate("n=>getComputedStyle(n).transitionDelay"),"0.35s")
+                p.wait_for_timeout(210)
+                self.assertEqual(hint.evaluate("n=>getComputedStyle(n).opacity"),"0")
+                p.wait_for_timeout(340)
+                self.assertEqual(hint.evaluate("n=>getComputedStyle(n).opacity"),"1")
+                self.assertIn("打开详细日志",hint.text_content())
+                self.capture(p,"hover")
+                p.mouse.move(1,1)
+                p.wait_for_timeout(180)
+                self.assertEqual(hint.evaluate("n=>getComputedStyle(n).opacity"),"0")
+                btn.click()
+            else:
+                btn.tap()
+            self.assertTrue(p.locator("#logDialog").is_visible())
+            self.assertIn("7/16",p.inner_text("#logBox"))
+            p.keyboard.press("Escape")
+            self.assertFalse(p.locator("#logDialog").is_visible())
+            p.context.close()
+
+    def test_vision(self):
+        p=self.start(1280,800)
+        for status, label in [("failed","识图失败"),("skipped","识图跳过"),("partial","识图 1/16 帧")]:
+            self.data["vision"]=dict(status=status,reason="未返回描述")
+            for f in self.data["keyframes"]:
+                f["visual_desc"]=""
+            if status=="partial":
+                self.data["keyframes"][0]["visual_desc"]="实测可见的画面描述"
+            self.run_job(p)
+            self.assertIn(label,p.inner_text("#logStatus"))
+            self.assertEqual(p.locator("#frameDescription").is_visible(),status=="partial")
+        p.locator("#nextFrame").click()
+        self.assertFalse(p.locator("#frameDescription").is_visible())
+
+    def test_edges(self):
+        p=self.start(390,844)
+        self.data=sample_result(1,0)
+        self.data.update(hard_subtitles=[],polished_subtitles=[])
+        self.run_job(p)
+        self.assertTrue(p.locator("#prevFrame").is_disabled() and p.locator("#nextFrame").is_disabled())
+        self.assertTrue(p.locator("#subtitlesEmpty").is_visible())
+        self.data=sample_result(0,20)
+        self.run_job(p)
+        self.assertTrue(p.locator("#frameRail").is_hidden())
+        p.locator('[data-cue="5"]').click()
+        self.assertEqual(p.get_attribute("[aria-current=true]","data-cue"),"5")
+        self.data=sample_result(500,500)
+        self.run_job(p)
+        p.locator("#frameRail").press("End")
+        self.assertEqual(p.locator("#frameSegments > span").count(),500)
+        self.assertEqual(p.get_attribute("#frameRail","aria-valuenow"),"500")
+        self.assertTrue(p.evaluate("document.documentElement.scrollWidth===innerWidth"))
+        rail=p.locator("#frameRail")
+        rail.scroll_into_view_if_needed()
+        self.assertTrue(rail.evaluate("n=>n.scrollWidth===n.clientWidth"))
+        r=rail.bounding_box()
+        p.mouse.move(r["x"]+.5,r["y"]+16)
+        p.mouse.down()
+        self.assertEqual(rail.get_attribute("aria-valuenow"),"1")
+        p.mouse.move(r["x"]+r["width"]-.5,r["y"]+16,steps=6)
+        p.mouse.up()
+        self.assertEqual(rail.get_attribute("aria-valuenow"),"500")
+        self.capture(p,"dense")
+        self.assertFalse(self.errors, self.errors)
+
+
+if __name__ == "__main__":
+    unittest.main()

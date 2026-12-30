@@ -54,7 +54,7 @@ class Preview(unittest.TestCase):
                 self.assertIn("manifest+json", headers["Content-Type"])
                 self.assertEqual(json.loads(data)["share_target"]["method"],"GET")
             if path.endswith("health"):
-                self.assertEqual(json.loads(data)["version"], "0.1.0-alpha.10")
+                self.assertEqual(json.loads(data)["version"], "0.1.0-alpha.11")
         self.assertEqual(self.request("/server.py")[0], 404)
 
     def test_remote(self):
@@ -229,6 +229,14 @@ class Preview(unittest.TestCase):
         tree=video.build_reply_tree("1",[{"rpid":"2","parent":"1"},{"rpid":"3","parent":"2"}])
         self.assertEqual(tree[0]["children"][0]["rpid"],"3")
 
+    def test_pool_status(self):
+        import time
+        cfg={"nodes":[_normalize_node(dict(id="test",name="demo",enabled=True,api_key=self.access,
+          model="sample",base_url="https://example.org/v1",capabilities=["vision","text"]))]}
+        for cooldown,count in ((0,1),(60,0)):
+            safe=pool.sanitize_pool_for_api(cfg,{"test":time.time()+cooldown})
+            self.assertEqual((safe["available_count"],safe["vision_available_count"]),(count,count))
+
     def test_pipeline(self):
         import cv2
         import numpy as np
@@ -247,6 +255,21 @@ class Preview(unittest.TestCase):
             finally:
                 writer.release()
             res=video.run_pipeline(src,out,sub,ocr_enabled=False,vlm_source="off",min_blur=0)
+            self.assertEqual(res["vision"]["status"],"skipped")
+            from unittest.mock import Mock
+            client=Mock()
+            client.available_nodes.return_value=[{}]
+            for raw,expected in [("","failed"),("invalid","failed"),("{}","failed"),
+                                 ('{"1":{"visual_desc":"可见"}}',"partial"),
+                                 (json.dumps({str(i):"画面" for i in range(1,12)}),"done")]:
+                client.chat_completion.return_value=(raw,"")
+                report=video.run_pipeline(src,out,sub,ocr_enabled=False,vlm_source="pool",pool_client=client,min_blur=0)
+                self.assertEqual(report["vision"]["status"],expected)
+                self.assertEqual(report["vision"]["described"],sum(bool(k["visual_desc"]) for k in report["keyframes"]))
+            client.chat_completion.side_effect=TimeoutError()
+            report=video.run_pipeline(src,out,sub,ocr_enabled=False,vlm_source="pool",pool_client=client,min_blur=0)
+            self.assertEqual(report["vision"]["status"],"failed")
+            self.assertIn("TimeoutError",report["vision"]["reason"])
             self.assertTrue(res["keyframes"] and res["soft_subtitles"])
             self.assertTrue(res["markdown_compact"] and res["markdown_full"])
             for name in ("timeline_report.md","timeline_report_compact.md","timeline_report_full.md","timeline.json"):

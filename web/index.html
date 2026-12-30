@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#17191e">
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="apple-touch-icon" href="/icon-192.png">
-  <title>视频多模态提取工作台 · 0.1.0-alpha.10</title>
+  <title>视频多模态提取工作台 · 0.1.0-alpha.11</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2032%2032%22%3E%3Crect%20width%3D%2232%22%20height%3D%2232%22%20rx%3D%228%22%20fill%3D%22%231d4ed8%22%2F%3E%3Crect%20x%3D%226%22%20y%3D%229%22%20width%3D%2220%22%20height%3D%2214%22%20rx%3D%223%22%20fill%3D%22none%22%20stroke%3D%22%23ffffff%22%20stroke-width%3D%222%22%2F%3E%3Cpath%20d%3D%22M13.5%2013l6%203-6%203z%22%20fill%3D%22%23ffffff%22%2F%3E%3C%2Fsvg%3E">
   <link rel="stylesheet" href="/app.css">
 </head>
@@ -23,7 +23,7 @@
         </span>
         <div class="vie-brand-text">
           <h1>视频多模态提取</h1>
-          <span class="vie-version-pill" id="versionBadge">0.1.0-alpha.10</span>
+          <span class="vie-version-pill" id="versionBadge">0.1.0-alpha.11</span>
         </div>
         <span class="vie-status-pill" id="healthPill" role="status">
           <span class="vie-status-dot" aria-hidden="true"></span>
@@ -161,7 +161,7 @@
           <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
             <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
           </svg>
-          <span id="pillCommentsText">热评 开 · 25/20</span>
+          <span id="pillCommentsText">热评 开 · 主评 25 条</span>
         </button>
         <button type="button" class="vie-chip-pill" id="pillAuth">
           <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
@@ -186,54 +186,19 @@
       <p class="vie-error-banner" id="errorBanner" hidden></p>
     </section>
 
-    <!-- 紧凑通栏进度条（日志默认收起，可随时展开） -->
+    <!-- 仅显示当前进度，完整记录另在对话框中浏览。 -->
     <section class="vie-progress-strip vie-surface" aria-label="处理进度">
-      <div class="vie-progress-strip-head">
-        <div class="vie-stepper-flow" id="stagePills">
-          <div class="vie-flow-step" data-stage="0">
-            <span class="vie-flow-dot">0</span>
-            <span class="vie-flow-label">抓取</span>
-          </div>
-          <span class="vie-flow-line" aria-hidden="true"></span>
-          <div class="vie-flow-step" data-stage="1">
-            <span class="vie-flow-dot">1</span>
-            <span class="vie-flow-label">抽帧</span>
-          </div>
-          <span class="vie-flow-line" aria-hidden="true"></span>
-          <div class="vie-flow-step" data-stage="2">
-            <span class="vie-flow-dot">2</span>
-            <span class="vie-flow-label">OCR</span>
-          </div>
-          <span class="vie-flow-line" aria-hidden="true"></span>
-          <div class="vie-flow-step" data-stage="3">
-            <span class="vie-flow-dot">3</span>
-            <span class="vie-flow-label">识图</span>
-          </div>
-          <span class="vie-flow-line" aria-hidden="true"></span>
-          <div class="vie-flow-step" data-stage="4">
-            <span class="vie-flow-dot">4</span>
-            <span class="vie-flow-label">合稿</span>
-          </div>
-        </div>
-
-        <div class="vie-progress-meta">
-          <span class="vie-muted-inline vie-tabular" id="progressElapsed">待命</span>
-          <span class="vie-tabular vie-pct-text" id="progressPct">0%</span>
-          <button type="button" class="vie-ghost-btn vie-btn-compact" id="toggleLogsBtn" aria-expanded="false" aria-controls="logBox">
-            <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
-              <path d="M4 17l6-5-6-5M12 19h8"></path>
-            </svg>
-            <span>日志</span>
-          </button>
-        </div>
+      <strong id="progressPct">0%</strong>
+      <span class="vie-log-status" id="logStatus" role="status">等待提取</span>
+      <span id="progressElapsed">0.0s</span>
+      <div class="vie-log-trigger">
+        <button type="button" class="vie-icon-control" id="toggleLogsBtn" aria-label="打开详细日志" aria-haspopup="dialog" aria-controls="logDialog" aria-expanded="false">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M7 9l3 3-3 3m6 0h4"/></svg>
+        </button>
+        <span class="vie-log-hint" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M7 9l3 3-3 3m6 0h4"/></svg>打开详细日志</span>
       </div>
-
       <div class="vie-progress-track" role="progressbar" aria-label="提取进度" aria-valuenow="0">
         <div class="vie-progress-fill" id="progressFill"></div>
-      </div>
-
-      <div class="vie-log-box" id="logBox" hidden>
-        <div class="vie-log-line vie-log-muted">在上方粘贴视频链接并点击「开始提取」，此处将实时显示进度与耗时。</div>
       </div>
     </section>
 
@@ -247,14 +212,7 @@
               <circle cx="8.5" cy="9.5" r="1.5"></circle>
               <path d="M21 15l-5-5L5 20"></path>
             </svg>
-            关键帧<span class="vie-long-label">与 OCR</span>
-          </button>
-          <button type="button" role="tab" aria-selected="false" data-tab="subtitles">
-            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
-              <rect x="3" y="5" width="18" height="14" rx="2"></rect>
-              <path d="M7 11h10M7 15h6"></path>
-            </svg>
-            字幕文本
+            画面帧与字幕
           </button>
           <button type="button" role="tab" aria-selected="false" data-tab="comments">
             <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
@@ -298,7 +256,9 @@
               <rect x="9" y="9" width="13" height="13" rx="2"></rect>
               <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
             </svg>
-            复制 Markdown
+            <span class="vie-copy-label" aria-live="polite">
+              <span>复制 Markdown</span><span>已复制</span>
+            </span>
           </button>
           <a class="vie-soft-btn is-disabled" id="downloadMdBtn" download="timeline_report.md" aria-disabled="true">
             <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -315,57 +275,86 @@
         </div>
       </div>
 
-      <div id="tabFrames" class="vie-tab-pane">
-        <div class="vie-empty-state" id="framesEmpty">尚未生成关键帧。完成提取后将在此展示缩略图、时间胶囊、OCR 文字与视觉描述。</div>
-        <div class="vie-frame-list" id="frameList"></div>
-      </div>
+      <div id="tabFrames" class="vie-review">
+        <section class="vie-player" aria-label="画面帧">
+          <div class="vie-screen">
+            <img id="frameImage" alt="" hidden>
+            <div class="vie-placeholder" id="framePlaceholder">
+              <svg width="38" height="38" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" aria-hidden="true">
+                <rect x="3" y="5" width="26" height="22" rx="5"/><path d="M4 20l7-7 6 6 4-4 8 8"/><circle cx="21" cy="11" r="2"/>
+              </svg>
+              <span id="framesEmpty">提取后在这里逐帧查看画面</span>
+            </div>
+          </div>
+          <div id="frameDeck" hidden>
+            <div class="vie-transport">
+              <button type="button" id="prevFrame" class="vie-icon-control" aria-label="上一帧" title="上一帧（←）">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" aria-hidden="true"><path d="M5 5v14m14-14L9 12l10 7z"/></svg>
+              </button>
+              <strong id="frameTime"></strong><span id="framePosition"></span>
+              <span id="frameHint" aria-hidden="true" hidden></span>
+              <button type="button" id="nextFrame" class="vie-icon-control" aria-label="下一帧" title="下一帧（→）">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" aria-hidden="true"><path d="M19 5v14M5 5l10 7-10 7z"/></svg>
+              </button>
+            </div>
+            <div id="frameRail" role="slider" aria-label="按命中顺序选择画面帧" tabindex="0" aria-valuemin="1" aria-valuemax="1" aria-valuenow="1">
+              <div id="frameSegments" aria-hidden="true"></div>
+            </div>
+            <div id="frameDescription" hidden></div>
+            <details id="frameInfo">
+              <summary><span id="ocrSummary"></span></summary>
+              <div id="frameMetadata"></div>
+            </details>
+          </div>
+        </section>
 
-      <div id="tabSubtitles" class="vie-tab-pane" hidden>
-        <div class="vie-sub-toolbar">
-          <div class="vie-sub-toolbar-group">
-            <div class="vie-seg-ctrl vie-seg-compact" role="group" aria-label="字幕来源">
-              <button type="button" data-sub-source="soft" class="is-active">软字幕</button>
-              <button type="button" data-sub-source="hard">硬字幕 OCR</button>
+        <section class="vie-transcript" aria-label="字幕联动">
+          <div class="vie-sub-toolbar">
+            <div class="vie-sub-toolbar-group vie-source-controls">
+              <div class="vie-seg-ctrl vie-seg-compact" role="group" aria-label="字幕来源">
+                <button type="button" data-sub-source="soft" class="is-active">软字幕</button>
+                <button type="button" data-sub-source="hard" aria-label="硬字幕 OCR"><span class="vie-wide">硬字幕 OCR</span><span class="vie-short">硬字幕</span></button>
+              </div>
+              <div class="vie-seg-ctrl vie-seg-compact" role="group" aria-label="字幕版本">
+                <button type="button" data-sub-version="raw" class="is-active" aria-label="原始版"><span class="vie-wide">原始版</span><span class="vie-short">原始</span></button>
+                <button type="button" data-sub-version="polished" aria-label="整理版"><span class="vie-wide">整理版</span><span class="vie-short">整理</span></button>
+              </div>
+              <div class="vie-seg-ctrl vie-seg-compact" role="group" aria-label="字幕展示模式">
+                <button type="button" data-sub-view="timestamp" class="is-active" aria-label="带时间戳"><span class="vie-wide">带时间戳</span><span class="vie-short">时间戳</span></button>
+                <button type="button" data-sub-view="paragraph" aria-label="连贯段落"><span class="vie-wide">连贯段落</span><span class="vie-short">段落</span></button>
+              </div>
             </div>
-            <div class="vie-seg-ctrl vie-seg-compact" role="group" aria-label="字幕版本">
-              <button type="button" data-sub-version="raw" class="is-active">原始版</button>
-              <button type="button" data-sub-version="polished">整理版</button>
-            </div>
-            <div class="vie-seg-ctrl vie-seg-compact" role="group" aria-label="字幕展示模式">
-              <button type="button" data-sub-view="timestamp" class="is-active">带时间戳</button>
-              <button type="button" data-sub-view="paragraph">连贯段落</button>
+            <div class="vie-sub-toolbar-group">
+              <button type="button" class="vie-soft-btn vie-btn-compact" id="reextractSubBtn" aria-label="重新提取字幕"><span class="vie-wide">重新提取字幕</span><span class="vie-short">重提</span></button>
+              <button type="button" class="vie-soft-btn vie-btn-compact" id="polishSubBtn" aria-label="重新整理字幕"><span class="vie-wide">重新整理字幕</span><span class="vie-short">重整</span></button>
+              <button type="button" class="vie-soft-btn vie-btn-compact" id="copySubBtn" disabled aria-label="复制纯字幕"><span class="vie-wide">复制纯字幕</span><span class="vie-short">复制</span></button>
+              <a class="vie-soft-btn vie-btn-compact is-disabled" id="downloadSubTxtBtn" download="subtitles.txt" aria-disabled="true" aria-label="下载 .txt"><span class="vie-wide">下载 .txt</span><span class="vie-short">TXT</span></a>
+              <a class="vie-soft-btn vie-btn-compact is-disabled" id="downloadSubSrtBtn" download="subtitles.srt" aria-disabled="true" aria-label="下载 .srt"><span class="vie-wide">下载 .srt</span><span class="vie-short">SRT</span></a>
             </div>
           </div>
-          <div class="vie-sub-toolbar-group">
-            <button type="button" class="vie-soft-btn vie-btn-compact" id="reextractSubBtn">重新提取字幕</button>
-            <button type="button" class="vie-soft-btn vie-btn-compact" id="polishSubBtn">重新整理字幕</button>
-            <button type="button" class="vie-soft-btn vie-btn-compact" id="copySubBtn" disabled>复制纯字幕</button>
-            <a class="vie-soft-btn vie-btn-compact is-disabled" id="downloadSubTxtBtn" download="subtitles.txt" aria-disabled="true">下载 .txt</a>
-            <a class="vie-soft-btn vie-btn-compact is-disabled" id="downloadSubSrtBtn" download="subtitles.srt" aria-disabled="true">下载 .srt</a>
+          <div class="vie-sub-action-drawer" id="reextractSubPanel" hidden>
+            <span class="vie-muted-inline">底部硬字幕区域（%）：</span>
+            <input type="number" id="subYMinInput" class="vie-input vie-num-mini" value="74" min="0" max="95" step="1" aria-label="字幕起始高度百分比">
+            <span class="vie-muted-inline">–</span>
+            <input type="number" id="subYMaxInput" class="vie-input vie-num-mini" value="98" min="5" max="100" step="1" aria-label="字幕结束高度百分比">
+            <button type="button" class="vie-soft-btn vie-btn-compact" id="runHardResplitBtn">按区域重拆硬字幕</button>
+            <button type="button" class="vie-accent-btn vie-btn-compact" id="runSoftSubBtn">重拉官方软字幕</button>
+            <span class="vie-muted-inline" id="subStatusNote"></span>
           </div>
-        </div>
-        <div class="vie-sub-action-drawer" id="reextractSubPanel" hidden>
-          <span class="vie-muted-inline">底部硬字幕区域（%）：</span>
-          <input type="number" id="subYMinInput" class="vie-input vie-num-mini" value="74" min="0" max="95" step="1" aria-label="字幕起始高度百分比">
-          <span class="vie-muted-inline">–</span>
-          <input type="number" id="subYMaxInput" class="vie-input vie-num-mini" value="98" min="5" max="100" step="1" aria-label="字幕结束高度百分比">
-          <button type="button" class="vie-soft-btn vie-btn-compact" id="runHardResplitBtn">按区域重拆硬字幕</button>
-          <button type="button" class="vie-accent-btn vie-btn-compact" id="runSoftSubBtn">重拉官方软字幕</button>
-          <span class="vie-muted-inline" id="subStatusNote"></span>
-        </div>
-        <div class="vie-sub-action-drawer" id="polishSubPanel" hidden>
-          <label class="vie-row-label vie-click-label" for="useAiPolishToggle">
-            <input type="checkbox" id="useAiPolishToggle">
-            <span>调用免费 API 轮换池校对（忠实原意不删减）</span>
-          </label>
-          <select id="polishThinkSelect" class="vie-input vie-select-mini" aria-label="字幕整理思考模式">
-            <option value="off" selected>关闭思考</option>
-            <option value="on">开启思考</option>
-          </select>
-          <button type="button" class="vie-accent-btn vie-btn-compact" id="runPolishSubBtn">立即整理</button>
-        </div>
-        <div class="vie-empty-state" id="subtitlesEmpty">尚未生成字幕文本。完成提取后将自动拆离画面底部硬字幕或优先显示官方软字幕。</div>
-        <div class="vie-subtitles-box" id="subtitlesBox" hidden></div>
+          <div class="vie-sub-action-drawer" id="polishSubPanel" hidden>
+            <label class="vie-row-label vie-click-label" for="useAiPolishToggle">
+              <input type="checkbox" id="useAiPolishToggle">
+              <span>调用免费 API 轮换池校对（忠实原意不删减）</span>
+            </label>
+            <select id="polishThinkSelect" class="vie-input vie-select-mini" aria-label="字幕整理思考模式">
+              <option value="off" selected>关闭思考</option>
+              <option value="on">开启思考</option>
+            </select>
+            <button type="button" class="vie-accent-btn vie-btn-compact" id="runPolishSubBtn">立即整理</button>
+          </div>
+          <div class="vie-empty-state" id="subtitlesEmpty">提取完成后，点击字幕可定位到对应画面。</div>
+          <div class="vie-subtitles-box" id="subtitlesBox" hidden></div>
+        </section>
       </div>
 
       <div id="tabComments" class="vie-tab-pane" hidden>
@@ -412,6 +401,16 @@
       <span>本工具为纯本地运行的视频多模态内容分析、学习笔记与无障碍信息辅助工具，默认仅临时解析并自动删除临时文件、不提供音视频成品下载保存；严禁用于侵犯版权、未经授权二次分发、商业盗搬或绕过平台付费限制，使用者须遵守目标平台条款与当地法律法规并自负全责。</span>
     </footer>
   </div>
+
+  <dialog class="vie-log-dialog vie-surface" id="logDialog" aria-labelledby="logTitle">
+    <div class="vie-panel-head">
+      <h2 class="vie-heading-icon" id="logTitle">详细日志</h2>
+      <button type="button" class="vie-icon-control" id="closeLogsBtn" aria-label="关闭详细日志" autofocus>
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M6 18L18 6"/></svg>
+      </button>
+    </div>
+    <div class="vie-log-box" id="logBox" aria-label="任务记录" tabindex="0">暂无日志</div>
+  </dialog>
 
   <!-- 统一宽屏五板块设置中心弹窗（零嵌套折叠，合并原侧滑抽屉与独立 API 池弹窗） -->
   <div class="vie-modal-backdrop" id="settingsModal" hidden>

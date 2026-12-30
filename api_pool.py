@@ -255,7 +255,7 @@ def sanitize_pool_for_api(cfg: dict[str, Any], cooldown_map: dict[str, float] | 
     for n in cfg.get("nodes", []):
         raw_key = str(n.get("api_key") or "")
         until = float(cmap.get(n["id"], 0.0) or 0.0)
-        cooldown_left = max(0, int(round(until - now))) if until > now else 0
+        cooldown_left = max(1, int(round(until - now))) if until > now else 0
         safe_nodes.append(
             {
                 "id": n["id"],
@@ -272,7 +272,14 @@ def sanitize_pool_for_api(cfg: dict[str, Any], cooldown_map: dict[str, float] | 
                 "cooldown_sec": cooldown_left,
             }
         )
+    # 启用计数保留给旧客户端。指示灯只统计配置完整、未冷却的节点。
+    configured = [n for n in safe_nodes if n["enabled"] and n["model"] and n["base_url"]
+                  and (n["has_key"] or n["provider"] == "local")]
+    ready = [n for n in configured if not n["cooldown_sec"]]
     return {
+        "available_count": len(ready),
+        "vision_available_count": sum("vision" in n["capabilities"] for n in ready),
+        "retry_after_sec": min((n["cooldown_sec"] for n in configured if n["cooldown_sec"]), default=0),
         "global_thinking_mode": cfg.get("global_thinking_mode", "off"),
         "nodes": safe_nodes,
         "enabled_count": sum(1 for x in safe_nodes if x["enabled"] and (x["has_key"] or x["provider"] == "local")),

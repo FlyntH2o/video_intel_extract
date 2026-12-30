@@ -94,23 +94,6 @@
 
   const $ = (id) => document.getElementById(id);
 
-  function createCheckSvg() {
-    const ns = 'http://www.w3.org/2000/svg';
-    const svg = document.createElementNS(ns, 'svg');
-    svg.setAttribute('viewBox', '0 0 24 24');
-    svg.setAttribute('width', '12');
-    svg.setAttribute('height', '12');
-    svg.setAttribute('fill', 'none');
-    svg.setAttribute('stroke', 'currentColor');
-    svg.setAttribute('stroke-width', '2.6');
-    svg.setAttribute('stroke-linecap', 'round');
-    svg.setAttribute('stroke-linejoin', 'round');
-    const path = document.createElementNS(ns, 'path');
-    path.setAttribute('d', 'M20 6L9 17l-5-5');
-    svg.append(path);
-    return svg;
-  }
-
   function setError(msg) {
     const el = $('errorBanner');
     if (!msg) {
@@ -302,7 +285,7 @@
 
     const cmtOn = $('fetchCommentsToggle') ? $('fetchCommentsToggle').checked : true;
     const pc = $('pillCommentsText');
-    if (pc) pc.textContent = cmtOn ? `热评 开 · ${Math.round(state.params.commentLimit)}/${Math.round(state.params.subReplyLimit)}` : '热评 关';
+    if (pc) pc.textContent = cmtOn ? '热评 开 · 主评 ' + Math.round(state.params.commentLimit) + ' 条' : '热评 关';
     $('pillComments')?.classList.toggle('is-on', cmtOn);
 
     const cookiesFile = $('cookiesFileInput') ? $('cookiesFileInput').value.trim() : '';
@@ -318,8 +301,8 @@
     const poolCnt = Number(state.poolEnabledCount || 0);
     const poolTxt = $('pillPoolText');
     if (poolTxt) poolTxt.textContent = `API 池 ${poolCnt} 可用`;
-    const poolDot = $('pillPoolDot');
-    if (poolDot) poolDot.classList.toggle('is-on', poolCnt > 0);
+    document.documentElement.dataset.poolReady = String(poolCnt > 0);
+    $('poolCountBadge').textContent = String(poolCnt);
     $('pillPool')?.classList.toggle('is-on', poolCnt > 0);
 
     const pv = $('pillVlmText');
@@ -448,14 +431,6 @@
     document.querySelector('.vie-app').inert = false;
     settingsTrigger?.focus({preventScroll:true});
     $('openSettingsBtn')?.setAttribute('aria-expanded', 'false');
-  }
-
-  function setLogsExpanded(expanded) {
-    const box = $('logBox');
-    const btn = $('toggleLogsBtn');
-    if (!box || !btn) return;
-    box.hidden = !expanded;
-    btn.setAttribute('aria-expanded', String(Boolean(expanded)));
   }
 
   function normBaseUrl(url) {
@@ -1048,7 +1023,13 @@
 
   function bindTabs() {
     const tabBtns = document.querySelectorAll('[data-tab]');
-    tabBtns.forEach((btn) => {
+    tabBtns.forEach(btn => {
+      const id = btn.dataset.tab;
+      const panel = $('tab' + id[0].toUpperCase() + id.slice(1));
+      btn.id = id + 'Tab';
+      btn.setAttribute('aria-controls',panel.id);
+      panel.setAttribute('role','tabpanel');
+      panel.setAttribute('aria-labelledby',btn.id);
       btn.addEventListener('click', () => {
         const target = btn.dataset.tab;
         tabBtns.forEach((b) => {
@@ -1057,7 +1038,7 @@
           b.setAttribute('aria-selected', String(active));
         });
         $('tabFrames').hidden = target !== 'frames';
-        $('tabSubtitles').hidden = target !== 'subtitles';
+        if (target === 'frames' && review.active) highlightCaption(Number(review.active.dataset.cue));
         $('tabComments').hidden = target !== 'comments';
         $('tabMarkdown').hidden = target !== 'markdown';
       });
@@ -1068,45 +1049,76 @@
     return String(raw || '').replace(/^\[\d+\/\d+\]\s*/, '');
   }
 
-  function appendLogs(logs) {
+  // 状态条保留一行，日志正文只在打开时构建，不抢用户查看旧记录的滚动位置。
+  let taskLogs = [], localLogs = [], latestStatus = '';
+  function renderLogDialog() {
     const box = $('logBox');
-    const nodes = [];
-    for (const row of logs || []) {
+    if (!$('logDialog').open) return;
+    const follow = box.scrollHeight - box.scrollTop - box.clientHeight < 12;
+    const lines = [...taskLogs, ...localLogs].sort((a,b) => a.ts.localeCompare(b.ts));
+    if (!lines.length) {
+      box.textContent = '暂无日志';
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    for (const row of lines) {
       const line = document.createElement('div');
       line.className = 'vie-log-line';
       const ts = document.createElement('span');
       ts.className = 'vie-log-muted';
-      ts.textContent = `${row.ts} · `;
-      const msg = document.createElement('span');
-      msg.textContent = cleanLogMessage(row.message);
-      line.append(ts, msg);
-      nodes.push(line);
+      ts.textContent = row.ts + ' · ';
+      line.append(ts, cleanLogMessage(row.message));
+      frag.append(line);
     }
-    if (nodes.length > 0) {
-      box.replaceChildren(...nodes);
-      box.scrollTop = box.scrollHeight;
-    }
+    box.replaceChildren(frag);
+    if (follow) box.scrollTop = box.scrollHeight;
   }
 
-  function updateStagePills(currentStage, status, hasStage0) {
-    document.querySelectorAll('.vie-flow-step').forEach((step) => {
-      const s = Number(step.dataset.stage || 0);
-      const dot = step.querySelector('.vie-flow-dot');
-      step.classList.remove('is-active', 'is-done', 'is-skipped');
-      if (s === 0 && !hasStage0) {
-        step.classList.add('is-skipped');
-        dot.textContent = '0';
-        return;
-      }
-      if (status === 'done' || s < currentStage) {
-        step.classList.add('is-done');
-        dot.replaceChildren(createCheckSvg());
-      } else {
-        dot.textContent = String(s);
-        if (s === currentStage && status === 'running') {
-          step.classList.add('is-active');
-        }
-      }
+  function showStatus(text) {
+    if (latestStatus === text) return;
+    latestStatus = text;
+    const line = $('logStatus');
+    line.textContent = text;
+    if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      line.animate([{opacity:0.35, transform:'translateY(4px)'},{opacity:1,transform:'none'}], {duration:160});
+    }
+    renderLogDialog();
+  }
+
+  function appendLogs(logs) {
+    if (!logs?.length) return;
+    const prev = taskLogs.at(-1), last = logs.at(-1);
+    const changed = !prev || prev.ts !== last.ts || prev.message !== last.message || taskLogs.length !== logs.length;
+    taskLogs = logs;
+    if (!changed) return;
+    const text = cleanLogMessage(last.message);
+    if (latestStatus === text) renderLogDialog();
+    else showStatus(text);
+  }
+
+  function appendLocalLog(message) {
+    localLogs.push({ts: new Date().toTimeString().slice(0,8), message});
+    if (localLogs.length > 240) localLogs.shift();
+    showStatus(message);
+  }
+
+  function bindLogs() {
+    const dialog = $('logDialog');
+    const btn = $('toggleLogsBtn');
+    btn.onclick = () => {
+      dialog.showModal();
+      btn.setAttribute('aria-expanded','true');
+      renderLogDialog();
+      $('logBox').scrollTop = $('logBox').scrollHeight;
+    };
+    $('closeLogsBtn').onclick = () => dialog.close();
+    dialog.addEventListener('click', e => {
+      const r = dialog.getBoundingClientRect();
+      if (e.target === dialog && (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom)) dialog.close();
+    });
+    dialog.addEventListener('close', () => {
+      btn.setAttribute('aria-expanded','false');
+      btn.focus({preventScroll:true});
     });
   }
 
@@ -1149,7 +1161,11 @@
       a.setAttribute('aria-disabled', 'true');
     });
 
-    $('frameList').replaceChildren();
+    renderFrameRail([]);
+    review.captions = [];
+    review.starts = [];
+    review.active = null;
+    $('subStatusNote').textContent = '';
     const empty = $('framesEmpty');
     empty.hidden = false;
     empty.textContent = placeholderText;
@@ -1172,137 +1188,239 @@
     const polished = Array.isArray(res.polished_subtitles) ? res.polished_subtitles : [];
     if (state.subVersion === 'polished' && polished.length > 0) return polished;
     if (state.subSource === 'hard') return hard;
-    if (state.subSource === 'soft') return soft.length > 0 ? soft : hard;
+    if (state.subSource === 'soft') return soft;
     return res.raw_subtitles || soft || hard;
   }
 
-  function renderSubtitles() {
-    const list = getActiveSubtitles();
-    const box = $('subtitlesBox');
-    const empty = $('subtitlesEmpty');
-    $('copySubBtn').disabled = list.length === 0;
-    if (!list.length) {
-      box.replaceChildren();
-      box.hidden = true;
-      empty.hidden = false;
-      empty.textContent = state.subSource === 'soft'
-        ? '当前无官方软字幕，可切换「硬字幕 OCR」查看或点击「重新提取字幕」。'
-        : '当前暂无硬字幕 OCR 记录，可点击「重新提取字幕」调整底部区域重拆。';
-      return;
-    }
-    empty.hidden = true;
-    box.hidden = false;
-    if (state.subView === 'paragraph') {
-      const p = document.createElement('p');
-      p.className = 'vie-sub-para';
-      p.textContent = list.map((s) => String(s.text || '').trim()).filter(Boolean).join(' ');
-      box.replaceChildren(p);
-      return;
-    }
-    const rows = list.map((s) => {
-      const row = document.createElement('div');
-      row.className = 'vie-sub-line';
-      const ts = document.createElement('span');
-      ts.className = 'vie-sub-ts';
-      ts.textContent = s.start_str || '';
-      const txt = document.createElement('span');
-      txt.textContent = String(s.text || '').trim();
-      row.append(ts, txt);
-      return row;
-    });
-    box.replaceChildren(...rows);
+  // 命中帧按时间排序，进度条按帧等分。视频时间与界面序号分开处理。
+  const review = { frames: [], times: [], captions: [], starts: [], index: -1, active: null };
+
+  function clockLabel(sec) {
+    const n = Math.max(0, Math.floor(Number(sec) || 0));
+    const pad = x => String(x).padStart(2, '0');
+    return (n >= 3600 ? pad(Math.floor(n / 3600)) + ':' : '') +
+      pad(Math.floor(n / 60) % 60) + ':' + pad(n % 60);
   }
 
-  function renderFramesList(keyframes) {
-    const list = $('frameList');
-    const empty = $('framesEmpty');
-    if (!keyframes || !keyframes.length) {
-      list.replaceChildren();
-      empty.hidden = false;
-      empty.textContent = '未提取到满足阈值的关键帧，可尝试降低 diff 阈值。';
+  function nearestIndex(times, time, intervals) {
+    if (!times.length) return -1;
+    let lo = 0, hi = times.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (times[mid] < time) lo = mid + 1;
+      else hi = mid;
+    }
+    if (!lo || times[lo] === time) return lo;
+    if (lo === times.length || (intervals && Number(intervals[lo - 1].end_sec) > time)) return lo - 1;
+    return time - times[lo - 1] <= times[lo] - time ? lo - 1 : lo;
+  }
+
+  function highlightCaption(i, scroll = true) {
+    const box = $('subtitlesBox');
+    const row = box.children[i];
+    if (row !== review.active) {
+      review.active?.removeAttribute('aria-current');
+      review.active = row || null;
+      row?.setAttribute('aria-current', 'true');
+    }
+    if (!row || !scroll || !box.clientHeight) return;
+    // 仅移动字幕容器，不让主页面随拖动来回跳。
+    const top = row.getBoundingClientRect().top - box.getBoundingClientRect().top;
+    const dest = box.scrollTop + top - Math.max(0, (box.clientHeight - row.offsetHeight) / 2);
+    box.scrollTo({top: dest, behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth'});
+  }
+
+  function showFrame(index, caption = null) {
+    const { frames, times, starts, captions } = review;
+    if (!frames.length) return;
+    const i = Math.max(0, Math.min(frames.length - 1, index));
+    const frame = frames[i];
+    if (i !== review.index) {
+      const rail = $('frameRail');
+      const nodes = $('frameSegments').children;
+      nodes[review.index]?.classList.remove('is-selected');
+      review.index = i;
+      const segment = nodes[i];
+      segment.classList.add('is-selected');
+      const time = clockLabel(times[i]);
+      $('framePosition').textContent = '#' + (i + 1) + ' / ' + frames.length;
+      $('frameTime').textContent = time;
+      rail.setAttribute('aria-valuenow', String(i + 1));
+      rail.setAttribute('aria-valuetext', '第 ' + (i + 1) + ' 帧，' + time);
+      $('prevFrame').disabled = i === 0;
+      $('nextFrame').disabled = i === frames.length - 1;
+      const image = $('frameImage');
+      image.alt = '关键帧 ' + (i + 1) + '，' + time;
+      image.hidden = false;
+      $('framePlaceholder').hidden = true;
+      image.src = frame.frame_url;
+      const text = frame.screen_text || frame.ocr_text;
+      const desc = (frame.visual_desc || '').trim();
+      const visual = $('frameDescription');
+      visual.textContent = desc ? '视觉描述 · ' + desc : '';
+      visual.hidden = !desc;
+      visual.scrollTop = 0;
+      $('ocrSummary').textContent = text ? '画面文字 · ' + text : frame.subtitle_text || '帧信息';
+      $('frameMetadata').textContent = [
+        '变化 ' + Number(frame.diff_score || 0).toFixed(2) + '   清晰度 ' + Number(frame.blur_score || 0).toFixed(1)
+          + '   OCR ' + (frame.ocr_boxes || 0) + ' 段',
+        text && '画面文字  ' + text,
+        frame.subtitle_text && '画面字幕  ' + frame.subtitle_text
+      ].filter(Boolean).join('\n');
+      $('frameMetadata').scrollTop = 0;
+    }
+    highlightCaption(caption ?? nearestIndex(starts, times[i], captions), caption === null);
+  }
+
+  function renderFrameRail(input) {
+    const { index } = review;
+    const frames = (input || []).filter(f => f.frame_url && Number.isFinite(Number(f.timestamp_sec)))
+      .sort((a,b) => a.timestamp_sec - b.timestamp_sec);
+    review.frames = frames;
+    review.times = frames.map(f => Number(f.timestamp_sec));
+    review.index = -1;
+    const segments = $('frameSegments');
+    segments.replaceChildren();
+    $('frameDeck').hidden = !frames.length;
+    $('framePlaceholder').hidden = !!frames.length;
+    $('frameHint').hidden = true;
+    if (!frames.length) {
+      $('frameImage').removeAttribute('src');
+      $('frameImage').hidden = true;
+      $('frameInfo').open = false;
+      $('framesEmpty').textContent = '未命中画面帧，可调低抽帧阈值后重试。';
       return;
     }
-
-    empty.hidden = true;
-    const cards = keyframes.map((kf) => {
-      const card = document.createElement('article');
-      card.className = 'vie-frame-card';
-
-      const img = document.createElement('img');
-      img.className = 'vie-frame-thumb';
-      img.loading = 'lazy';
-      img.alt = `关键帧 #${kf.index} ${kf.timestamp_str}`;
-      img.src = kf.frame_url;
-
-      const body = document.createElement('div');
-      body.className = 'vie-frame-body';
-
-      const pills = document.createElement('div');
-      pills.className = 'vie-capsule-row';
-
-      const timePill = document.createElement('span');
-      timePill.className = 'vie-time-pill';
-      timePill.textContent = kf.timestamp_str;
-
-      const idxPill = document.createElement('span');
-      idxPill.className = 'vie-meta-pill';
-      idxPill.textContent = `帧 #${kf.index}`;
-
-      const diffPill = document.createElement('span');
-      diffPill.className = 'vie-meta-pill is-neutral';
-      diffPill.textContent = `变化 ${Number(kf.diff_score).toFixed(2)}`;
-
-      const blurPill = document.createElement('span');
-      blurPill.className = 'vie-meta-pill is-neutral';
-      blurPill.textContent = `清晰 ${Number(kf.blur_score).toFixed(1)}`;
-
-      pills.append(timePill, idxPill, diffPill, blurPill);
-      if (kf.ocr_boxes > 0) {
-        const ocrPill = document.createElement('span');
-        ocrPill.className = 'vie-meta-pill';
-        ocrPill.textContent = `OCR ${kf.ocr_boxes} 段`;
-        pills.append(ocrPill);
+    // 长片使用逐帧刻度，避免一次下载成百上千张原图。
+    const dense = frames.length > 36;
+    segments.classList.toggle('is-dense', dense);
+    segments.classList.toggle('is-packed', frames.length >= 120);
+    const frag = document.createDocumentFragment();
+    for (const frame of frames) {
+      const seg = document.createElement('span');
+      if (!dense) {
+        const thumb = document.createElement('img');
+        thumb.alt = '';
+        thumb.loading = 'lazy';
+        thumb.decoding = 'async';
+        thumb.src = frame.frame_url;
+        seg.append(thumb);
       }
-      if (kf.visual_desc) {
-        const vlmPill = document.createElement('span');
-        vlmPill.className = 'vie-meta-pill';
-        vlmPill.textContent = 'VLM';
-        pills.append(vlmPill);
-      }
-      body.append(pills);
+      frag.append(seg);
+    }
+    segments.append(frag);
+    $('frameRail').setAttribute('aria-valuemax', String(frames.length));
+    showFrame(Math.max(index, 0));
+  }
 
-      if (kf.screen_text || kf.subtitle_text) {
-        if (kf.screen_text) {
-          const sp = document.createElement('p');
-          sp.className = 'vie-frame-text';
-          sp.textContent = `画面文字：${kf.screen_text}`;
-          body.append(sp);
-        }
-        if (kf.subtitle_text) {
-          const subP = document.createElement('p');
-          subP.className = 'vie-frame-sub';
-          subP.textContent = `画面字幕：${kf.subtitle_text}`;
-          body.append(subP);
-        }
+  function renderSubtitles() {
+    for (const b of document.querySelectorAll('[data-sub-view],[data-sub-source],[data-sub-version]')) {
+      b.setAttribute('aria-pressed',String(b.classList.contains('is-active')));
+    }
+    const list = getActiveSubtitles().slice().sort((a,b) => a.start_sec - b.start_sec);
+    const box = $('subtitlesBox');
+    review.active = null;
+    review.captions = list;
+    review.starts = list.map(s => Number(s.start_sec) || 0);
+    $('copySubBtn').disabled = !list.length;
+    box.hidden = !list.length;
+    $('subtitlesEmpty').hidden = !!list.length;
+    $('subtitlesEmpty').textContent = state.subSource === 'hard'
+      ? '暂无硬字幕，可重新提取或调整字幕区域。' : '暂无软字幕，可重提或切换至硬字幕。';
+    const para = state.subView === 'paragraph';
+    box.classList.toggle('is-paragraph', para);
+    const frag = document.createDocumentFragment();
+    list.forEach((s,i) => {
+      const row = document.createElement(para ? 'span' : 'button');
+      row.className = 'vie-sub-line';
+      row.dataset.cue = String(i);
+      if (para) {
+        row.tabIndex = 0;
+        row.setAttribute('role','button');
+        row.title = clockLabel(review.starts[i]);
       } else {
-        const ocrP = document.createElement('p');
-        ocrP.className = 'vie-frame-text';
-        ocrP.textContent = kf.ocr_text ? `画面文字：${kf.ocr_text}` : '未检出明显画面文字。';
-        body.append(ocrP);
+        row.type = 'button';
+        const ts = document.createElement('span');
+        ts.className = 'vie-sub-ts';
+        ts.textContent = s.start_str || clockLabel(review.starts[i]);
+        row.append(ts);
       }
-
-      if (kf.visual_desc) {
-        const descP = document.createElement('p');
-        descP.className = 'vie-frame-sub';
-        descP.textContent = `视觉描述：${kf.visual_desc}`;
-        body.append(descP);
-      }
-
-      card.append(img, body);
-      return card;
+      const txt = document.createElement('span');
+      txt.textContent = String(s.text || '').trim();
+      row.append(txt);
+      frag.append(row);
+      if (para) frag.append(' ');
     });
+    box.replaceChildren(frag);
+    if (review.index >= 0) highlightCaption(nearestIndex(review.starts, review.times[review.index], list));
+  }
 
-    list.replaceChildren(...cards);
+  function bindReview() {
+    const rail = $('frameRail');
+    const hint = $('frameHint');
+    const box = $('subtitlesBox');
+    let dragging = null;
+    function locate(e) {
+      const rect = $('frameSegments').getBoundingClientRect();
+      if (!rect.width || !review.frames.length) return;
+      const i = Math.max(0, Math.min(review.frames.length - 1,
+        e.clientX < rect.left + 1 ? 0 : e.clientX >= rect.right - 1 ? review.frames.length - 1 :
+        Math.floor((e.clientX - rect.left) / rect.width * review.frames.length)));
+      hint.textContent = '#' + (i + 1) + ' · ' + clockLabel(review.times[i]);
+      hint.hidden = false;
+      if (dragging === e.pointerId && i !== review.index) showFrame(i);
+    }
+    rail.addEventListener('pointerdown', e => {
+      if (e.button !== 0 || !e.isPrimary || dragging !== null) return;
+      dragging = e.pointerId;
+      rail.focus({preventScroll:true});
+      rail.setPointerCapture(dragging);
+      locate(e);
+    });
+    rail.addEventListener('pointermove', locate);
+    rail.addEventListener('pointerleave', () => { if (dragging === null) hint.hidden = true; });
+    for (const type of ['pointerup','lostpointercapture','pointercancel']) {
+      rail.addEventListener(type, e => {
+        if (e.pointerId !== dragging) return;
+        dragging = null;
+        hint.hidden = true;
+      });
+    }
+    $('prevFrame').onclick = () => showFrame(review.index - 1);
+    $('nextFrame').onclick = () => showFrame(review.index + 1);
+    $('frameImage').onerror = () => {
+      if (!$('frameImage').hasAttribute('src')) return;
+      $('frameImage').hidden = true;
+      $('framePlaceholder').hidden = false;
+      $('framesEmpty').textContent = '这张帧图未能载入，请切换画面。';
+    };
+    box.addEventListener('click', e => {
+      const row = e.target.closest('[data-cue]');
+      if (!row) return;
+      const i = Number(row.dataset.cue);
+      if (review.frames.length) showFrame(nearestIndex(review.times, review.starts[i]), i);
+      else highlightCaption(i, false);
+    });
+    box.addEventListener('keydown', e => {
+      if (e.target.matches('span[data-cue]') && (e.key === 'Enter' || e.key === ' ')) {
+        e.preventDefault();
+        e.target.click();
+      }
+    });
+    document.addEventListener('keydown', e => {
+      if (!review.frames.length || $('tabFrames').hidden || !$('settingsModal').hidden ||
+          $('logDialog').open || !$('quickPopover').hidden || e.isComposing || e.defaultPrevented ||
+          e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || e.target.isContentEditable ||
+          e.target.closest('input,textarea,select,[data-input-mode]')) return;
+      let next;
+      if (e.key === 'ArrowLeft') next = review.index - 1;
+      else if (e.key === 'ArrowRight') next = review.index + 1;
+      else if (e.target === rail && e.key === 'Home') next = 0;
+      else if (e.target === rail && e.key === 'End') next = review.frames.length - 1;
+      else return;
+      e.preventDefault();
+      showFrame(next);
+    });
   }
 
   function buildTreeDom(nodes, depth) {
@@ -1473,6 +1591,8 @@
     const commentsArr = Array.isArray(result.comments) ? result.comments : [];
     const softArr = Array.isArray(result.soft_subtitles) ? result.soft_subtitles : [];
     const hardArr = Array.isArray(result.hard_subtitles) ? result.hard_subtitles : [];
+    state.subVersion = 'raw';
+    document.querySelectorAll('[data-sub-version]').forEach(b => b.classList.toggle('is-active', b.dataset.subVersion === 'raw'));
     if (softArr.length === 0 && hardArr.length > 0) state.subSource = 'hard';
     else if (softArr.length > 0) state.subSource = 'soft';
     document.querySelectorAll('[data-sub-source]').forEach((b) => b.classList.toggle('is-active', b.dataset.subSource === state.subSource));
@@ -1489,7 +1609,7 @@
     $('metricFrames').textContent = String((result.keyframes || []).length);
     $('metricSubs').textContent = String(result.subtitles_count || 0);
     $('metricComments').textContent = String(commentsArr.length);
-    renderFramesList(result.keyframes || []);
+    renderFrameRail(result.keyframes || []);
     renderSubtitles();
     renderComments(commentsArr);
 
@@ -1549,15 +1669,21 @@
         $('progressPct').textContent = data.percent + '%';
         $('progressFill').style.width = data.percent + '%';
         $('progressFill').parentElement.setAttribute('aria-valuenow', String(data.percent));
-        updateStagePills(data.stage, data.status, Boolean(data.has_stage0));
         appendLogs(data.logs);
         if (data.status === 'done') {
           finish('', data.result?.timings?.total_sec);
           renderResults(data.result);
+          const frames = data.result.keyframes || [];
+          const n = frames.filter(f => f.visual_desc?.trim()).length;
+          const vision = data.result.vision;
+          const note = n ? '识图 ' + n + '/' + frames.length + ' 帧'
+            : (vision?.status === 'failed' ? '识图失败' : '识图跳过') + (vision?.reason ? ' · ' + vision.reason : '');
+          showStatus('已完成 · ' + note);
+          if (vision && vision.status !== 'skipped') loadPoolConfig(true);
         } else if (data.status === 'cancelled' || data.status === 'error') {
           const stopped = data.status === 'cancelled';
           finish(stopped ? '已中止' : '失败');
-          setLogsExpanded(true);
+          appendLocalLog(stopped ? '已中止' : data.error || '提取失败');
           setError(stopped ? '任务已中止。' : data.error || '提取失败');
         } else {
           state.pollTimer = setTimeout(tick, 650);
@@ -1570,6 +1696,7 @@
           state.pollTimer = setTimeout(tick, wait * 1000);
         } else {
           finish('异常');
+          appendLocalLog('进度连接异常');
           setError(err.message + '。后台任务可能仍在运行，请勿重复提交。');
         }
       }
@@ -1599,6 +1726,9 @@
     $('progressFill').parentElement.setAttribute('aria-valuenow', '0');
     $('progressPct').textContent = '0%';
     $('progressFill').style.width = '0%';
+    taskLogs = [];
+    localLogs = [];
+    showStatus('正在准备任务…');
     startElapsedTimer();
     resetResultView('等待本次任务产出...');
 
@@ -1658,11 +1788,12 @@
       state.currentJobId = data.job_id;
       $('stopBtn').hidden = false;
       $('stopBtn').disabled = false;
-      updateStagePills(data.has_stage0 ? 0 : 1, 'running', Boolean(data.has_stage0));
+      showStatus('任务已提交');
       pollJob(data.job_id);
     } catch (err) {
       stopElapsedTimer();
-      $('progressElapsed').textContent = '待命';
+      $('progressElapsed').textContent = '失败';
+      appendLocalLog(err.message);
       runBtn.disabled = false;
       $('runBtnLabel').textContent = '开始提取';
       $('stopBtn').hidden = true;
@@ -1731,20 +1862,6 @@
     }
   }
 
-  function appendLocalLog(msg) {
-    const box = $('logBox');
-    const line = document.createElement('div');
-    line.className = 'vie-log-line';
-    const ts = document.createElement('span');
-    ts.className = 'vie-log-muted';
-    ts.textContent = `${new Date().toTimeString().slice(0, 8)} · `;
-    const span = document.createElement('span');
-    span.textContent = msg;
-    line.append(ts, span);
-    box.append(line);
-    box.scrollTop = box.scrollHeight;
-  }
-
   async function runReextractSubtitles(mode) {
     if (!state.currentJobId) {
       setError('请先完成一次提取任务后再单独重提或整理字幕。');
@@ -1795,7 +1912,7 @@
       $('markdownPre').textContent = state.currentMarkdown;
       $('metricSubs').textContent = String((data.polished_subtitles && data.polished_subtitles.length) || (data.raw_subtitles || []).length);
       $('subStatusNote').textContent = data.note || '';
-      renderFramesList(data.keyframes || []);
+      renderFrameRail(data.keyframes || []);
       renderSubtitles();
       appendLocalLog(data.note || '字幕已更新');
     } catch (err) {
@@ -1857,12 +1974,15 @@
     }
   }
 
-  function renderPoolBadge(enabledCount, visionCount) {
-    state.poolEnabledCount = Number(enabledCount || 0);
-    if (typeof visionCount === 'number') state.poolVisionCount = visionCount;
-    $('poolCountBadge').textContent = String(state.poolEnabledCount);
-    $('poolStatusDot').classList.toggle('is-on', state.poolEnabledCount > 0);
+  let poolWake;
+  function renderPoolBadge(data) {
+    state.poolEnabledCount = data.available_count ?? data.enabled_count ?? 0;
+    state.poolVisionCount = data.vision_available_count ?? data.vision_enabled_count ?? 0;
     updateStatusPills();
+    clearTimeout(poolWake);
+    if (data.retry_after_sec > 0) {
+      poolWake = setTimeout(() => loadPoolConfig(true), (data.retry_after_sec + 1) * 1000);
+    }
   }
 
   function renderPoolModal() {
@@ -2077,21 +2197,19 @@
     list.replaceChildren(...cards);
   }
 
-  async function loadPoolConfig() {
+  async function loadPoolConfig(statusOnly = false) {
     try {
       const resp = await fetch('/api/pool');
       const data = await resp.json();
       if (resp.ok && data.ok) {
+        renderPoolBadge(data);
+        if (statusOnly) return;
         state.poolConfig = {
           global_thinking_mode: data.global_thinking_mode || 'off',
           nodes: Array.isArray(data.nodes) ? data.nodes : [],
           presets: Array.isArray(data.presets) ? data.presets : [],
         };
-        const visCnt = typeof data.vision_enabled_count === 'number'
-          ? data.vision_enabled_count
-          : state.poolConfig.nodes.filter((x) => x.enabled && x.has_key && (x.capabilities || []).includes('vision')).length;
-        renderPoolBadge(data.enabled_count || 0, visCnt);
-        if (!state.vlmSourceTouched && visCnt > 0) {
+        if (!state.vlmSourceTouched && state.poolVisionCount > 0) {
           setVlmSourceUI('pool');
         }
       }
@@ -2115,15 +2233,13 @@
       const data = await resp.json();
       if (!resp.ok || !data.ok) throw new Error(data.error || '保存失败');
       state.poolConfig.nodes = data.nodes || [];
-      const visCnt = typeof data.vision_enabled_count === 'number'
-        ? data.vision_enabled_count
-        : state.poolConfig.nodes.filter((x) => x.enabled && x.has_key && (x.capabilities || []).includes('vision')).length;
-      renderPoolBadge(data.enabled_count || 0, visCnt);
+      renderPoolBadge(data);
+      const visCnt = state.poolVisionCount;
       if (!state.vlmSourceTouched && visCnt > 0) {
         setVlmSourceUI('pool');
       }
       renderPoolModal();
-      $('poolSaveHint').textContent = `已保存至本机 api_pool.local.json（已启用可用节点：${data.enabled_count || 0}，视觉节点：${visCnt}）。`;
+      $('poolSaveHint').textContent = '已保存 · 可用节点 ' + state.poolEnabledCount + ' · 视觉节点 ' + visCnt;
     } catch (err) {
       $('poolSaveHint').textContent = `保存失败：${err.message}`;
     } finally {
@@ -2170,9 +2286,8 @@
       try {
         await navigator.clipboard.writeText(text);
         const btn = $('copySubBtn');
-        const old = btn.textContent;
-        btn.textContent = '已复制';
-        setTimeout(() => { btn.textContent = old; }, 1200);
+        btn.classList.add('is-copied');
+        setTimeout(() => btn.classList.remove('is-copied'), 1200);
       } catch (err) {
         setError(`复制纯字幕失败：${err.message}`);
       }
@@ -2253,10 +2368,6 @@
     $('pillVlm').addEventListener('click', () => openSettingsModal('vision'));
     $('pillPool').addEventListener('click', () => openSettingsModal('vision'));
 
-    $('toggleLogsBtn').addEventListener('click', () => {
-      setLogsExpanded($('logBox').hidden);
-    });
-
     document.addEventListener('click', (e) => {
       const pop = $('quickPopover');
       if (!pop || pop.hidden) return;
@@ -2305,12 +2416,34 @@
     }
   }
 
+  // 触屏滚动或取消时及时释放按压态，避免移动端悬停粘住。
+  function bindPressFeedback() {
+    const pressed = new Map();
+    function release(id) {
+      pressed.get(id)?.classList.remove('is-pressed');
+      pressed.delete(id);
+    }
+    document.addEventListener('pointerdown', e => {
+      if (e.pointerType === 'mouse') return;
+      const btn = e.target.closest('button,a.vie-soft-btn,[role=button],summary,.vie-switch,.vie-dropzone');
+      if (!btn || btn.matches(':disabled,.is-disabled,[aria-disabled=true],:has(input:disabled)')) return;
+      pressed.set(e.pointerId,btn);
+      btn.classList.add('is-pressed');
+    }, true);
+    for (const type of ['pointerup','pointercancel','lostpointercapture']) {
+      document.addEventListener(type, e => release(e.pointerId), true);
+    }
+    window.addEventListener('blur', () => pressed.forEach((v,id) => release(id)));
+  }
+
   function init() {
     restoreSavedCookiePath();
     loadPreferences();
     renderParams();
     renderPresetUI(detectPreset());
-    setLogsExpanded(false);
+    bindPressFeedback();
+    bindReview();
+    bindLogs();
     setVlmSourceUI(state.vlmSource);
     updateQualityLockUI();
     bindTooltips();
@@ -2326,14 +2459,15 @@
 
     $('runBtn').addEventListener('click', startExtract);
     $('stopBtn').addEventListener('click', cancelCurrentJob);
+    let copyTimer;
     $('copyMdBtn').addEventListener('click', async () => {
       if (!state.currentMarkdown) return;
       try {
         await navigator.clipboard.writeText(state.currentMarkdown);
         const btn = $('copyMdBtn');
-        const old = btn.lastChild.textContent;
-        btn.lastChild.textContent = ' 已复制';
-        setTimeout(() => { btn.lastChild.textContent = old; }, 1200);
+        clearTimeout(copyTimer);
+        btn.classList.add('is-copied');
+        copyTimer = setTimeout(() => btn.classList.remove('is-copied'), 1200);
       } catch (err) {
         setError(`复制失败：${err.message}`);
       }

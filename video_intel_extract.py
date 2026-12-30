@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-视频内容多模态提取工具（本地优先、省词元原型 0.1.0-alpha.10）
+视频内容多模态提取工具（本地优先、省词元原型 0.1.0-alpha.11）
 管线流程：
 1. 低帧率扫描 + 像素差值/感知哈希去重 + 大跳变区间二分补帧 + 稳定性/清晰度过滤
 2. 本地离线 RapidOCR 提取画面文字，按文本相似度去重
@@ -35,7 +35,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-APP_VERSION = "0.1.0-alpha.10"
+APP_VERSION = "0.1.0-alpha.11"
 
 
 class JobCancelledError(Exception):
@@ -1148,7 +1148,8 @@ def _apply_vlm_parsed_batch(batch: list[KeyframeItem], raw: str) -> None:
         if val is None:
             val = parsed.get(f"#{item.index}")
         if isinstance(val, dict):
-            desc = str(val.get("visual_desc") or val.get("desc") or "").strip()
+            value = val.get("visual_desc") or val.get("desc") or val.get("description")
+            desc = value.strip() if isinstance(value, str) else ""
             screen = str(val.get("screen_text") or "").strip()
             sub = str(val.get("subtitle_text") or "").strip()
             if desc:
@@ -2902,76 +2903,56 @@ def run_pipeline(
     if extract_text_and_subs:
         mode_tag = f"{mode_tag}+文字/硬字幕"
 
+    # 识图结果只按实际生成的逐帧描述判定。批次结束或仅提取到 OCR 均不等于成功。
+    use_pool = vsrc in ("pool", "auto") and has_pool_vision
+    reason = ""
     if vsrc == "off":
-        stage3_sec = 0.0
-        if not ocr_enabled:
-            _emit(progress_cb, 3, 84, "[3/4] 已关闭离线 OCR 且未启用视觉模型，本次仅抽帧与抓官方软字幕/热评（耗时 0.0s）。")
+        reason = "未启用"
+    elif not kfs:
+        reason = "没有命中帧"
+    elif not use_pool:
+        if vsrc == "pool" or not vlm_url.strip():
+            reason = "没有可用视觉节点" if vsrc == "pool" else "未配置视觉模型"
+        elif OpenAI is None:
+            reason = "缺少本地接口组件"
         else:
-            _emit(progress_cb, 3, 84, "[3/4] 未启用视觉模型，跳过 VLM 描述（耗时 0.0s，零 API 消耗）。")
-    elif vsrc in ("pool", "auto") and has_pool_vision:
-        _emit(progress_cb, 3, 62, f"[3/4] 正在通过免费 API 轮换池调用视觉模型（{mode_tag}，免 /models 探测）...")
+            _emit(progress_cb, 3, 61, "[3/4] 正在检测视觉模型接口连通性...")
+            if not _probe_vlm_endpoint(vlm_url.strip(), vlm_key or "lm-studio")[0]:
+                reason = "本地视觉模型未就绪"
+    if reason:
+        status = "skipped"
+    else:
+        source_label = "视觉池" if use_pool else "本地视觉模型"
+        _emit(progress_cb, 3, 62, f"[3/4] 正在调用{source_label}（{mode_tag}）...")
         try:
             describe_with_vlm(
                 kfs,
+                base_url=vlm_url.strip(),
+                api_key=vlm_key or "lm-studio",
+                model=vlm_model or "qwen3.5-9b",
                 batch_size=batch_size,
                 prompt_mode=vlm_prompt_mode,
                 no_think=vlm_no_think,
-                pool_client=pool_client,
+                pool_client=pool_client if use_pool else None,
                 extract_text_and_subs=extract_text_and_subs,
                 cancel_event=cancel_event,
                 progress_cb=progress_cb,
             )
-            stage3_sec = round(time.perf_counter() - t3, 2)
-            _emit(progress_cb, 3, 84, f"[3/4] 完成，耗时 {stage3_sec:.1f}s（免费 API 轮换池视觉识别完成）")
+        except JobCancelledError:
+            raise
         except Exception as exc:
-            stage3_sec = round(time.perf_counter() - t3, 2)
-            _emit(
-                progress_cb,
-                3,
-                84,
-                f"[3/4] 免费 API 轮换池调用失败（耗时 {stage3_sec:.1f}s，{type(exc).__name__}），已保留已有关键帧与文字结果，继续生成时间轴报告。",
-            )
-    elif (vsrc == "manual" or (vsrc in ("pool", "auto") and not has_pool_vision)) and vlm_url.strip():
-        _emit(progress_cb, 3, 61, "[3/4] 正在检测视觉模型接口连通性...")
-        ok, detail = _probe_vlm_endpoint(vlm_url.strip(), vlm_key or "lm-studio")
-        if not ok:
-            stage3_sec = round(time.perf_counter() - t3, 2)
-            _emit(
-                progress_cb,
-                3,
-                84,
-                f"[3/4] 视觉模型未执行（耗时 {stage3_sec:.1f}s）：{detail}。已保留全部关键帧与 OCR 结果，继续生成时间轴报告。",
-            )
-        else:
-            _emit(progress_cb, 3, 62, f"[3/4] 正在通过 2x2 拼图调用视觉模型 ({vlm_model}｜{mode_tag})...")
-            try:
-                describe_with_vlm(
-                    kfs,
-                    base_url=vlm_url.strip(),
-                    api_key=vlm_key or "lm-studio",
-                    model=vlm_model or "qwen3.5-9b",
-                    batch_size=batch_size,
-                    prompt_mode=vlm_prompt_mode,
-                    no_think=vlm_no_think,
-                    extract_text_and_subs=extract_text_and_subs,
-                    progress_cb=progress_cb,
-                )
-                stage3_sec = round(time.perf_counter() - t3, 2)
-                _emit(progress_cb, 3, 84, f"[3/4] 完成，耗时 {stage3_sec:.1f}s（视觉模型描述完成）")
-            except Exception as exc:
-                stage3_sec = round(time.perf_counter() - t3, 2)
-                _emit(
-                    progress_cb,
-                    3,
-                    84,
-                    f"[3/4] 视觉模型调用失败（耗时 {stage3_sec:.1f}s，{type(exc).__name__}），已保留全部关键帧与 OCR 结果，继续生成时间轴报告。",
-                )
-    else:
-        stage3_sec = 0.0
-        if not ocr_enabled:
-            _emit(progress_cb, 3, 84, "[3/4] 已关闭离线 OCR 且未启用视觉模型，本次仅抽帧与抓官方软字幕/热评（耗时 0.0s）。")
-        else:
-            _emit(progress_cb, 3, 84, "[3/4] 未启用视觉模型，跳过 VLM 描述（耗时 0.0s，零 API 消耗）。")
+            reason = f"调用失败（{type(exc).__name__}）"
+        status = "failed"
+    described = sum(bool(k.visual_desc.strip()) for k in kfs)
+    if described:
+        status = "done" if described == len(kfs) else "partial"
+    elif status == "failed" and not reason:
+        reason = "未返回有效画面描述"
+    vision = {"status": status, "described": described, "total": len(kfs), "reason": reason}
+    stage3_sec = round(time.perf_counter() - t3, 2)
+    label = {"skipped": "跳过", "failed": "失败", "partial": "部分完成", "done": "完成"}[status]
+    detail = f" · {reason}" if reason else ""
+    _emit(progress_cb, 3, 84, f"[3/4] 识图{label} · {described}/{len(kfs)} 帧{detail}（{stage3_sec:.1f}s）")
 
     _check_cancel(cancel_event)
     t4 = time.perf_counter()
@@ -3045,6 +3026,7 @@ def run_pipeline(
     return {
         "version": APP_VERSION,
         "ocr_backend": OCR_BACKEND,
+        "vision": vision,
         "source_meta": source_meta,
         "video": str(video_path),
         "out_dir": str(out_dir),

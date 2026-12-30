@@ -9,6 +9,10 @@
   form {width:min(86vw,340px);display:grid;gap:14px}
   input,button {border:1px solid #8494af88;font:inherit;border-radius:12px;padding:13px}
   button {background:#205cc4;color:white} h1 {font-size:21px}
+  button {cursor:pointer;-webkit-tap-highlight-color:transparent;transition:filter 100ms,scale 100ms}
+  button:enabled:hover {filter:brightness(1.08)}
+  button:enabled:active {filter:brightness(.8);scale:.97}
+  @media (prefers-reduced-motion:reduce){button:enabled:active{scale:none}}
 </style>
 <form><h1>解锁视频提取工作台</h1>
 <label for="entry">输入电脑端的访问令牌</label>
