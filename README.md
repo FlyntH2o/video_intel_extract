@@ -6,7 +6,7 @@
 
 **本地优先、极度省词元的视频多模态省流工作台 —— 把长视频压成图文时间轴与精华热评**
 
-[![Version](https://img.shields.io/badge/Version-0.1.0--alpha.19-6366f1?style=flat-square)](#快速开始)
+[![Version](https://img.shields.io/badge/Version-0.1.1-6366f1?style=flat-square)](#快速开始)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-38bdf8?style=flat-square)](#快速开始)
 [![Mode](https://img.shields.io/badge/Local--First-Zero%20Telemetry-10b981?style=flat-square)](#隐私与安全)
 [![Suite](https://img.shields.io/badge/HaGemini%20Suite-HaTLDW-818cf8?style=flat-square)](#致谢与免责声明)
@@ -32,6 +32,12 @@
 </div>
 
 ---
+
+## 0.1.1 纯后端更新
+
+- Google AI Studio 节点自动使用 Gemini 原生 REST：`x-goog-api-key` 认证，支持文本与 `inlineData` base64 多模态输入；按模型代际转换 `thinkingConfig`，并在不支持时自动降级/剥离。测速失败原因会显示脱敏后的 `error.status`、`error.message` 与 `details.reason`。
+- 云端免费视觉池新增 `max_vlm_batches`（默认 16 批，范围 4–40），超量时按全片时间轴均匀抽样覆盖首尾；任务快照新增 `vlm_cooling_down` / `can_skip_vlm` / `vlm_skipped`，可用 `POST /api/tasks/<job_id>/skip-vlm` 或 `/api/jobs/<job_id>/skip-vlm` 安全跳过后续视觉批次。
+- 抽帧改为顺序解码与有界 CPU 线程池解耦；DirectML OCR 使用多线程异步预取；录屏类高频界面 OCR 行会按跨帧频次与模糊变体统计剔除，官方人工软字幕存在且画面文字冗余时「喂 AI 精简版」自动压缩单帧 OCR 长度，完整版保留全量明细。
 
 ## 核心亮点
 

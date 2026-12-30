@@ -88,10 +88,10 @@ class Preview(unittest.TestCase):
                 self.assertIn("manifest+json", headers["Content-Type"])
                 self.assertEqual(json.loads(data)["share_target"]["method"],"GET")
             if path == "/sw.js":
-                self.assertIn(b"vie-shell-alpha19-v1", data)
+                self.assertIn(b"vie-shell-0.1.1-v1", data)
             if path.endswith("health"):
                 self.assertIn("ocr_device", json.loads(data))
-                self.assertEqual(json.loads(data)["version"], "0.1.0-alpha.19")
+                self.assertEqual(json.loads(data)["version"], "0.1.1")
         self.assertEqual(self.request("/server.py")[0], 404)
 
     def test_remote(self):
@@ -214,7 +214,7 @@ class Preview(unittest.TestCase):
             now[0] += sec
         with patch.object(video,"build_contact_sheet",sheet), patch.object(client,"_call_single_node",send), \
              patch.object(pool.time,"time",lambda:now[0]), patch.object(pool.time,"sleep",advance):
-            video.describe_with_vlm(frames,batch_size=6,pool_client=client)
+            video.describe_with_vlm(frames,batch_size=6,pool_client=client,max_vlm_batches=40)
             self.assertEqual(len(calls),23)
             self.assertTrue(all(f.visual_desc=="ok" for f in frames))
             for i in (1,4):
@@ -558,6 +558,266 @@ class Preview(unittest.TestCase):
                 lib.assistant(root,ids[0],'highlights','主题',client)
             (root/ids[0]/'timeline.json').unlink()
             self.assertEqual(len(lib.search(root,'测试标题',False)),1)
+
+    def test_google_native_protocol(self):
+        key = "AQ." + secrets.token_urlsafe(16)
+        node = {"id": "google-native-test", "name": "demo", "provider": "google",
+                "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
+                "model": "gemini-3.5-flash-lite", "api_key": key,
+                "capabilities": ["vision"], "thinking_mode": "off", "enabled": True, "priority": 1}
+        client = pool.ApiPoolClient(config_data={"nodes": [node], "global_thinking_mode": "off"})
+        seen = []
+        def fake_post(url, api_key_arg, payload, timeout=35.0, **kw):
+            import json as _json
+            seen.append((url, api_key_arg, _json.loads(_json.dumps(payload)), kw))
+            return {"candidates": [{"content": {"parts": [{"text": "hidden", "thought": True}, {"text": "OK"}, {"text": "!"}]}}]}
+        with patch.object(client, "_http_post_json", side_effect=fake_post):
+            reply = client._call_single_node(node, [
+                {"role": "system", "content": "system rule"},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "describe"},
+                    {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,QUJD"}},
+                ]},
+            ], thinking_mode="off", temperature=0.1, max_tokens=12)
+        self.assertEqual(reply, "OK!")
+        self.assertEqual(len(seen), 1)
+        url, got_key, body, kw = seen[0]
+        self.assertEqual(url, "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent")
+        self.assertEqual(got_key, key)
+        self.assertIs(kw.get("use_bearer"), False)
+        self.assertEqual(kw.get("headers_extra"), {"x-goog-api-key": key})
+        self.assertEqual(body["systemInstruction"]["parts"][0]["text"], "system rule")
+        self.assertEqual(body["contents"][0]["role"], "user")
+        self.assertIn({"text": "describe"}, body["contents"][0]["parts"])
+        self.assertEqual(body["contents"][0]["parts"][-1], {"inlineData": {"mimeType": "image/jpeg", "data": "QUJD"}})
+        self.assertEqual(body["generationConfig"]["maxOutputTokens"], 12)
+        self.assertEqual(body["generationConfig"]["thinkingConfig"], {"thinkingLevel": "minimal", "includeThoughts": False})
+        self.assertEqual(pool._google_thinking_config("gemini-2.5-pro", "off")["thinkingBudget"], 0)
+        self.assertEqual(pool._google_thinking_config("gemini-helium", "off")["thinkingLevel"], "minimal")
+        c4 = pool._google_thinking_config("gemini-4-carbon", "off")
+        self.assertEqual(c4["thinkingLevel"], "low")
+        self.assertNotIn("thinkingBudget", c4)
+        self.assertNotEqual(c4.get("thinkingLevel"), "minimal")
+
+    def test_google_native_400_fallbacks(self):
+        from urllib.error import HTTPError
+        import json as _json
+        def err400():
+            box = {"error": {"code": 400, "message": "thinkingConfig unsupported", "status": "INVALID_ARGUMENT",
+                   "details": [{"reason": "INVALID_ARGUMENT"}]}}
+            return HTTPError("https://example.invalid", 400, "Bad Request", {},
+                             io.BytesIO(_json.dumps(box).encode("utf-8")))
+        def make_node(nid, model):
+            return {"id": nid, "name": "demo", "provider": "google",
+                    "base_url": "https://generativelanguage.googleapis.com/v1beta", "model": model,
+                    "api_key": "AQ." + secrets.token_urlsafe(12), "capabilities": ["text"],
+                    "thinking_mode": "off", "enabled": True, "priority": 1}
+        def run_fallback(node, want_thinking):
+            calls = []
+            def fake_post(url, keyarg, payload, timeout=35.0, **kw):
+                calls.append(_json.loads(_json.dumps(payload)))
+                if len(calls) == 1:
+                    raise err400()
+                return {"candidates": [{"content": {"parts": [{"text": "OK"}]}}]}
+            client = pool.ApiPoolClient(config_data={"nodes": [node]})
+            with patch.object(client, "_http_post_json", side_effect=fake_post):
+                got = client._call_single_node(node, [{"role": "user", "content": "hi"}], thinking_mode="off")
+            self.assertEqual(got, "OK")
+            self.assertEqual(len(calls), 2)
+            return client, calls
+        client3, calls3 = run_fallback(make_node("g3-fallback", "gemini-3.5-flash-lite"), True)
+        self.assertEqual([c["generationConfig"]["thinkingConfig"]["thinkingLevel"] for c in calls3], ["minimal", "low"])
+        self.assertIn("g3-fallback", client3._google_minimal_unsupported)
+        client4, calls4 = run_fallback(make_node("g4-fallback", "gemini-4-carbon"), False)
+        self.assertEqual(calls4[0]["generationConfig"]["thinkingConfig"]["thinkingLevel"], "low")
+        self.assertNotIn("thinkingBudget", calls4[0]["generationConfig"]["thinkingConfig"])
+        self.assertNotIn("thinkingConfig", calls4[1]["generationConfig"])
+        client25, calls25 = run_fallback(make_node("g25-fallback", "gemini-2.5-pro"), True)
+        self.assertEqual(calls25[0]["generationConfig"]["thinkingConfig"]["thinkingBudget"], 0)
+        self.assertNotIn("thinkingConfig", calls25[1]["generationConfig"])
+
+    def test_google_error_redaction_and_test_node(self):
+        from urllib.error import HTTPError
+        key = "AQ." + secrets.token_urlsafe(16)
+        mail = "person" + chr(64) + "example.invalid"
+        bearer = "tok" + secrets.token_urlsafe(12)
+        def make_error():
+            box = {"error": {"code": 403, "message": f"API key {key} rejected for {mail}; Authorization: Bearer {bearer}",
+                   "status": "PERMISSION_DENIED", "details": [{"reason": "API_KEY_INVALID"}]}}
+            return HTTPError("https://example.invalid", 403, "Forbidden", {},
+                             io.BytesIO(json.dumps(box).encode("utf-8")))
+        sample_err = make_error()
+        info = pool._read_http_error(sample_err, (key,))
+        sample_err.close()
+        self.assertEqual(info["http_status"], 403)
+        self.assertEqual(info["status"], "PERMISSION_DENIED")
+        self.assertIn("API_KEY_INVALID", info["reasons"])
+        flat = json.dumps(info, ensure_ascii=False)
+        for bad in (key, mail, bearer, chr(64)):
+            self.assertNotIn(bad, flat)
+        node = {"id": "bad-node", "name": "demo", "provider": "google",
+                "base_url": "https://generativelanguage.googleapis.com/v1beta", "model": "gemini-3.5-flash-lite",
+                "api_key": key, "capabilities": ["text"], "thinking_mode": "off", "enabled": True, "priority": 1}
+        client = pool.ApiPoolClient(config_data={"nodes": [node]})
+        def bad_post(*args, **kwargs):
+            raise make_error()
+        with patch.object(client, "_http_post_json", side_effect=bad_post):
+            res = client.test_node(node)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["http_status"], 403)
+        self.assertEqual(res["error_reason"], "API_KEY_INVALID")
+        self.assertIn("PERMISSION_DENIED", res["message"])
+        for bad in (key, mail, bearer):
+            self.assertNotIn(bad, json.dumps(res, ensure_ascii=False))
+        with patch.object(client, "_http_post_json", side_effect=bad_post):
+            content, note = client.chat_completion([{"role": "user", "content": "hi"}], capability="text", thinking_override="off")
+        self.assertIsNone(content)
+        self.assertIn("PERMISSION_DENIED", note)
+        for bad in (key, mail, bearer):
+            self.assertNotIn(bad, note)
+
+    def test_vlm_batch_budget_uniform_sampling(self):
+        from types import SimpleNamespace
+        node = {"id": "v", "name": "v", "provider": "remote", "api_key": self.access,
+                "base_url": "https://example.invalid", "model": "m", "capabilities": ["vision"],
+                "thinking_mode": "off", "enabled": True, "priority": 1}
+        client = pool.ApiPoolClient(config_data={"nodes": [node], "global_thinking_mode": "off"})
+        frames = [SimpleNamespace(index=i, timestamp_str=str(i), visual_desc="", ocr_text="") for i in range(1, 83)]
+        chosen = []
+        calls = []
+        def sheet(batch, cols, tile_w):
+            chosen[:] = [f.index for f in batch]
+            return b""
+        def send(*args, **kwargs):
+            calls.append(list(chosen))
+            return json.dumps({str(i): "ok" for i in chosen})
+        now = [1000.0]
+        def advance(sec):
+            now[0] += sec
+        with patch.object(pool.time, "time", lambda: now[0]), patch.object(pool.time, "sleep", advance), \
+             patch.object(video, "build_contact_sheet", sheet), patch.object(client, "_call_single_node", send):
+            self.assertFalse(video.describe_with_vlm(frames, batch_size=6, pool_client=client))
+            self.assertEqual(len(calls), 16)
+            flat = [i for batch in calls for i in batch]
+            self.assertEqual(flat, [1 + int(round(i * 81 / 63)) for i in range(64)])
+            self.assertEqual(flat[0], 1)
+            self.assertEqual(flat[-1], 82)
+            for frame in frames:
+                frame.visual_desc = ""
+            calls.clear()
+            self.assertFalse(video.describe_with_vlm(frames, batch_size=6, pool_client=client, max_vlm_batches=1))
+            self.assertEqual(len(calls), 4)
+            flat_clamped = [i for batch in calls for i in batch]
+            self.assertEqual(len(flat_clamped), 16)
+            self.assertEqual((flat_clamped[0], flat_clamped[-1]), (1, 82))
+
+    def test_vlm_skip_event_partial(self):
+        from types import SimpleNamespace
+        node = {"id": "v", "name": "v", "provider": "remote", "api_key": self.access,
+                "base_url": "https://example.invalid", "model": "m", "capabilities": ["vision"],
+                "thinking_mode": "off", "enabled": True, "priority": 1}
+        client = pool.ApiPoolClient(config_data={"nodes": [node], "global_thinking_mode": "off"})
+        frames = [SimpleNamespace(index=i, timestamp_str=str(i), visual_desc="", ocr_text="") for i in range(1, 9)]
+        ev = threading.Event()
+        chosen = []
+        calls = []
+        def sheet(batch, cols, tile_w):
+            chosen[:] = [f.index for f in batch]
+            return b""
+        def send(*args, **kwargs):
+            calls.append(list(chosen))
+            ev.set()
+            return json.dumps({str(i): "ok" for i in chosen})
+        events = []
+        with patch.object(video, "build_contact_sheet", sheet), patch.object(client, "_call_single_node", send):
+            skipped = video.describe_with_vlm(frames, batch_size=2, pool_client=client, max_vlm_batches=4,
+                                                vlm_skip_event=ev, progress_cb=events.append)
+        self.assertTrue(skipped)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(sum(bool(f.visual_desc) for f in frames), 2)
+        self.assertTrue(any(e.get("vlm_skipped") for e in events))
+        ev2 = threading.Event()
+        ev2.set()
+        frames2 = [SimpleNamespace(index=i, timestamp_str=str(i), visual_desc="", ocr_text="") for i in range(1, 5)]
+        calls2 = []
+        with patch.object(video, "build_contact_sheet", sheet), patch.object(client, "_call_single_node", lambda *a, **k: calls2.append(1)), \
+             patch.object(video, "build_contact_sheet", sheet):
+            self.assertTrue(video.describe_with_vlm(frames2, pool_client=client, vlm_skip_event=ev2))
+        self.assertEqual(calls2, [])
+
+    def test_vlm_api_contract_and_skip_routes(self):
+        handler = object.__new__(server.VideoIntelHandler)
+        handler.remote = False
+        self.assertEqual(handler._parse_common_params({"vlm_source": "off"})["max_vlm_batches"], 16)
+        self.assertEqual(handler._parse_common_params({"max_vlm_batches": 99})["max_vlm_batches"], 40)
+        self.assertEqual(handler._parse_common_params({"max_vlm_batches": 1})["max_vlm_batches"], 4)
+        with patch.object(server, "_enqueue_job", return_value="a" * 12) as enqueue:
+            code, _, _ = self.request("/api/extract", {"video_url": "BV1JE411F741", "vlm_source": "off", "max_vlm_batches": 99})
+            self.assertEqual(code, 200)
+            self.assertEqual(enqueue.call_args[0][0]["max_vlm_batches"], 40)
+        for idx, (post_tail, get_tail) in enumerate((("jobs", "jobs"), ("tasks", "tasks"))):
+            uid = ("abcabcabcab" + str(idx + 1))
+            ev = threading.Event()
+            job = {"job_id": uid, "status": "running", "stage": 3, "percent": 70, "remote": False,
+                   "vlm_skip_event": ev, "vlm_cooling_down": True, "can_skip_vlm": True, "vlm_skipped": False,
+                   "cancel_event": threading.Event(), "logs": []}
+            with patch.dict(server._JOBS, {uid: job}, clear=False):
+                _, _, raw = self.request(f"/api/{get_tail}/{uid}")
+                snap = json.loads(raw)
+                self.assertTrue(snap["vlm_cooling_down"])
+                self.assertTrue(snap["can_skip_vlm"])
+                self.assertFalse(snap["vlm_skipped"])
+                self.assertNotIn("vlm_skip_event", snap)
+                code, _, raw = self.request(f"/api/{post_tail}/{uid}/skip-vlm", {})
+                self.assertEqual(code, 200)
+                self.assertTrue(ev.is_set())
+                self.assertTrue(json.loads(raw)["vlm_skipped"])
+                _, _, raw = self.request(f"/api/{get_tail}/{uid}")
+                snap = json.loads(raw)
+                self.assertTrue(snap["vlm_skipped"])
+                self.assertFalse(snap["vlm_cooling_down"])
+                self.assertFalse(snap["can_skip_vlm"])
+        self.assertEqual(self.request("/api/jobs/ffffffffffff/skip-vlm", {})[0], 404)
+
+    def test_ocr_screen_noise_dedup(self):
+        frames = []
+        for i in range(80):
+            variant = "界面常驻工具提示信息拦" if i % 7 == 0 else "界面常驻工具提示信息栏"
+            text = f"文件 | 编辑 | 查看 | 帮助 | {variant} | 固定菜单项 | 正文第{i+1}节 指标 {i * 13 % 97}"
+            frames.append(video.KeyframeItem(i + 1, i, str(i), "", .1, 100, screen_text=text))
+        stats = {}
+        removed = video.dedup_cross_frame_lines(frames, stats_out=stats)
+        self.assertGreater(removed, 0)
+        self.assertGreater(stats["ui_fuzzy_lines_removed"], 0)
+        self.assertLess(stats["ocr_screen_chars_after"], stats["ocr_screen_chars_before"] * 0.5)
+        for frame in frames:
+            self.assertNotIn("文件", frame.screen_text)
+            self.assertIn("正文", frame.screen_text)
+
+    def test_compact_screen_compression(self):
+        noise = [
+            "菜单 设置 帮助 未读消息 登录 下载 更多 点赞 关注 收藏 分享 评论 发送 搜索 首页",
+            "文件 编辑 查看 帮助 窗口 终端 调试 运行 工具 插件 配置 选项 列表 网格",
+            "侧栏 聊天 消息 通知 公告 活动 推荐 浏览 发现 社区 话题 关注 私信 分享",
+            "菜单 帮助 设置 首页 返回 搜索 更多 选项 列表 网格 排序 刷新 保存 退出",
+        ]
+        frames = []
+        for i in range(4):
+            line = f"核心指标 第{i + 1}期 新增用户 {1200 + i * 17} 环比 {37 + i}% 转化率 {i + 3}.5%"
+            frames.append(video.KeyframeItem(i + 1, float(i + 1), f"{i + 1:02d}:00", "x.jpg", .1, 100,
+                                             screen_text=" | ".join(noise + [line])))
+        stats = {"ocr_screen_chars_before": 2000, "ocr_screen_chars_after": 300}
+        with tempfile.TemporaryDirectory() as d:
+            md_path, _, md_text = video.merge_timeline_markdown(
+                Path(d) / "input.mp4", frames, [video.SubtitleItem(0.0, 1.0, "官方人工字幕")], Path(d),
+                comments=[], hard_subtitles=[], subtitle_source_label="官方人工软字幕", soft_is_ai=False,
+                export_mode="compact", screen_stats=stats)
+            full = (Path(d) / "timeline_report_full.md").read_text(encoding="utf-8")
+            self.assertTrue(stats["compact_screen_compressed"])
+            self.assertLess(stats["compact_screen_ocr_chars_after"], stats["compact_screen_ocr_chars_before"])
+            self.assertIn("环比", md_text)
+            self.assertIn(noise[0], full)
+            self.assertIn("环比", full)
 
 if __name__=="__main__":
     unittest.main()

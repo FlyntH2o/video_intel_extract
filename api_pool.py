@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-多免费 OpenAI 兼容 API 轮换池与故障切换引擎（0.1.0-alpha.10）
+多免费 OpenAI 兼容 API 轮换池与故障切换引擎（0.1.1）
 - 私有密钥仅保存在本机 api_pool.local.json（已在 .gitignore 中排除，严禁上云）
 - 对外查询一律强制脱敏为 has_key + masked_key，绝不回传或打印明文 API Key
 - 自动处理 HTTP 429/402/401/403/5xx 与连接超时冷却并无缝切换下一节点
@@ -10,13 +10,14 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 import uuid
 from pathlib import Path
 from typing import Any, Callable
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 from urllib.request import Request, urlopen
 from email.utils import parsedate_to_datetime
 from math import ceil
@@ -106,6 +107,171 @@ FREE_API_PRESETS: list[dict[str, Any]] = [
 
 _VALID_THINKING_MODES = {"off", "on", "auto"}
 _VALID_CAPS = {"text", "vision"}
+
+
+def _sanitize_error_text(text: str, secrets: tuple[str, ...] = ()) -> str:
+    """脱敏上游错误正文，强制拦截密钥、Bearer Token 与完整邮箱域。"""
+    safe = str(text or "")
+    for secret in secrets:
+        if secret and len(secret) >= 4:
+            safe = safe.replace(secret, "[REDACTED]")
+    safe = re.sub(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "[email]", safe)
+    safe = re.sub(r"(?i)\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{4,}", "Bearer [REDACTED]", safe)
+    safe = re.sub(r"(?i)\b(?:AQ\.|AIza|sk-|hf_|ghp_|github_pat_|xox[baprs]-)[A-Za-z0-9._~+/=-]{4,}", "[REDACTED]", safe)
+    safe = re.sub(r"(?i)((?:x-goog-api-key|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|authorization|token|secret|cookie)\s*[:=]\s*)[^\s,;]+", r"\1[REDACTED]", safe)
+    safe = re.sub(r"(?i)([?&](?:key|api_key|token|access_token)=)[^&\s]+", r"\1[REDACTED]", safe)
+    return re.sub(r"\s+", " ", safe).strip()[:500]
+
+
+def _read_http_error(exc: HTTPError, secrets: tuple[str, ...] = ()) -> dict[str, Any]:
+    """有界读取并解析 HTTPError JSON，返回脱敏后的 status/message/details.reason。"""
+    cached = getattr(exc, "_vie_safe_error", None)
+    if isinstance(cached, dict):
+        return cached
+    raw = ""
+    try:
+        chunk = exc.read(16384)
+        raw = chunk.decode("utf-8", errors="replace") if isinstance(chunk, (bytes, bytearray)) else str(chunk or "")
+    except Exception:
+        raw = ""
+    status = ""
+    message = ""
+    reasons: list[str] = []
+    try:
+        body = json.loads(raw)
+        err = body.get("error") if isinstance(body, dict) else None
+        if isinstance(err, dict):
+            status = str(err.get("status") or err.get("type") or "")
+            message = str(err.get("message") or err.get("msg") or err.get("detail") or "")
+            details = err.get("details") or []
+            if isinstance(details, list):
+                for item in details:
+                    if isinstance(item, dict) and item.get("reason"):
+                        reasons.append(str(item["reason"]))
+        elif isinstance(body, dict):
+            status = str(body.get("status") or "")
+            message = str(body.get("message") or body.get("detail") or "")
+    except (ValueError, TypeError):
+        message = raw
+    status = _sanitize_error_text(status, secrets)[:120]
+    message = _sanitize_error_text(message, secrets)[:360]
+    reasons = [_sanitize_error_text(x, secrets)[:120] for x in reasons[:8] if x]
+    detail = " · ".join(p for p in (status, message, ("reason=" + ",".join(reasons)) if reasons else "") if p)
+    if not detail:
+        detail = _sanitize_error_text(raw, secrets)[:360]
+    info = {
+        "http_status": int(exc.code),
+        "status": status,
+        "message": message,
+        "reasons": reasons,
+        "detail": detail[:500],
+    }
+    setattr(exc, "_vie_safe_error", info)
+    return info
+
+
+def _is_google_native_node(node: dict[str, Any]) -> bool:
+    return (str(node.get("provider") or "").strip().lower() == "google"
+            or (urlparse(str(node.get("base_url") or "")).hostname or "").lower()
+            == "generativelanguage.googleapis.com")
+
+
+def _google_native_endpoint(node: dict[str, Any]) -> str:
+    base = str(node.get("base_url") or "").strip().rstrip("/")
+    model = str(node.get("model") or "").strip()
+    if model.startswith("models/"):
+        model = model[7:]
+    parsed = urlparse(base)
+    path = parsed.path.rstrip("/")
+    if ":generateContent" in path:
+        return base
+    root = f"{parsed.scheme}://{parsed.netloc}"
+    if path.endswith("/openai"):
+        path = path[:-7]
+    if "/models/" in path:
+        path = path.split("/models/", 1)[0]
+    if not path:
+        path = "/v1beta"
+    elif "/v1beta" not in path and "/v1alpha" not in path:
+        path = (path[:-3] + "/v1beta") if path.endswith("/v1") else (path + "/v1beta")
+    return f"{root}{path}/models/{quote(model, safe='-_.~')}:generateContent"
+
+
+def _google_thinking_config(model: str, mode: str) -> dict[str, Any] | None:
+    """按代际生成 thinkingConfig：2.5* 用 budget，3*/helium 用 minimal，4* 用 low 且绝不发 budget。"""
+    m = str(mode or "").strip().lower()
+    if m not in ("on", "off"):
+        return None
+    name = str(model or "").lower().split("/")[-1]
+    on = m == "on"
+    if "gemini-4" in name:
+        return {"thinkingLevel": "high" if on else "low", "includeThoughts": False}
+    if "gemini-3" in name or "gemini-helium" in name:
+        return {"thinkingLevel": "high" if on else "minimal", "includeThoughts": False}
+    if "gemini-2.5" in name or "gemini-2-5" in name or "thinking" in name:
+        return {"thinkingBudget": -1 if on else 0, "includeThoughts": False}
+    return None
+
+def _google_content_parts(content: Any) -> list[dict[str, Any]]:
+    if isinstance(content, str):
+        return [{"text": content}]
+    if not isinstance(content, list):
+        return [{"text": str(content or "")}]
+    parts: list[dict[str, Any]] = []
+    for item in content:
+        if isinstance(item, str):
+            parts.append({"text": item})
+            continue
+        if not isinstance(item, dict):
+            continue
+        typ = str(item.get("type") or "")
+        if typ in ("text", "input_text", "output_text"):
+            if item.get("text") is not None:
+                parts.append({"text": str(item.get("text"))})
+        elif typ in ("image_url", "input_image"):
+            image = item.get("image_url", item.get("url"))
+            url = str((image.get("url") if isinstance(image, dict) else image) or "")
+            match = re.match(r"^data:([^;,]+)?(;base64)?,(.*)$", url, re.S)
+            if match and match.group(2) and match.group(3):
+                parts.append({"inlineData": {"mimeType": match.group(1) or "image/jpeg", "data": match.group(3)}})
+            elif url:
+                parts.append({"fileData": {"mimeType": match.group(1) if match and match.group(1) else "image/jpeg", "fileUri": url}})
+        elif "inlineData" in item:
+            parts.append({"inlineData": item["inlineData"]})
+        elif item.get("text") is not None:
+            parts.append({"text": str(item.get("text"))})
+    return parts
+
+
+def _build_google_native_payload(messages: list[dict[str, Any]], model: str, thinking_mode: str,
+                                 temperature: float, max_tokens: int | None) -> dict[str, Any]:
+    contents: list[dict[str, Any]] = []
+    system_parts: list[dict[str, Any]] = []
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        role = str(message.get("role") or "user").lower()
+        parts = _google_content_parts(message.get("content"))
+        if not parts:
+            continue
+        if role in ("system", "developer"):
+            system_parts.extend(parts)
+            continue
+        g_role = "model" if role == "assistant" else "user"
+        if contents and contents[-1]["role"] == g_role:
+            contents[-1]["parts"].extend(parts)
+        else:
+            contents.append({"role": g_role, "parts": parts})
+    generation_config: dict[str, Any] = {"temperature": temperature}
+    if max_tokens is not None:
+        generation_config["maxOutputTokens"] = int(max_tokens)
+    thinking = _google_thinking_config(model, thinking_mode)
+    if thinking is not None:
+        generation_config["thinkingConfig"] = thinking
+    payload: dict[str, Any] = {"contents": contents, "generationConfig": generation_config}
+    if system_parts:
+        payload["systemInstruction"] = {"parts": system_parts}
+    return payload
 
 
 def mask_api_key(key: str) -> str:
@@ -329,6 +495,7 @@ class ApiPoolClient:
         self._cooldowns: dict[str, float] = {}
         self._last_call_ts: dict[str, float] = {}
         self._no_extra_body: set[str] = set()
+        self._google_minimal_unsupported: set[str] = set()
 
     def get_config(self) -> dict[str, Any]:
         if self._config_data is not None:
@@ -365,6 +532,9 @@ class ApiPoolClient:
         api_key: str,
         payload: dict[str, Any],
         timeout: float = 35.0,
+        *,
+        headers_extra: dict[str, str] | None = None,
+        use_bearer: bool = True,
     ) -> dict[str, Any]:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         headers = {
@@ -372,11 +542,80 @@ class ApiPoolClient:
             "Accept": "application/json",
         }
         req = Request(url, data=body, headers=headers, method="POST")
-        if api_key:
+        if headers_extra:
+            headers.update(headers_extra)
+        if api_key and use_bearer:
             req.add_unredirected_header("Authorization", f"Bearer {api_key}")
         with urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="ignore")
             return json.loads(raw) if raw.strip() else {}
+
+    def _call_google_native(
+        self,
+        node: dict[str, Any],
+        messages: list[dict[str, Any]],
+        thinking_mode: str,
+        temperature: float = 0.2,
+        max_tokens: int | None = None,
+        timeout: float = 35.0,
+    ) -> str:
+        api_key = str(node.get("api_key") or "").strip()
+        if not api_key:
+            raise RuntimeError("节点未配置 API Key")
+        node_id = node["id"]
+        payload = _build_google_native_payload(messages, str(node.get("model") or ""), thinking_mode, temperature, max_tokens)
+        gen_cfg = payload["generationConfig"]
+        with self._lock:
+            skip_thinking = node_id in self._no_extra_body
+            prefer_low = node_id in self._google_minimal_unsupported
+        if skip_thinking:
+            gen_cfg.pop("thinkingConfig", None)
+        elif (prefer_low and isinstance(gen_cfg.get("thinkingConfig"), dict)
+              and gen_cfg["thinkingConfig"].get("thinkingLevel") == "minimal"):
+            gen_cfg["thinkingConfig"] = {**gen_cfg["thinkingConfig"], "thinkingLevel": "low"}
+        thinking_cfg = gen_cfg.get("thinkingConfig")
+        # 失败链：原配置 → 仅在 minimal 被拒时降级 low → 剥离 thinkingConfig。
+        variants = [payload]
+        if isinstance(thinking_cfg, dict) and thinking_cfg.get("thinkingLevel") == "minimal":
+            low_payload = json.loads(json.dumps(payload))
+            low_payload["generationConfig"]["thinkingConfig"]["thinkingLevel"] = "low"
+            variants.append(low_payload)
+        if thinking_cfg:
+            bare_payload = json.loads(json.dumps(payload))
+            bare_payload["generationConfig"].pop("thinkingConfig", None)
+            variants.append(bare_payload)
+        url = _google_native_endpoint(node)
+        idx = 0
+        while True:
+            body = variants[idx]
+            try:
+                data = self._http_post_json(url, api_key, body, timeout=timeout, use_bearer=False,
+                                            headers_extra={"x-goog-api-key": api_key})
+                break
+            except HTTPError as exc:
+                _read_http_error(exc, (api_key,))
+                exc.close()
+                if exc.code in (400, 422) and idx + 1 < len(variants):
+                    next_thinking = variants[idx + 1]["generationConfig"].get("thinkingConfig")
+                    if (isinstance(thinking_cfg, dict) and thinking_cfg.get("thinkingLevel") == "minimal"
+                            and isinstance(next_thinking, dict) and next_thinking.get("thinkingLevel") == "low"):
+                        with self._lock:
+                            self._google_minimal_unsupported.add(node_id)
+                    if not next_thinking:
+                        with self._lock:
+                            self._no_extra_body.add(node_id)
+                    idx += 1
+                    continue
+                raise
+        candidates = data.get("candidates") or []
+        if not candidates or not isinstance(candidates[0], dict):
+            feedback = data.get("promptFeedback") or {}
+            blocked = str(feedback.get("blockReason") or "").strip()
+            raise RuntimeError("Gemini 接口未返回有效 candidates" + (f"（{blocked}）" if blocked else ""))
+        content = candidates[0].get("content") or {}
+        parts = content.get("parts") or []
+        text = "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict) and p.get("thought") is not True)
+        return text.strip()
 
     def _call_single_node(
         self,
@@ -394,6 +633,9 @@ class ApiPoolClient:
         api_key = str(node.get("api_key") or "").strip()
         if not api_key and node.get("provider") != "local":
             raise RuntimeError("节点未配置 API Key")
+
+        if _is_google_native_node(node):
+            return self._call_google_native(node, messages, thinking_mode, temperature, max_tokens, timeout)
 
         payload: dict[str, Any] = {
             "model": node.get("model") or "",
@@ -413,13 +655,19 @@ class ApiPoolClient:
         try:
             data = self._http_post_json(endpoint, api_key, payload, timeout=timeout)
         except HTTPError as exc:
+            _read_http_error(exc, (api_key,))
             exc.close()
             if exc.code in (400, 422) and extra:
                 # 自动剥离不被支持的思考模式参数并记住该节点
                 with self._lock:
                     self._no_extra_body.add(node_id)
                 clean_payload = {k: v for k, v in payload.items() if k not in extra}
-                data = self._http_post_json(endpoint, api_key, clean_payload, timeout=timeout)
+                try:
+                    data = self._http_post_json(endpoint, api_key, clean_payload, timeout=timeout)
+                except HTTPError as retry_exc:
+                    _read_http_error(retry_exc, (api_key,))
+                    retry_exc.close()
+                    raise
             else:
                 raise
 
@@ -521,6 +769,7 @@ class ApiPoolClient:
                     return content, f"命中节点：{node['name']}（思考：{tmode}）"
                 except HTTPError as exc:
                     retry_after_hdr = (exc.headers or {}).get("Retry-After", "")
+                    err_info = _read_http_error(exc, (str(node.get("api_key") or ""),))
                     exc.close()
                     if exc.code == 429 and retries_left > 0:
                         attempt += 1
@@ -539,7 +788,8 @@ class ApiPoolClient:
                     if exc.code == 429 and max_429_retries > 0 and not has_alt:
                         cd = min(cd, 30)
                     self._mark_cooldown(nid, cd)
-                    note = f"{node['name']}: HTTP {exc.code}，已冷却 {cd}s"
+                    detail = str(err_info.get("detail") or "")[:300]
+                    note = f"{node['name']}: HTTP {exc.code}" + (f"（{detail}）" if detail else "") + f"，已冷却 {cd}s"
                     errors.append(note)
                     if log_fn:
                         log_fn(f"API 节点切换：{note}")
@@ -598,11 +848,18 @@ class ApiPoolClient:
             }
         except HTTPError as exc:
             ms = int(round((time.perf_counter() - t0) * 1000))
+            info = _read_http_error(exc, (str(norm.get("api_key") or ""),))
+            exc.close()
+            reason_txt = " · ".join(p for p in (info.get("status"), info.get("message"),
+                                                   ("reason=" + ",".join(info.get("reasons") or [])) if info.get("reasons") else "") if p)
             return {
                 "ok": False,
                 "latency_ms": ms,
                 "model": norm["model"],
-                "message": f"HTTP {exc.code}（{ms} ms）",
+                "http_status": exc.code,
+                "error_status": info.get("status", ""),
+                "error_reason": ", ".join(info.get("reasons") or []),
+                "message": f"HTTP {exc.code}（{ms} ms）" + (f" · {reason_txt}" if reason_txt else ""),
             }
         except Exception as exc:
             ms = int(round((time.perf_counter() - t0) * 1000))

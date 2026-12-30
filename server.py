@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-视频内容多模态提取工具本地 Web 服务（0.1.0-alpha.19）
+视频内容多模态提取工具本地 Web 服务（0.1.1）
 - 仅使用 Python 标准库（ThreadingHTTPServer），严格绑定 127.0.0.1
 - 支持链接直扒（yt-dlp＋B 站多 CDN＋多级树状热评）与本地视频/字幕上传双模式
 - 预留 POST /api/ingest/bilibili 接收队列，并支持 POST /api/ingest/bilibili/run 一键触发提取
@@ -166,6 +166,7 @@ def _run_job(job_id: str, params: dict[str, Any]) -> None:
     video_url: str = params.get("video_url") or ""
     with _JOBS_LOCK:
         cancel_event: threading.Event | None = _JOBS.get(job_id, {}).get("cancel_event")
+        vlm_skip_event: threading.Event | None = _JOBS.get(job_id, {}).get("vlm_skip_event")
 
     def progress_cb_stage0(event: dict[str, Any]) -> None:
         _append_log(job_id, event["stage"], event["percent"], event["message"])
@@ -174,6 +175,12 @@ def _run_job(job_id: str, params: dict[str, Any]) -> None:
         if "ocr_device" in event:
             with _JOBS_LOCK:
                 _JOBS[job_id]["ocr_device"] = event["ocr_device"]
+        with _JOBS_LOCK:
+            job_ref = _JOBS.get(job_id)
+            if job_ref is not None:
+                for key in ("vlm_cooling_down", "can_skip_vlm", "vlm_skipped"):
+                    if key in event:
+                        job_ref[key] = bool(event[key])
         pct = event["percent"]
         if video_url:
             pct = 20 + int(round((pct / 100.0) * 80))
@@ -257,6 +264,8 @@ def _run_job(job_id: str, params: dict[str, Any]) -> None:
             remove_watermarks=params.get("remove_watermarks", True),
             corner_pixel_mask=params.get("corner_pixel_mask", True),
             export_mode=params.get("export_mode", "compact"),
+            max_vlm_batches=params.get("max_vlm_batches", 16),
+            vlm_skip_event=vlm_skip_event,
             cancel_event=cancel_event,
             progress_cb=progress_cb_pipeline,
         )
@@ -278,6 +287,10 @@ def _run_job(job_id: str, params: dict[str, Any]) -> None:
             job["stage"] = 4
             job["percent"] = 100
             job["finished_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+            job["vlm_cooling_down"] = False
+            job["can_skip_vlm"] = False
+            if (res.get("vision") or {}).get("vlm_skipped"):
+                job["vlm_skipped"] = True
             job["result"] = {
                 "version": res["version"],
                 "ocr_backend": res["ocr_backend"],
@@ -312,6 +325,8 @@ def _run_job(job_id: str, params: dict[str, Any]) -> None:
                 job["status"] = "cancelled"
                 job["finished_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
                 job["error"] = ""
+                job["vlm_cooling_down"] = False
+                job["can_skip_vlm"] = False
                 job["logs"].append(
                     {
                         "ts": time.strftime("%H:%M:%S"),
@@ -326,6 +341,8 @@ def _run_job(job_id: str, params: dict[str, Any]) -> None:
                 cancelled = bool(cancel_event and cancel_event.is_set())
                 job["status"] = "cancelled" if cancelled else "error"
                 job["finished_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                job["vlm_cooling_down"] = False
+                job["can_skip_vlm"] = False
                 # 不将上游异常中的签名地址、请求头或私有路径回显到浏览器。
                 job["error"] = "" if cancelled else f"任务未完成（{type(exc).__name__}），请检查来源与网络连接"
                 job["logs"].append({
@@ -377,6 +394,10 @@ def _enqueue_job(params: dict[str, Any], has_stage0: bool) -> str:
             ],
             "result": None,
             "cancel_event": threading.Event(),
+            "vlm_skip_event": threading.Event(),
+            "vlm_cooling_down": False,
+            "can_skip_vlm": False,
+            "vlm_skipped": False,
         }
         _SERIAL.submit(_dispatch, job_id, params)
     return job_id
@@ -718,6 +739,7 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
             "diff": _clamp_float(body.get("diff"), 0.12, 0.01, 0.8),
             "blur": _clamp_float(body.get("blur"), 35.0, 0.0, 500.0),
             "batch_size": _clamp_int(body.get("batch_size"), 4, 1, 9),
+            "max_vlm_batches": _clamp_int(body.get("max_vlm_batches"), 16, 4, 40),
             "ocr_enabled": bool(body.get("ocr_enabled", True)),
             "ocr_device": body.get("ocr_device") if body.get("ocr_device") in ("cpu", "gpu") else "auto",
             "use_cls": body.get("use_cls") is True,
@@ -837,13 +859,19 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": True, "queued_count": len(files), "items": items})
             return
 
-        m_job = re.fullmatch(r"/api/jobs/([a-f0-9]{12})", path)
+        m_job = re.fullmatch(r"/api/(?:jobs|tasks)/([a-f0-9]{12})", path)
         if m_job:
             job_id = m_job.group(1)
             with _JOBS_LOCK:
                 job = _JOBS.get(job_id)
                 if job:
-                    clean_job = {k: v for k, v in job.items() if k != "cancel_event"}
+                    clean_job = {k: v for k, v in job.items() if k not in ("cancel_event", "vlm_skip_event")}
+                    clean_job.setdefault("vlm_cooling_down", False)
+                    clean_job.setdefault("can_skip_vlm", False)
+                    clean_job.setdefault("vlm_skipped", False)
+                    current_status = str(job.get("status") or "")
+                    clean_job["vlm_cooling_down"] = bool(clean_job.get("vlm_cooling_down")) and current_status == "running"
+                    clean_job["can_skip_vlm"] = bool(current_status == "running" and job.get("stage") == 3 and not clean_job.get("vlm_skipped"))
                     snapshot = json.loads(json.dumps(clean_job, ensure_ascii=False))
                 else:
                     snapshot = None
@@ -941,6 +969,9 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
         if not self._check_origin_guard(path):
             return
 
+        if path == "/api/tasks":
+            path = "/api/extract"
+
         if path.startswith("/api/library/"):
             if self.remote:
                 return self._deny(403, "历史与助手仅限本机")
@@ -965,6 +996,35 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
             except (OSError, sqlite3.Error, KeyError, AttributeError, TypeError):
                 return self._deny(400, "本地资料不可用，请检查任务")
             return self._deny(404, "接口不存在")
+
+        m_skip_vlm = re.fullmatch(r"/api/(?:tasks|jobs)/([a-f0-9]{12})/skip-vlm", path)
+        if m_skip_vlm:
+            job_id = m_skip_vlm.group(1)
+            with _JOBS_LOCK:
+                job = _JOBS.get(job_id)
+                if not job:
+                    self._send_json({"ok": False, "error": "任务不存在"}, status=404)
+                    return
+                st = str(job.get("status") or "")
+                if st in ("done", "error", "cancelled"):
+                    self._send_json({"ok": True, "job_id": job_id, "status": st,
+                                     "vlm_skipped": bool(job.get("vlm_skipped")), "message": "任务已结束"})
+                    return
+                skip_event = job.get("vlm_skip_event")
+                if not isinstance(skip_event, threading.Event):
+                    skip_event = threading.Event()
+                    job["vlm_skip_event"] = skip_event
+                skip_event.set()
+                job["vlm_skipped"] = True
+                job["vlm_cooling_down"] = False
+                job["can_skip_vlm"] = False
+                job["logs"].append({
+                    "ts": time.strftime("%H:%M:%S"),
+                    "stage": job.get("stage", 0),
+                    "message": "已请求跳过后续视觉批次，保留已完成批次与全部 OCR、字幕、热评。",
+                })
+            self._send_json({"ok": True, "job_id": job_id, "status": st, "vlm_skipped": True, "can_skip_vlm": False})
+            return
 
         m_cancel = re.fullmatch(r"/api/jobs/([a-f0-9]{12})/cancel", path)
         if m_cancel:

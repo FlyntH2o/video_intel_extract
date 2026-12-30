@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-视频内容多模态提取工具（本地优先、省词元原型 0.1.0-alpha.19）
+视频内容多模态提取工具（本地优先、省词元原型 0.1.1）
 管线流程：
 1. 低帧率扫描 + 像素差值/感知哈希去重 + 大跳变区间二分补帧 + 稳定性/清晰度过滤
 2. 本地离线 RapidOCR 提取画面文字，按文本相似度去重
@@ -22,6 +22,7 @@ import threading
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed, wait
+from queue import Empty, Full, Queue
 from tempfile import NamedTemporaryFile
 from dataclasses import asdict, dataclass, field
 from difflib import SequenceMatcher
@@ -36,7 +37,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-APP_VERSION = "0.1.0-alpha.19"
+APP_VERSION = "0.1.1"
 MODELS_DIR = Path(__file__).resolve().parent / "models"
 
 
@@ -216,18 +217,13 @@ def read_frame_at(cap: cv2.VideoCapture, frame_idx: int) -> np.ndarray | None:
     return frame if ok else None
 
 
-def _resolve_frame_ts_sec(
-    cap: cv2.VideoCapture,
+def _resolve_frame_ts_from_ms(
+    pos_ms: float,
     frame_idx: int,
     fps: float,
     prev_ts_sec: float | None = None,
 ) -> float:
-    """优先使用视频容器真实毫秒时间戳（规避 VFR 长片漂移），异常时安全回退 frame_idx / fps。"""
     fallback = frame_idx / fps if fps > 0 else 0.0
-    try:
-        pos_ms = float(cap.get(cv2.CAP_PROP_POS_MSEC))
-    except Exception:
-        return fallback
     if not math.isfinite(pos_ms) or pos_ms < 0:
         return fallback
     ts = pos_ms / 1000.0
@@ -238,6 +234,26 @@ def _resolve_frame_ts_sec(
     if prev_ts_sec is not None and ts < prev_ts_sec - 1e-3:
         return fallback
     return ts
+
+
+def _resolve_frame_ts_sec(
+    cap: cv2.VideoCapture,
+    frame_idx: int,
+    fps: float,
+    prev_ts_sec: float | None = None,
+) -> float:
+    """优先使用视频容器真实毫秒时间戳（规避 VFR 长片漂移），异常时安全回退 frame_idx / fps。"""
+    try:
+        pos_ms = float(cap.get(cv2.CAP_PROP_POS_MSEC))
+    except Exception:
+        return frame_idx / fps if fps > 0 else 0.0
+    return _resolve_frame_ts_from_ms(pos_ms, frame_idx, fps, prev_ts_sec)
+
+
+def _keyframe_feature(frame: np.ndarray) -> tuple[np.ndarray, np.ndarray, float]:
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    small = cv2.resize(gray, (160, 90), interpolation=cv2.INTER_AREA)
+    return small, compute_dhash(small), laplacian_blur_score(gray)
 
 
 def extract_keyframes(
@@ -259,21 +275,91 @@ def extract_keyframes(
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
         raise RuntimeError(f"无法打开视频文件: {video_path}")
-
+    seek_cap = cv2.VideoCapture(str(video_path))
     fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
     step = max(1, int(round(fps / max(sample_fps, 0.2))))
-
     candidate_indices: list[int] = list(range(0, max(total_frames, 1), step))
     if total_frames > 1 and candidate_indices[-1] != total_frames - 1:
         candidate_indices.append(total_frames - 1)
     target_set = set(candidate_indices)
+    max_target = candidate_indices[-1]
 
-    kept_raw: list[tuple[int, float, float, np.ndarray, float]] = []
+    feature_workers = max(1, min(8, os.cpu_count() or 1, max(1, len(candidate_indices))))
+    prefetch_window = feature_workers + 2
+    frame_queue: Queue = Queue(maxsize=max(2, min(4, feature_workers)))
+    stop_decoder = threading.Event()
+    decoder_errors: list[BaseException] = []
+
+    def decode_sequential() -> None:
+        cur_idx = 0
+        try:
+            while cur_idx <= max_target:
+                if stop_decoder.is_set():
+                    break
+                _check_cancel(cancel_event)
+                if not cap.grab():
+                    break
+                if cur_idx in target_set:
+                    ok, frame = cap.retrieve()
+                    if ok and frame is not None:
+                        try:
+                            pos_ms = float(cap.get(cv2.CAP_PROP_POS_MSEC))
+                        except Exception:
+                            pos_ms = float("nan")
+                        item = (cur_idx, frame, pos_ms)
+                        while not stop_decoder.is_set():
+                            try:
+                                frame_queue.put(item, timeout=0.05)
+                                break
+                            except Full:
+                                _check_cancel(cancel_event)
+                        if stop_decoder.is_set():
+                            break
+                cur_idx += 1
+        except BaseException as exc:
+            decoder_errors.append(exc)
+            stop_decoder.set()
+        finally:
+            cap.release()
+            while True:
+                try:
+                    frame_queue.put(None, timeout=0.05)
+                    break
+                except Full:
+                    if stop_decoder.is_set():
+                        break
+
+    kept_meta: list[dict[str, Any]] = []
     prev_small: np.ndarray | None = None
     prev_hash: np.ndarray | None = None
     prev_idx = -1
     last_ts_sec: float | None = None
+    writer_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="kf-write")
+    write_gate = threading.Semaphore(4)
+
+    def store_kept(f_idx: int, diff: float, blur: float, frame: np.ndarray, raw_ts: float) -> None:
+        n = len(kept_meta) + 1
+        ts_sec = raw_ts if math.isfinite(raw_ts) and raw_ts >= 0 else (f_idx / fps)
+        ts_str = fmt_ts(ts_sec)
+        safe_ts = ts_str.replace(":", "-")
+        img_path = frames_dir / f"kf_{n:04d}_{safe_ts}.jpg"
+        write_gate.acquire()
+        try:
+            fut = writer_pool.submit(save_jpeg_safe, img_path, frame, 88)
+        except Exception:
+            write_gate.release()
+            raise
+        fut.add_done_callback(lambda _f: write_gate.release())
+        kept_meta.append({
+            "f_idx": f_idx,
+            "timestamp_sec": round(ts_sec, 2),
+            "timestamp_str": ts_str,
+            "frame_path": str(img_path),
+            "diff_score": diff,
+            "blur_score": round(blur, 1),
+            "future": fut,
+        })
 
     def to_small_gray(bgr: np.ndarray) -> np.ndarray:
         gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
@@ -292,15 +378,17 @@ def extract_keyframes(
         frame_b: np.ndarray,
         depth: int = 0,
         ts_b: float | None = None,
+        feature_b: tuple[np.ndarray, np.ndarray, float] | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         nonlocal prev_small, prev_hash, prev_idx, last_ts_sec
-        small_b = to_small_gray(frame_b)
-        hash_b = compute_dhash(small_b)
+        if feature_b is None:
+            small_b, hash_b, blur_b = _keyframe_feature(frame_b)
+        else:
+            small_b, hash_b, blur_b = feature_b
         frame_ts_b = ts_b if ts_b is not None else (idx_b / fps)
 
         if small_a is None:
-            blur_b = laplacian_blur_score(cv2.cvtColor(frame_b, cv2.COLOR_BGR2GRAY))
-            kept_raw.append((idx_b, 1.0, blur_b, frame_b, frame_ts_b))
+            store_kept(idx_b, 1.0, blur_b, frame_b, frame_ts_b)
             last_ts_sec = frame_ts_b
             return small_b, hash_b
 
@@ -313,9 +401,9 @@ def extract_keyframes(
             and (idx_b - idx_a) >= max(2, int(fps * min_gap_sec))
         ):
             mid_idx = (idx_a + idx_b) // 2
-            mid_frame = read_frame_at(cap, mid_idx)
+            mid_frame = read_frame_at(seek_cap, mid_idx) if seek_cap.isOpened() else None
             if mid_frame is not None:
-                mid_ts = _resolve_frame_ts_sec(cap, mid_idx, fps, last_ts_sec)
+                mid_ts = _resolve_frame_ts_sec(seek_cap, mid_idx, fps, last_ts_sec)
                 prev_small, prev_hash = inspect_and_add(idx_a, small_a, mid_idx, mid_frame, depth + 1, mid_ts)
                 prev_idx = mid_idx
                 small_a = prev_small
@@ -323,68 +411,81 @@ def extract_keyframes(
                 h_dist = hamming_ratio(prev_hash, hash_b)
 
         if diff >= diff_threshold or h_dist >= dhash_threshold:
-            blur_b = laplacian_blur_score(cv2.cvtColor(frame_b, cv2.COLOR_BGR2GRAY))
             best_frame, best_idx, best_blur, best_ts = frame_b, idx_b, blur_b, frame_ts_b
             if blur_b < min_blur and idx_b + 2 < total_frames:
-                probe = read_frame_at(cap, idx_b + 2)
+                probe = read_frame_at(seek_cap, idx_b + 2) if seek_cap.isOpened() else None
                 if probe is not None:
-                    probe_ts = _resolve_frame_ts_sec(cap, idx_b + 2, fps, last_ts_sec)
-                    probe_gray = cv2.cvtColor(probe, cv2.COLOR_BGR2GRAY)
-                    probe_blur = laplacian_blur_score(probe_gray)
+                    probe_ts = _resolve_frame_ts_sec(seek_cap, idx_b + 2, fps, last_ts_sec)
+                    probe_small, probe_hash, probe_blur = _keyframe_feature(probe)
                     if probe_blur > best_blur:
                         best_frame, best_idx, best_blur, best_ts = probe, idx_b + 2, probe_blur, probe_ts
-                        small_b = cv2.resize(probe_gray, (160, 90), interpolation=cv2.INTER_AREA)
-                        hash_b = compute_dhash(small_b)
+                        small_b, hash_b = probe_small, probe_hash
 
-            if not kept_raw or (best_idx - kept_raw[-1][0]) >= int(fps * min_gap_sec):
-                kept_raw.append((best_idx, diff, best_blur, best_frame, best_ts))
+            if not kept_meta or (best_idx - kept_meta[-1]["f_idx"]) >= int(fps * min_gap_sec):
+                store_kept(best_idx, diff, best_blur, best_frame, best_ts)
                 last_ts_sec = best_ts
                 return small_b, hash_b
 
         return small_a, (prev_hash if prev_hash is not None else hash_b)
 
     total_cands = max(len(candidate_indices), 1)
-    max_target = candidate_indices[-1]
     sampled_pos = 0
-    # 顺序 grab() 跳过非采样帧，仅在目标位置 retrieve() 解码；遇到二分补检时同步回流指针。
-    cur_idx = 0
-    while cur_idx <= max_target:
-        _check_cancel(cancel_event)
-        if not cap.grab():
-            break
-        if cur_idx in target_set:
-            ok, frame = cap.retrieve()
-            if ok and frame is not None:
-                sampled_pos += 1
-                cur_ts = _resolve_frame_ts_sec(cap, cur_idx, fps, last_ts_sec)
-                prev_small, prev_hash = inspect_and_add(prev_idx, prev_small, cur_idx, frame, 0, cur_ts)
-                prev_idx = cur_idx
-                # 二分补检或顺延清晰度探测可能移动了 cap 内部位置，恢复到 cur_idx + 1。
-                pos_now = int(cap.get(cv2.CAP_PROP_POS_FRAMES) or 0)
-                if pos_now != cur_idx + 1:
-                    cap.set(cv2.CAP_PROP_POS_FRAMES, cur_idx + 1)
-                if sampled_pos == 1 or sampled_pos == total_cands or sampled_pos % max(1, total_cands // 6) == 0:
-                    pct = 5 + int((sampled_pos / total_cands) * 20)
-                    _emit(progress_cb, 1, pct, f"扫描候选帧 {sampled_pos}/{total_cands}，已初筛 {len(kept_raw)} 张")
-        cur_idx += 1
-
-    cap.release()
+    decoder_thread = threading.Thread(target=decode_sequential, name="kf-decode", daemon=True)
+    score_pool = ThreadPoolExecutor(max_workers=feature_workers, thread_name_prefix="kf-score")
+    decoder_thread.start()
+    pending_feats: deque = deque()
+    eof = False
+    try:
+        while True:
+            while not eof and len(pending_feats) < prefetch_window:
+                try:
+                    item = frame_queue.get(timeout=0.05)
+                except Empty:
+                    if decoder_errors:
+                        raise decoder_errors[0]
+                    _check_cancel(cancel_event)
+                    if decoder_thread.is_alive():
+                        continue
+                    eof = True
+                    break
+                if item is None:
+                    eof = True
+                    break
+                idx, frame, pos_ms = item
+                pending_feats.append((idx, frame, pos_ms, score_pool.submit(_keyframe_feature, frame)))
+            if not pending_feats:
+                break
+            idx, frame, pos_ms, feature_future = pending_feats.popleft()
+            feature = feature_future.result()
+            _check_cancel(cancel_event)
+            ts = _resolve_frame_ts_from_ms(pos_ms, idx, fps, last_ts_sec)
+            prev_small, prev_hash = inspect_and_add(prev_idx, prev_small, idx, frame, 0, ts, feature_b=feature)
+            prev_idx = idx
+            sampled_pos += 1
+            if sampled_pos == 1 or sampled_pos == total_cands or sampled_pos % max(1, total_cands // 6) == 0:
+                pct = 5 + int((sampled_pos / total_cands) * 20)
+                _emit(progress_cb, 1, pct, f"扫描候选帧 {sampled_pos}/{total_cands}，已初筛 {len(kept_meta)} 张")
+        if decoder_errors:
+            raise decoder_errors[0]
+        decoder_thread.join(timeout=2)
+    finally:
+        stop_decoder.set()
+        score_pool.shutdown(wait=True, cancel_futures=True)
+        decoder_thread.join(timeout=3)
+        seek_cap.release()
+        writer_pool.shutdown(wait=True)
 
     items: list[KeyframeItem] = []
-    for n, (f_idx, diff, blur, bgr, raw_ts) in enumerate(kept_raw, start=1):
-        ts_sec = raw_ts if math.isfinite(raw_ts) and raw_ts >= 0 else (f_idx / fps)
-        ts_str = fmt_ts(ts_sec)
-        safe_ts = ts_str.replace(":", "-")
-        img_path = frames_dir / f"kf_{n:04d}_{safe_ts}.jpg"
-        save_jpeg_safe(img_path, bgr, quality=88)
+    for n, rec in enumerate(kept_meta, start=1):
+        rec["future"].result()
         items.append(
             KeyframeItem(
                 index=n,
-                timestamp_sec=round(ts_sec, 2),
-                timestamp_str=ts_str,
-                frame_path=str(img_path),
-                diff_score=diff,
-                blur_score=round(blur, 1),
+                timestamp_sec=rec["timestamp_sec"],
+                timestamp_str=rec["timestamp_str"],
+                frame_path=rec["frame_path"],
+                diff_score=rec["diff_score"],
+                blur_score=rec["blur_score"],
             )
         )
     return items
@@ -674,7 +775,7 @@ def dedup_cross_frame_lines(
     sim_threshold: float = 0.88,
     stats_out: dict[str, Any] | None = None,
 ) -> int:
-    """细粒度跨帧行级增量去重：剔除全局高频静止 UI 行与相邻帧重复残行。"""
+    """跨帧高频 UI 行/模糊变体/常驻词统计剔除，再剥离相邻帧重复残行。"""
     def _get(obj: Any, key: str, default: Any = None) -> Any:
         return obj.get(key, default) if isinstance(obj, dict) else getattr(obj, key, default)
 
@@ -687,45 +788,111 @@ def dedup_cross_frame_lines(
     total = len(frames)
     if total < 2:
         if stats_out is not None:
-            stats_out["cross_frame_lines_deduped"] = 0
+            stats_out.update({
+                "cross_frame_lines_deduped": 0,
+                "ui_static_lines_removed": 0,
+                "ui_fuzzy_lines_removed": 0,
+                "ui_resident_terms_removed": 0,
+                "ui_adjacent_lines_removed": 0,
+                "ocr_screen_chars_before": 0,
+                "ocr_screen_chars_after": 0,
+                "ocr_screen_compression_ratio": 1.0,
+            })
         return 0
 
     line_lists: list[list[str]] = []
     freq: dict[str, set[int]] = {}
+    chars_before = 0
     for fi, fr in enumerate(frames):
         raw = str(_get(fr, "screen_text", "") or "").strip()
         parts = [p.strip() for p in raw.split("|") if p.strip()]
         line_lists.append(parts)
-        for p in parts:
-            norm = _norm_wm_text(p)
-            if norm:
+        chars_before += sum(len(p) for p in parts)
+        seen = set()
+        for part in parts:
+            norm = _norm_wm_text(part)
+            if norm and norm not in seen:
+                seen.add(norm)
                 freq.setdefault(norm, set()).add(fi)
 
-    static_norms: set[str] = set()
-    if total >= 5:
-        for norm, hits in freq.items():
-            if len(hits) / float(total) >= 0.60:
-                static_norms.add(norm)
+    if total >= 20:
+        frequency_cut = 0.30
+    elif total >= 8:
+        frequency_cut = 0.40
+    elif total >= 5:
+        frequency_cut = 0.60
+    else:
+        frequency_cut = 1.01
 
-    removed = 0
+    # 把 OCR 细微错字导致的近似变体并成同一模板，再按覆盖帧数判定常驻 UI。
+    candidates = sorted((n for n, fs in freq.items() if len(fs) >= 2), key=lambda n: (-len(freq[n]), -len(n), n))
+    clusters: list[dict[str, Any]] = []
+    for norm in candidates:
+        chosen = None
+        for cluster in clusters:
+            rep = cluster["rep"]
+            if abs(len(rep) - len(norm)) > max(2, int(max(len(rep), len(norm)) * 0.30)):
+                continue
+            need = 0.86 if min(len(rep), len(norm)) >= 6 else 0.91
+            if SequenceMatcher(None, rep, norm).ratio() >= need:
+                chosen = cluster
+                break
+        if chosen is None:
+            clusters.append({"rep": norm, "members": {norm}, "frames": set(freq[norm])})
+        else:
+            chosen["members"].add(norm)
+            chosen["frames"].update(freq[norm])
+
+    static_norms: set[str] = set()
+    fuzzy_norms: set[str] = set()
+    static_clusters = 0
+    for cluster in clusters:
+        if len(cluster["frames"]) / float(total) >= frequency_cut:
+            static_clusters += 1
+            static_norms.update(cluster["members"])
+            if len(cluster["members"]) > 1:
+                fuzzy_norms.update(cluster["members"])
+
+    token_frames: dict[str, set[int]] = {}
+    token_re = re.compile(r"[一-龥]{2,}|[A-Za-z]{2,}")
+    for norm, hit_frames in freq.items():
+        for tok in set(token_re.findall(norm)):
+            token_frames.setdefault(tok, set()).update(hit_frames)
+    resident_tokens = {tok for tok, hit in token_frames.items() if len(hit) / float(total) >= frequency_cut}
+
+    removed_static = 0
+    removed_fuzzy = 0
+    removed_resident = 0
+    removed_adjacent = 0
     prev_kept: list[str] = []
+    chars_after = 0
     for fi, fr in enumerate(frames):
         parts = line_lists[fi]
         if not parts:
             prev_kept = []
             continue
-        non_static = [p for p in parts if _norm_wm_text(p) not in static_norms]
-        if len(non_static) < len(parts):
-            removed += len(parts) - len(non_static)
-        # 仅在存在新增行时剥离与上一帧高度重复的残行，避免把整帧清空
+        non_static: list[str] = []
+        for part in parts:
+            norm = _norm_wm_text(part)
+            if norm in static_norms:
+                if norm in fuzzy_norms:
+                    removed_fuzzy += 1
+                else:
+                    removed_static += 1
+                continue
+            toks = token_re.findall(norm)
+            if (len(norm) <= 24 and len(toks) >= 2 and not re.search(r"\d", norm)
+                    and all(tok in resident_tokens for tok in toks)):
+                removed_resident += 1
+                continue
+            non_static.append(part)
         if prev_kept and non_static:
             novel: list[str] = []
-            for p in non_static:
-                is_dup = any(SequenceMatcher(None, p, q).ratio() >= sim_threshold for q in prev_kept)
-                if not is_dup:
-                    novel.append(p)
+            for part in non_static:
+                if not any(SequenceMatcher(None, part, prev).ratio() >= sim_threshold for prev in prev_kept):
+                    novel.append(part)
             if novel and len(novel) < len(non_static):
-                removed += len(non_static) - len(novel)
+                removed_adjacent += len(non_static) - len(novel)
                 final_parts = novel
             else:
                 final_parts = non_static
@@ -733,9 +900,21 @@ def dedup_cross_frame_lines(
             final_parts = non_static
         prev_kept = non_static if non_static else parts
         _set(fr, "screen_text", " | ".join(final_parts))
+        chars_after += sum(len(p) for p in final_parts)
 
+    removed = removed_static + removed_fuzzy + removed_resident + removed_adjacent
     if stats_out is not None:
-        stats_out["cross_frame_lines_deduped"] = removed
+        stats_out.update({
+            "cross_frame_lines_deduped": removed,
+            "ui_static_lines_removed": removed_static,
+            "ui_fuzzy_lines_removed": removed_fuzzy,
+            "ui_resident_terms_removed": removed_resident,
+            "ui_adjacent_lines_removed": removed_adjacent,
+            "ui_static_line_clusters": static_clusters,
+            "ocr_screen_chars_before": chars_before,
+            "ocr_screen_chars_after": chars_after,
+            "ocr_screen_compression_ratio": round(chars_after / max(1, chars_before), 4),
+        })
     return removed
 
 
@@ -1434,7 +1613,9 @@ def _ocr_frames(items, max_w, static_mask, ocr_threads, ocr_device, use_cls, can
         if provider:
             workers, label = 1, provider[0] + " GPU"
         local = threading.local()
-        reader = ThreadPoolExecutor(2)
+        reader_workers = min(4, max(2, (os.cpu_count() or 4) // 2)) if provider else 2
+        prefetch_window = (reader_workers + 2) if provider else (workers * 2)
+        reader = ThreadPoolExecutor(max_workers=reader_workers, thread_name_prefix="ocr-prep")
         pool = ThreadPoolExecutor(workers)
         pending = deque()
         announced = False
@@ -1442,7 +1623,7 @@ def _ocr_frames(items, max_w, static_mask, ocr_threads, ocr_device, use_cls, can
             ahead = reader.submit(prepare, items[pos])
             while pos < len(items):
                 _check_cancel(cancel_event)
-                while ahead is not None and len(pending) < (1 if provider else workers * 2):
+                while ahead is not None and len(pending) < prefetch_window:
                     pending.append(pool.submit(infer, ahead))
                     next_pos = pos + len(pending)
                     ahead = reader.submit(prepare, items[next_pos]) if next_pos < len(items) else None
@@ -1758,56 +1939,102 @@ def describe_with_vlm(
     extract_text_and_subs: bool = False,
     cancel_event: threading.Event | None = None,
     progress_cb: ProgressCallback | None = None,
-) -> None:
+    max_vlm_batches: int = 16,
+    vlm_skip_event: threading.Event | None = None,
+) -> bool:
+    """批量识图；云端池默认最多 16 批，超容量时按全片时间轴均匀抽样首尾分镜。"""
     if pool_client is None and OpenAI is None:
         _emit(progress_cb, 3, 82, "未安装 openai SDK，跳过视觉模型描述。")
-        return
+        return False
     if not items:
-        return
+        return False
 
     batch_size = max(1, min(9, int(batch_size)))
+    try:
+        max_batches = int(max_vlm_batches)
+    except (TypeError, ValueError):
+        max_batches = 16
+    max_batches = max(4, min(40, max_batches))
+    selected_items = list(items)
+    if pool_client is not None:
+        batch_size = min(batch_size, 4)
+        budget = max_batches * batch_size
+        if len(selected_items) > budget:
+            idxs = sorted({int(round(i * (len(selected_items) - 1) / max(1, budget - 1))) for i in range(budget)})
+            selected_items = [selected_items[i] for i in idxs]
     client = OpenAI(base_url=base_url, api_key=api_key) if pool_client is None else None
     # 保留所有帧，免费池最多四帧一批，避免低清拼图和长片抽样漏帧。
     cols = 2
     interval = 2.5
     if pool_client is not None:
-        batch_size = min(batch_size, 4)
         nodes = pool_client.available_nodes("vision")
         if len(nodes) == 1 and nodes[0].get("provider") != "local":
             interval = 5.0
-        _emit(progress_cb, 3, 62, f"视觉池：{len(items)} 帧，2 列，每格 640px，{batch_size} 帧/批")
-    total_batches = math.ceil(len(items) / batch_size)
+        sample_tag = f"，全片均匀抽样 {len(selected_items)}/{len(items)} 帧，最多 {max_batches} 批" if len(selected_items) < len(items) else f"，最多 {max_batches} 批"
+        _emit(progress_cb, 3, 62, f"视觉池：{len(items)} 帧，2 列，每格 640px，{batch_size} 帧/批{sample_tag}")
+    total_batches = math.ceil(len(selected_items) / batch_size)
     mode_tag = "无障碍口述" if prompt_mode == "accessible_ad" else "标准摘要"
     if extract_text_and_subs:
         mode_tag = f"{mode_tag}+文字/硬字幕"
-    for b_idx, start in enumerate(range(0, len(items), batch_size), start=1):
+
+    def is_skipped() -> bool:
+        return bool(vlm_skip_event is not None and vlm_skip_event.is_set())
+
+    def finish_skipped() -> bool:
+        _emit(progress_cb, 3, 84, "已跳过后续视觉批次，保留已完成结果",
+              vlm_cooling_down=False, can_skip_vlm=False, vlm_skipped=True)
+        return True
+
+    def wait_for_retry(seconds: float) -> bool:
+        if cancel_event is None and vlm_skip_event is None:
+            time.sleep(seconds)
+            return False
+        end_ts = time.time() + max(0.0, float(seconds))
+        while time.time() < end_ts:
+            _check_cancel(cancel_event)
+            if is_skipped():
+                return True
+            remain = end_ts - time.time()
+            if remain <= 0:
+                break
+            if cancel_event is not None:
+                cancel_event.wait(min(0.1, remain))
+            else:
+                time.sleep(min(0.1, remain))
         _check_cancel(cancel_event)
-        batch = items[start : start + batch_size]
+        return is_skipped()
+
+    for b_idx, start in enumerate(range(0, len(selected_items), batch_size), start=1):
+        if is_skipped():
+            return finish_skipped()
+        _check_cancel(cancel_event)
+        batch = selected_items[start : start + batch_size]
         progress = 62 + int((b_idx - 1) / total_batches * 20)
 
-        def report(message: str) -> None:
-            _emit(progress_cb, 3, progress, f"视觉批次 {b_idx}/{total_batches} · {message}")
+        def report(message: str, cooling: bool = False) -> None:
+            _emit(progress_cb, 3, progress, f"视觉批次 {b_idx}/{total_batches} · {message}",
+                  vlm_cooling_down=bool(cooling), can_skip_vlm=True)
 
         report(f"{mode_tag}，{len(batch)} 帧")
         pending = batch
         budget = 185
         for attempt in range(1, 4):
+            if is_skipped():
+                return finish_skipped()
             _check_cancel(cancel_event)
             if pool_client is not None:
                 wait = pool_client.next_available_wait_sec("vision")
                 if wait is None or (wait and wait + 1 > budget):
                     reason = "无可用节点" if wait is None else f"剩余冷却 {wait}s 超出本批等待预算"
                     report(f"{reason}，停止识图，保留已有结果")
-                    return
+                    return False
                 if wait:
                     delay = wait + 1
                     budget -= delay
-                    report(f"全池冷却，可取消等待 {delay}s 后继续本批")
-                    if cancel_event is None:
-                        time.sleep(delay)
-                    else:
-                        cancel_event.wait(delay)
-                        _check_cancel(cancel_event)
+                    report(f"全池冷却，可取消等待 {delay}s 后继续本批", cooling=True)
+                    if wait_for_retry(delay):
+                        return finish_skipped()
+                    report("冷却结束，继续本批")
             sheet_bytes = build_contact_sheet(pending, cols=cols, tile_w=640)
             payload = build_vlm_request_payload(
                 pending, base64.b64encode(sheet_bytes).decode("ascii"), model or "vision",
@@ -1836,15 +2063,18 @@ def describe_with_vlm(
                     break
                 report(f"缺少有效描述 {len(pending)} 帧，检查 JSON 与帧编号")
             else:
-                # 不将供应商响应、节点自定义名称或地址写进任务日志。
                 errors = re.findall(r"HTTP [0-9]{3}|冷却中|(?:连接超时/异常|调用异常)（[A-Za-z]+）", note or "")
                 report("、".join(errors) or "返回空内容")
+            if is_skipped():
+                return finish_skipped()
         if pool_client is not None:
+            if is_skipped():
+                return finish_skipped()
             if pending:
                 report(f"重试上限，本批成功 {len(batch) - len(pending)}/{len(batch)} 帧")
                 if pool_client.next_available_wait_sec("vision") != 0:
                     report("节点持续不可用，停止识图，保留已完成批次")
-                    return
+                    return False
             continue
 
         assert client is not None
@@ -1859,6 +2089,7 @@ def describe_with_vlm(
                 raise
         raw = (resp.choices[0].message.content or "").strip()
         _apply_vlm_parsed_batch(batch, raw)
+    return False
 
 
 def normalize_video_url(raw: str) -> str:
@@ -3204,6 +3435,7 @@ def merge_timeline_markdown(
     remove_watermarks: bool = True,
     dedup_rolling_subs: bool = True,
     export_mode: str = "compact",
+    screen_stats: dict[str, Any] | None = None,
 ) -> tuple[Path, Path, str]:
     comments_list = comments or []
     soft_dicts = [
@@ -3309,18 +3541,84 @@ def merge_timeline_markdown(
 
     comments_md = _build_comments_md()
 
+    screen_values = [str(kf.screen_text or "").strip() for kf in keyframes]
+    total_screen_chars = sum(len(x) for x in screen_values)
+    high_ocr_redundancy = False
+    if screen_stats is not None:
+        before_chars = int(screen_stats.get("ocr_screen_chars_before", 0) or 0)
+        after_chars = int(screen_stats.get("ocr_screen_chars_after", total_screen_chars) or 0)
+        high_ocr_redundancy = before_chars >= 200 and after_chars <= before_chars * 0.72
+    else:
+        occ = 0
+        unique_norms: set[str] = set()
+        for value in screen_values:
+            for part in re.split(r"[|\n]", value):
+                norm = _norm_wm_text(part)
+                if norm:
+                    occ += 1
+                    unique_norms.add(norm)
+        high_ocr_redundancy = occ >= 6 and len(unique_norms) / float(occ) <= 0.72
+    compress_compact = high_ocr_redundancy and bool(soft_dicts) and not soft_is_ai
+    compact_screen_limit = 140 if compress_compact else 0
+
+    def _info_score(line: str) -> float:
+        norm = _norm_wm_text(line)
+        if not norm:
+            return -1.0
+        digits = len(re.findall(r"\d", line))
+        cjk = len(re.findall(r"[一-龥]", line))
+        density = len(set(norm)) / float(max(len(norm), 1))
+        chrome = sum(1 for term in ("设置", "帮助", "菜单", "未读", "消息", "登录", "下载", "更多", "点赞", "关注", "收藏", "分享", "评论", "发送", "搜索", "文件", "编辑", "查看", "首页") if term in norm)
+        return digits * 1.25 + cjk * 0.22 + density * 3.5 + min(len(line), 80) * 0.025 - chrome * 2.0
+
     compact_lines = list(header_lines)
     compact_lines.extend(["", "## 时间轴增量画面（精简去重）", ""])
     last_scr_norm = ""
+    prev_screen_lines: list[str] = []
     kept_inc = 0
+    compact_chars_before = 0
+    compact_chars_after = 0
     for kf in keyframes:
         scr = str(kf.screen_text or "").strip()
         desc = str(kf.visual_desc or "").strip()
-        scr_norm = _norm_wm_text(scr)
-        if scr_norm and last_scr_norm and SequenceMatcher(None, last_scr_norm, scr_norm).ratio() >= 0.90:
-            scr = ""
-        elif scr_norm:
-            last_scr_norm = scr_norm
+        compact_chars_before += len(scr)
+        if compress_compact:
+            if scr:
+                parts = [p.strip() for p in re.split(r"[|\n]", scr) if p.strip()]
+                novel_lines: list[str] = []
+                for part in parts:
+                    part_norm = _norm_wm_text(part)
+                    if not part_norm:
+                        continue
+                    if prev_screen_lines and any(SequenceMatcher(None, part_norm, q).ratio() >= 0.88 for q in prev_screen_lines):
+                        continue
+                    novel_lines.append(part)
+                if novel_lines:
+                    ranked = sorted(enumerate(novel_lines), key=lambda pair: (-_info_score(pair[1]), pair[0]))
+                    chosen: list[tuple[int, str]] = []
+                    used = 0
+                    for pos, line in ranked:
+                        extra = len(line) + (3 if chosen else 0)
+                        if used + extra <= compact_screen_limit:
+                            chosen.append((pos, line))
+                            used += extra
+                    if not chosen:
+                        pos, line = ranked[0]
+                        chosen = [(pos, line[:compact_screen_limit])]
+                    chosen_map = dict(chosen)
+                    scr = " | ".join(chosen_map[i] for i in sorted(chosen_map))
+                else:
+                    scr = ""
+                prev_screen_lines = parts
+            else:
+                prev_screen_lines = []
+        else:
+            scr_norm = _norm_wm_text(scr)
+            if scr_norm and last_scr_norm and SequenceMatcher(None, last_scr_norm, scr_norm).ratio() >= 0.90:
+                scr = ""
+            elif scr_norm:
+                last_scr_norm = scr_norm
+        compact_chars_after += len(scr)
         if not scr and not desc:
             continue
         kept_inc += 1
@@ -3334,6 +3632,12 @@ def merge_timeline_markdown(
         compact_lines.append("（剥离水印与字幕后无额外画面增量文字或视觉描述。）")
     compact_lines.extend(comments_md)
     md_compact = "\n".join(compact_lines)
+    if screen_stats is not None:
+        screen_stats["compact_screen_compressed"] = bool(compress_compact)
+        screen_stats["compact_screen_limit_chars"] = compact_screen_limit
+        screen_stats["compact_screen_ocr_chars_before"] = compact_chars_before
+        screen_stats["compact_screen_ocr_chars_after"] = compact_chars_after
+        screen_stats["compact_screen_compression_ratio"] = round(compact_chars_after / max(1, compact_chars_before), 4)
 
     events: list[dict[str, Any]] = []
     for sub in display_subs:
@@ -3461,6 +3765,8 @@ def run_pipeline(
     progress_cb: ProgressCallback | None = None,
     ocr_device: str = "auto",
     use_cls: bool = False,
+    vlm_skip_event: threading.Event | None = None,
+    max_vlm_batches: int = 16,
 ) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     comments_list = comments or []
@@ -3504,6 +3810,11 @@ def run_pipeline(
         _emit(progress_cb, 2, 60, "[2/4] 已关闭离线 OCR，极速跳过（耗时 0.0s）。")
 
     t3 = time.perf_counter()
+    try:
+        max_batches = int(max_vlm_batches)
+    except (TypeError, ValueError):
+        max_batches = 16
+    max_batches = max(4, min(40, max_batches))
     vsrc = str(vlm_source or "auto").strip().lower()
     has_pool_vision = pool_client is not None and bool(pool_client.available_nodes(capability="vision"))
     extract_text_and_subs = not ocr_enabled
@@ -3514,6 +3825,7 @@ def run_pipeline(
     # 识图结果只按实际生成的逐帧描述判定。批次结束或仅提取到 OCR 均不等于成功。
     use_pool = vsrc in ("pool", "auto") and has_pool_vision
     reason = ""
+    vlm_skipped = False
     if vsrc == "off":
         reason = "未启用"
     elif not kfs:
@@ -3533,7 +3845,7 @@ def run_pipeline(
         source_label = "视觉池" if use_pool else "本地视觉模型"
         _emit(progress_cb, 3, 62, f"[3/4] 正在调用{source_label}（{mode_tag}）...")
         try:
-            describe_with_vlm(
+            vlm_skipped = bool(describe_with_vlm(
                 kfs,
                 base_url=vlm_url.strip(),
                 api_key=vlm_key or "lm-studio",
@@ -3545,22 +3857,29 @@ def run_pipeline(
                 extract_text_and_subs=extract_text_and_subs,
                 cancel_event=cancel_event,
                 progress_cb=progress_cb,
-            )
+                max_vlm_batches=max_batches,
+                vlm_skip_event=vlm_skip_event,
+            ))
         except JobCancelledError:
             raise
         except Exception as exc:
             reason = f"调用失败（{type(exc).__name__}）"
         status = "failed"
     described = sum(bool(k.visual_desc.strip()) for k in kfs)
+    skipped_effective = bool(vlm_skipped and described < len(kfs))
     if described:
         status = "done" if described == len(kfs) else "partial"
     elif status == "failed" and not reason:
         reason = "未返回有效画面描述"
-    vision = {"status": status, "described": described, "total": len(kfs), "reason": reason}
+    if skipped_effective:
+        status = "partial" if described else "skipped"
+        reason = "已按请求跳过后续视觉批次"
+    vision = {"status": status, "described": described, "total": len(kfs), "reason": reason, "vlm_skipped": skipped_effective, "max_vlm_batches": max_batches}
     stage3_sec = round(time.perf_counter() - t3, 2)
     label = {"skipped": "跳过", "failed": "失败", "partial": "部分完成", "done": "完成"}[status]
     detail = f" · {reason}" if reason else ""
-    _emit(progress_cb, 3, 84, f"[3/4] 识图{label} · {described}/{len(kfs)} 帧{detail}（{stage3_sec:.1f}s）")
+    _emit(progress_cb, 3, 84, f"[3/4] 识图{label} · {described}/{len(kfs)} 帧{detail}（{stage3_sec:.1f}s）",
+          vlm_cooling_down=False, can_skip_vlm=False, vlm_skipped=skipped_effective)
 
     _check_cancel(cancel_event)
     t4 = time.perf_counter()
@@ -3614,6 +3933,7 @@ def run_pipeline(
         remove_watermarks=remove_watermarks,
         dedup_rolling_subs=dedup_rolling_subs,
         export_mode=export_mode,
+        screen_stats=wm_stats,
     )
     md_compact = (out_dir / "timeline_report_compact.md").read_text(encoding="utf-8")
     md_full = (out_dir / "timeline_report_full.md").read_text(encoding="utf-8")
