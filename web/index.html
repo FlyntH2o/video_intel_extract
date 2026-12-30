@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#17191e">
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="apple-touch-icon" href="/icon-192.png">
-  <title>视频多模态提取工作台 · 0.1.0-alpha.13</title>
+  <title>视频多模态提取工作台 · 0.1.0-alpha.14</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2032%2032%22%3E%3Crect%20width%3D%2232%22%20height%3D%2232%22%20rx%3D%228%22%20fill%3D%22%231d4ed8%22%2F%3E%3Crect%20x%3D%226%22%20y%3D%229%22%20width%3D%2220%22%20height%3D%2214%22%20rx%3D%223%22%20fill%3D%22none%22%20stroke%3D%22%23ffffff%22%20stroke-width%3D%222%22%2F%3E%3Cpath%20d%3D%22M13.5%2013l6%203-6%203z%22%20fill%3D%22%23ffffff%22%2F%3E%3C%2Fsvg%3E">
   <link rel="stylesheet" href="/app.css">
 </head>
@@ -23,7 +23,7 @@
         </span>
         <div class="vie-brand-text">
           <h1>视频多模态提取</h1>
-          <span class="vie-version-pill" id="versionBadge">0.1.0-alpha.13</span>
+          <span class="vie-version-pill" id="versionBadge">0.1.0-alpha.14</span>
         </div>
         <span class="vie-status-pill" id="healthPill" role="status">
           <span class="vie-status-dot" aria-hidden="true"></span>
@@ -642,6 +642,15 @@
                   <span class="vie-switch-track"></span>
                 </label>
               </div>
+              <div class="vie-drawer-row">
+                <label class="vie-row-label vie-click-label" for="cornerPixelMaskToggle">
+                  <strong>OCR 前四角静态像素遮罩</strong>
+                </label>
+                <label class="vie-switch" for="cornerPixelMaskToggle">
+                  <input type="checkbox" id="cornerPixelMaskToggle" checked>
+                  <span class="vie-switch-track"></span>
+                </label>
+              </div>
             </div>
             <div class="vie-group">
               <div class="vie-drawer-row vie-choice">
@@ -778,6 +787,20 @@
                 <span class="vie-muted-inline" id="poolSaveHint">仅在本机保存，不同步到云端。</span>
                 <button type="button" class="vie-primary-btn vie-btn-compact-cta" id="savePoolBtn">保存轮换池配置</button>
               </div>
+            </div>
+            <div class="vie-group vie-pool-divider">
+              <div class="vie-drawer-row">
+                <strong>硬件分级推荐模型</strong>
+                <span class="vie-muted-inline" id="recommendedModelHint">点击卡片一键填入推荐参数</span>
+              </div>
+              <div class="vie-rec-grid" id="recommendedModelsGrid"></div>
+            </div>
+            <div class="vie-group vie-pool-divider">
+              <div class="vie-drawer-row">
+                <strong>本地 models/ 离线包校验</strong>
+                <button type="button" class="vie-soft-btn vie-btn-compact" id="refreshModelsBtn">刷新检测</button>
+              </div>
+              <div class="vie-models-status" id="localModelsStatus">点击「刷新检测」查看本地离线 OCR / 视觉模型包状态。</div>
             </div>
           </section>
 

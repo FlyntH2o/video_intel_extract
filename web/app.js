@@ -120,6 +120,7 @@
         subtitlePriority: state.subtitlePriority,
         dedupRolling: $('dedupRollingToggle') ? $('dedupRollingToggle').checked : true,
         removeWatermarks: $('removeWatermarkToggle') ? $('removeWatermarkToggle').checked : true,
+        cornerPixelMask: $('cornerPixelMaskToggle') ? $('cornerPixelMaskToggle').checked : true,
         exportMode: state.exportMode,
         fetchComments: $('fetchCommentsToggle') ? $('fetchCommentsToggle').checked : true,
         commentSort: state.commentSort,
@@ -184,6 +185,7 @@
       }
       if (typeof p.dedupRolling === 'boolean' && $('dedupRollingToggle')) $('dedupRollingToggle').checked = p.dedupRolling;
       if (typeof p.removeWatermarks === 'boolean' && $('removeWatermarkToggle')) $('removeWatermarkToggle').checked = p.removeWatermarks;
+      if (typeof p.cornerPixelMask === 'boolean' && $('cornerPixelMaskToggle')) $('cornerPixelMaskToggle').checked = p.cornerPixelMask;
       if (p.exportMode === 'compact' || p.exportMode === 'full') {
         state.exportMode = p.exportMode;
         syncExportModeUI(p.exportMode);
@@ -872,7 +874,7 @@
       });
     });
 
-    ['dedupRollingToggle', 'removeWatermarkToggle', 'autoCleanupToggle', 'vlmNoThinkToggle'].forEach((id) => {
+    ['dedupRollingToggle', 'removeWatermarkToggle', 'cornerPixelMaskToggle', 'autoCleanupToggle', 'vlmNoThinkToggle'].forEach((id) => {
       $(id)?.addEventListener('change', savePreferences);
     });
     $('aiFilterDefaultToggle')?.addEventListener('change', (e) => {
@@ -1033,6 +1035,7 @@
       if ($('autoCleanupToggle')) $('autoCleanupToggle').checked = true;
       if ($('dedupRollingToggle')) $('dedupRollingToggle').checked = true;
       if ($('removeWatermarkToggle')) $('removeWatermarkToggle').checked = true;
+      if ($('cornerPixelMaskToggle')) $('cornerPixelMaskToggle').checked = true;
       if ($('fetchCommentsToggle')) $('fetchCommentsToggle').checked = true;
       if ($('commentOptions')) $('commentOptions').hidden = false;
       if ($('aiFilterDefaultToggle')) $('aiFilterDefaultToggle').checked = false;
@@ -1792,6 +1795,7 @@
         subtitle_priority: state.subtitlePriority,
         dedup_rolling_subs: $('dedupRollingToggle') ? $('dedupRollingToggle').checked : true,
         remove_watermarks: $('removeWatermarkToggle') ? $('removeWatermarkToggle').checked : true,
+        corner_pixel_mask: $('cornerPixelMaskToggle') ? $('cornerPixelMaskToggle').checked : true,
         export_mode: state.exportMode,
       };
 
@@ -2491,11 +2495,151 @@
     window.addEventListener('blur', () => pressed.forEach((v,id) => release(id)));
   }
 
+  const RECOMMENDED_MODELS = [
+    {
+      id: 'pp-ocrv5-mobile',
+      tier: '档一 · 轻薄本纯 CPU',
+      name: 'PP-OCRv5 Mobile（默认）',
+      desc: '轻量高速离线 OCR，省内存，适合日常教学与口播字幕。',
+      apply: () => {
+        if ($('ocrToggle')) $('ocrToggle').checked = true;
+        if ($('ocrFields')) $('ocrFields').hidden = false;
+        state.params.ocrThreads = 4;
+        setVlmSourceUI('off');
+      },
+    },
+    {
+      id: 'pp-ocrv5-server',
+      tier: '档一 · 轻薄本纯 CPU',
+      name: 'PP-OCRv5 Server + 方向分类',
+      desc: '更高文字识别精度（可放入 models/ocr/ 自动挂载）。',
+      apply: () => {
+        if ($('ocrToggle')) $('ocrToggle').checked = true;
+        if ($('ocrFields')) $('ocrFields').hidden = false;
+        state.params.ocrThreads = 6;
+        setVlmSourceUI('off');
+      },
+    },
+    {
+      id: 'free-cloud-vision-pool',
+      tier: '档二 · 无独显看斜拍/动画',
+      name: '免费云端视觉池（BYOK）',
+      desc: '零本地显卡需求，启用池内免费视觉节点并自动 429 节流。',
+      apply: () => {
+        if ($('ocrToggle')) $('ocrToggle').checked = true;
+        if ($('ocrFields')) $('ocrFields').hidden = false;
+        state.vlmSourceTouched = true;
+        setVlmSourceUI('pool');
+        if ($('vlmNoThinkToggle')) $('vlmNoThinkToggle').checked = true;
+      },
+    },
+    {
+      id: 'paddleocr-vl-1.8',
+      tier: '档三 · 独显 / Mac',
+      name: 'PaddleOCR-VL-1.8',
+      desc: '文档/PPT 与复杂版面视觉识别（本地兼容接口）。',
+      apply: () => {
+        state.vlmSourceTouched = true;
+        setVlmSourceUI('manual');
+        if ($('vlmUrlInput')) $('vlmUrlInput').value = 'http://127.0.0.1:1234/v1';
+        if ($('vlmModelInput')) $('vlmModelInput').value = 'paddleocr-vl-1.8';
+        if ($('vlmNoThinkToggle')) $('vlmNoThinkToggle').checked = true;
+      },
+    },
+    {
+      id: 'glm-ocr',
+      tier: '档三 · 独显 / Mac',
+      name: 'GLM-OCR',
+      desc: '多语言混排与公式/屏幕截图本地视觉 OCR 模型。',
+      apply: () => {
+        state.vlmSourceTouched = true;
+        setVlmSourceUI('manual');
+        if ($('vlmUrlInput')) $('vlmUrlInput').value = 'http://127.0.0.1:1234/v1';
+        if ($('vlmModelInput')) $('vlmModelInput').value = 'glm-ocr';
+        if ($('vlmNoThinkToggle')) $('vlmNoThinkToggle').checked = true;
+      },
+    },
+    {
+      id: 'qwen3.5-4b',
+      tier: '档三 · 独显 / Mac',
+      name: 'Qwen3.5-4B',
+      desc: '轻量化本地多模态模型，兼顾速度与画面理解质量。',
+      apply: () => {
+        state.vlmSourceTouched = true;
+        setVlmSourceUI('manual');
+        if ($('vlmUrlInput')) $('vlmUrlInput').value = 'http://127.0.0.1:1234/v1';
+        if ($('vlmModelInput')) $('vlmModelInput').value = 'qwen3.5-4b';
+        if ($('vlmNoThinkToggle')) $('vlmNoThinkToggle').checked = true;
+      },
+    },
+  ];
+
+  function renderRecommendedModels() {
+    const grid = $('recommendedModelsGrid');
+    if (!grid) return;
+    const frag = document.createDocumentFragment();
+    RECOMMENDED_MODELS.forEach((m) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'vie-rec-card';
+      btn.dataset.recModel = m.id;
+      const tier = document.createElement('span');
+      tier.className = 'vie-rec-tier';
+      tier.textContent = m.tier;
+      const name = document.createElement('span');
+      name.className = 'vie-rec-name';
+      name.textContent = m.name;
+      const desc = document.createElement('span');
+      desc.className = 'vie-rec-desc';
+      desc.textContent = m.desc;
+      btn.append(tier, name, desc);
+      btn.addEventListener('click', () => {
+        m.apply();
+        renderParams();
+        updateStatusPills();
+        savePreferences();
+        if ($('recommendedModelHint')) $('recommendedModelHint').textContent = `已填入：${m.name}`;
+      });
+      frag.append(btn);
+    });
+    grid.replaceChildren(frag);
+  }
+
+  async function refreshLocalModelsStatus() {
+    const box = $('localModelsStatus');
+    if (!box) return;
+    box.textContent = '正在检测本地 models/ 目录...';
+    try {
+      const resp = await fetch('/api/models/status');
+      const data = await resp.json();
+      if (!resp.ok || !data.ok) {
+        box.textContent = '检测失败：' + (data.error || resp.status);
+        return;
+      }
+      const lines = [];
+      if (!data.exists) {
+        lines.push('本地 models/ 目录：尚未创建（不影响默认使用）。');
+      } else {
+        const detN = (data.ocr_packs && Array.isArray(data.ocr_packs.det)) ? data.ocr_packs.det.length : 0;
+        const recN = (data.ocr_packs && Array.isArray(data.ocr_packs.rec)) ? data.ocr_packs.rec.length : 0;
+        const vlmN = Array.isArray(data.vlm_packs) ? data.vlm_packs.length : 0;
+        lines.push(`OCR 离线包：${data.ocr_ready ? '已就绪' : '未就绪'}（det ${detN} / rec ${recN}）｜本地视觉权重：${vlmN} 个｜总大小 ${data.total_size_mb || 0} MB`);
+      }
+      if (Array.isArray(data.missing_hints)) {
+        data.missing_hints.forEach((h) => lines.push('• ' + h));
+      }
+      box.textContent = lines.join('\n');
+    } catch (err) {
+      box.textContent = '检测异常：' + (err && err.message ? err.message : '网络错误');
+    }
+  }
+
   function init() {
     restoreSavedCookiePath();
     loadPreferences();
     renderParams();
     renderPresetUI(detectPreset());
+    renderRecommendedModels();
     bindPressFeedback();
     bindReview();
     bindLogs();
@@ -2511,6 +2655,7 @@
     bindTabs();
     bindSubAndCommentAndPoolControls();
     bindDrawerAndPills();
+    if ($('refreshModelsBtn')) $('refreshModelsBtn').addEventListener('click', refreshLocalModelsStatus);
 
     $('runBtn').addEventListener('click', startExtract);
     $('stopBtn').addEventListener('click', cancelCurrentJob);

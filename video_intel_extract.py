@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-视频内容多模态提取工具（本地优先、省词元原型 0.1.0-alpha.13）
+视频内容多模态提取工具（本地优先、省词元原型 0.1.0-alpha.14）
 管线流程：
 1. 低帧率扫描 + 像素差值/感知哈希去重 + 大跳变区间二分补帧 + 稳定性/清晰度过滤
 2. 本地离线 RapidOCR 提取画面文字，按文本相似度去重
@@ -35,7 +35,8 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-APP_VERSION = "0.1.0-alpha.13"
+APP_VERSION = "0.1.0-alpha.14"
+MODELS_DIR = Path(__file__).resolve().parent / "models"
 
 
 class JobCancelledError(Exception):
@@ -381,30 +382,256 @@ def _parse_ocr_entries(raw_result: Any) -> list[tuple[Any, str, float]]:
     return entries
 
 
-def _create_rapidocr_engine(ocr_threads: int = 4) -> Any:
-    """创建受线程上限约束的 RapidOCR 引擎，防止 ONNX Runtime 吃满全部 CPU 核。"""
+def scan_local_models(models_dir: Path | None = None) -> dict[str, Any]:
+    """扫描本地 models/ 离线模型包目录（仅返回相对文件名，零本机绝对路径泄露）。"""
+    root = Path(models_dir) if models_dir is not None else MODELS_DIR
+    if not root.exists() or not root.is_dir():
+        return {
+            "exists": False,
+            "ocr_ready": False,
+            "ocr_packs": [],
+            "vlm_packs": [],
+            "total_size_mb": 0.0,
+            "missing_hints": [
+                "未检测到本地 models/ 目录；当前默认使用随包/在线内置轻量 OCR 模型。",
+                "如需离线部署，可将 PP-OCRv5 Mobile/Server 的 det/rec ONNX 文件放入 models/ocr/，或将本地视觉模型放入 models/vlm/。",
+            ],
+        }
+
+    ocr_files: list[str] = []
+    vlm_files: list[str] = []
+    total_bytes = 0
+    for p in sorted(root.rglob("*")):
+        if not p.is_file():
+            continue
+        rel = p.relative_to(root).as_posix()
+        low = p.name.lower()
+        try:
+            total_bytes += p.stat().st_size
+        except OSError:
+            pass
+        if low.endswith(".onnx"):
+            ocr_files.append(rel)
+        elif low.endswith((".gguf", ".safetensors")):
+            vlm_files.append(rel)
+
+    det_files = [f for f in ocr_files if "det" in Path(f).name.lower()]
+    rec_files = [f for f in ocr_files if "rec" in Path(f).name.lower()]
+    cls_files = [f for f in ocr_files if "cls" in Path(f).name.lower()]
+    ocr_ready = bool(det_files and rec_files)
+
+    hints: list[str] = []
+    if not ocr_ready:
+        if ocr_files:
+            hints.append("models/ 中已有部分 ONNX 文件，但未同时识别到 det（检测）与 rec（识别）模型，将回退内置 OCR。")
+        else:
+            hints.append("未在 models/ 中找到离线 OCR ONNX 包，当前使用内置轻量模型；可按需导入 PP-OCRv5 Mobile/Server。")
+    if not vlm_files:
+        hints.append("未在 models/ 中找到本地视觉权重（.gguf / .safetensors）；看斜拍/动画建议启用免费云端视觉池或本地 LM Studio。")
+
+    return {
+        "exists": True,
+        "ocr_ready": ocr_ready,
+        "ocr_packs": {
+            "det": det_files,
+            "rec": rec_files,
+            "cls": cls_files,
+        },
+        "vlm_packs": vlm_files,
+        "total_size_mb": round(total_bytes / (1024 * 1024), 2),
+        "missing_hints": hints,
+    }
+
+
+def _create_rapidocr_engine(ocr_threads: int = 4, models_dir: Path | None = None) -> Any:
+    """创建受线程上限约束的 RapidOCR 引擎，优先挂载本地 models/ 中完整的离线 ONNX 包。"""
     threads = int(ocr_threads or 0)
     if threads > 0:
         cpu_max = os.cpu_count() or threads
         threads = max(1, min(cpu_max, threads))
         # 只改本次推理会话，避免并行任务竞争进程级线程变量。
 
+    root = Path(models_dir) if models_dir is not None else MODELS_DIR
+    scan = scan_local_models(root)
+    local_det = str(root / scan["ocr_packs"]["det"][0]) if scan.get("ocr_ready") else ""
+    local_rec = str(root / scan["ocr_packs"]["rec"][0]) if scan.get("ocr_ready") else ""
+    local_cls = str(root / scan["ocr_packs"]["cls"][0]) if (scan.get("ocr_ready") and scan["ocr_packs"]["cls"]) else ""
+
     if OCR_BACKEND == "rapidocr":
+        params: dict[str, Any] = {}
         if threads > 0:
-            return RapidOCR(
-                params={
-                    "EngineConfig.onnxruntime.intra_op_num_threads": threads,
-                    "EngineConfig.onnxruntime.inter_op_num_threads": 1,
-                }
-            )
+            params["EngineConfig.onnxruntime.intra_op_num_threads"] = threads
+            params["EngineConfig.onnxruntime.inter_op_num_threads"] = 1
+        if local_det and local_rec:
+            params["Det.model_path"] = local_det
+            params["Rec.model_path"] = local_rec
+            if local_cls:
+                params["Cls.model_path"] = local_cls
+        if params:
+            try:
+                return RapidOCR(params=params)
+            except Exception:
+                # 本地包不兼容时安全回退默认内置模型
+                fallback_params = {k: v for k, v in params.items() if not k.endswith(".model_path")}
+                return RapidOCR(params=fallback_params) if fallback_params else RapidOCR()
         return RapidOCR()
 
+    kwargs: dict[str, Any] = {}
     if threads > 0:
+        kwargs["intra_op_num_threads"] = threads
+        kwargs["inter_op_num_threads"] = 1
+    if local_det and local_rec:
+        kwargs["det_model_path"] = local_det
+        kwargs["rec_model_path"] = local_rec
+        if local_cls:
+            kwargs["cls_model_path"] = local_cls
+    if kwargs:
         try:
-            return RapidOCR(intra_op_num_threads=threads, inter_op_num_threads=1)
-        except TypeError:
+            return RapidOCR(**kwargs)
+        except Exception:
             return RapidOCR()
     return RapidOCR()
+
+
+def compute_corner_static_mask(image_paths: list[Path], max_samples: int = 16) -> np.ndarray | None:
+    """基于跨帧时序方差＋空间边缘检测，生成仅限四角落的静态水印像素遮罩（中心区域恒为 0）。"""
+    if cv2 is None or np is None or len(image_paths) < 3:
+        return None
+    total = len(image_paths)
+    if total > max_samples:
+        idxs = sorted({int(round(i * (total - 1) / (max_samples - 1))) for i in range(max_samples)})
+        chosen = [image_paths[i] for i in idxs]
+    else:
+        chosen = list(image_paths)
+
+    ref_w, ref_h = 640, 360
+    grays: list[np.ndarray] = []
+    for p in chosen:
+        try:
+            img = load_image_for_ocr(Path(p))
+            if img is None or img.size == 0:
+                continue
+            small = cv2.resize(img, (ref_w, ref_h), interpolation=cv2.INTER_AREA)
+            grays.append(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY).astype(np.float32))
+        except Exception:
+            continue
+    if len(grays) < 3:
+        return None
+
+    stack = np.stack(grays, axis=0)
+    temporal_std = np.std(stack, axis=0)
+    mean_img = np.mean(stack, axis=0).astype(np.uint8)
+    gx = cv2.Sobel(mean_img, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(mean_img, cv2.CV_32F, 0, 1, ksize=3)
+    grad_mag = cv2.magnitude(gx, gy)
+
+    roi = np.zeros((ref_h, ref_w), dtype=bool)
+    x_l = int(ref_w * 0.25)
+    x_r = int(ref_w * 0.75)
+    y_t = int(ref_h * 0.15)
+    y_b = int(ref_h * 0.85)
+    roi[:y_t, :x_l] = True
+    roi[:y_t, x_r:] = True
+    roi[y_b:, :x_l] = True
+    roi[y_b:, x_r:] = True
+
+    static_edge = roi & (temporal_std <= 8.0) & (grad_mag >= 12.0)
+    mask_u8 = (static_edge.astype(np.uint8) * 255)
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
+    mask_u8 = cv2.dilate(mask_u8, kernel, iterations=1)
+    # 再次强制清零非四角区域，绝不误伤中部正文
+    mask_u8[~roi] = 0
+    if int(np.count_nonzero(mask_u8)) < 40:
+        return None
+    return mask_u8
+
+
+def apply_corner_static_mask(img_bgr: np.ndarray, mask_u8: np.ndarray | None) -> np.ndarray:
+    """将预计算的四角静态像素遮罩填平为局部角域中位色（零中心改动）。"""
+    if mask_u8 is None or cv2 is None or np is None or img_bgr is None or img_bgr.size == 0:
+        return img_bgr
+    h, w = img_bgr.shape[:2]
+    m = mask_u8
+    if m.shape[0] != h or m.shape[1] != w:
+        m = cv2.resize(mask_u8, (w, h), interpolation=cv2.INTER_NEAREST)
+    active = m > 0
+    if not np.any(active):
+        return img_bgr
+    out = img_bgr.copy()
+    bg_pixels = out[~active]
+    fill_color = np.median(bg_pixels, axis=0).astype(np.uint8) if bg_pixels.size else np.array([0, 0, 0], dtype=np.uint8)
+    out[active] = fill_color
+    return out
+
+
+def dedup_cross_frame_lines(
+    frames: list[Any],
+    sim_threshold: float = 0.88,
+    stats_out: dict[str, Any] | None = None,
+) -> int:
+    """细粒度跨帧行级增量去重：剔除全局高频静止 UI 行与相邻帧重复残行。"""
+    def _get(obj: Any, key: str, default: Any = None) -> Any:
+        return obj.get(key, default) if isinstance(obj, dict) else getattr(obj, key, default)
+
+    def _set(obj: Any, key: str, val: Any) -> None:
+        if isinstance(obj, dict):
+            obj[key] = val
+        else:
+            setattr(obj, key, val)
+
+    total = len(frames)
+    if total < 2:
+        if stats_out is not None:
+            stats_out["cross_frame_lines_deduped"] = 0
+        return 0
+
+    line_lists: list[list[str]] = []
+    freq: dict[str, set[int]] = {}
+    for fi, fr in enumerate(frames):
+        raw = str(_get(fr, "screen_text", "") or "").strip()
+        parts = [p.strip() for p in raw.split("|") if p.strip()]
+        line_lists.append(parts)
+        for p in parts:
+            norm = _norm_wm_text(p)
+            if norm:
+                freq.setdefault(norm, set()).add(fi)
+
+    static_norms: set[str] = set()
+    if total >= 5:
+        for norm, hits in freq.items():
+            if len(hits) / float(total) >= 0.60:
+                static_norms.add(norm)
+
+    removed = 0
+    prev_kept: list[str] = []
+    for fi, fr in enumerate(frames):
+        parts = line_lists[fi]
+        if not parts:
+            prev_kept = []
+            continue
+        non_static = [p for p in parts if _norm_wm_text(p) not in static_norms]
+        if len(non_static) < len(parts):
+            removed += len(parts) - len(non_static)
+        # 仅在存在新增行时剥离与上一帧高度重复的残行，避免把整帧清空
+        if prev_kept and non_static:
+            novel: list[str] = []
+            for p in non_static:
+                is_dup = any(SequenceMatcher(None, p, q).ratio() >= sim_threshold for q in prev_kept)
+                if not is_dup:
+                    novel.append(p)
+            if novel and len(novel) < len(non_static):
+                removed += len(non_static) - len(novel)
+                final_parts = novel
+            else:
+                final_parts = non_static
+        else:
+            final_parts = non_static
+        prev_kept = non_static if non_static else parts
+        _set(fr, "screen_text", " | ".join(final_parts))
+
+    if stats_out is not None:
+        stats_out["cross_frame_lines_deduped"] = removed
+    return removed
 
 
 def _normalize_ocr_box(box: Any, img_w: int, img_h: int) -> tuple[float, float, float, float]:
@@ -1069,6 +1296,7 @@ def run_local_ocr(
     sub_band: tuple[float, float] = (0.74, 0.98),
     author_name: str = "",
     remove_watermarks: bool = True,
+    corner_pixel_mask: bool = True,
     dedup_rolling_subs: bool = True,
     cancel_event: threading.Event | None = None,
     progress_cb: ProgressCallback | None = None,
@@ -1079,6 +1307,13 @@ def run_local_ocr(
 
     max_w = max(640, int(ocr_max_width or 1280))
     engine = _create_rapidocr_engine(ocr_threads=ocr_threads)
+    static_mask = (
+        compute_corner_static_mask([Path(it.frame_path) for it in items])
+        if (corner_pixel_mask and remove_watermarks and len(items) >= 3)
+        else None
+    )
+    if static_mask is not None:
+        _emit(progress_cb, 2, 29, f"已生成四角静态像素水印遮罩（屏蔽 {int(np.count_nonzero(static_mask))} 个采样角像素）")
     cleaned: list[KeyframeItem] = []
     last_text = ""
     total = max(len(items), 1)
@@ -1086,6 +1321,8 @@ def run_local_ocr(
     for pos, item in enumerate(items, start=1):
         _check_cancel(cancel_event)
         img_bgr = load_image_for_ocr(Path(item.frame_path))
+        if static_mask is not None:
+            img_bgr = apply_corner_static_mask(img_bgr, static_mask)
         # 仅对超宽画面等比缩小（不放大低清帧），控制 OCR 单帧耗时且不损伤字幕可读性
         h_orig, w_orig = img_bgr.shape[:2]
         if w_orig > max_w:
@@ -3016,6 +3253,7 @@ def run_pipeline(
     subtitle_priority: str = "hard_first",
     dedup_rolling_subs: bool = True,
     remove_watermarks: bool = True,
+    corner_pixel_mask: bool = True,
     export_mode: str = "compact",
     soft_is_ai: bool | None = None,
     cancel_event: threading.Event | None = None,
@@ -3050,6 +3288,7 @@ def run_pipeline(
             ocr_max_width=ocr_max_width,
             author_name=author_name,
             remove_watermarks=remove_watermarks,
+            corner_pixel_mask=corner_pixel_mask,
             dedup_rolling_subs=dedup_rolling_subs,
             cancel_event=cancel_event,
             progress_cb=progress_cb,
@@ -3134,6 +3373,7 @@ def run_pipeline(
             dedup_rolling_subs=dedup_rolling_subs,
             stats_out=wm_stats,
         )
+        dedup_cross_frame_lines(kfs, stats_out=wm_stats)
     else:
         raw_vlm_subs = extract_vlm_hard_subtitles(kfs)
         hard_subs = _dedup_hard_subtitles(raw_vlm_subs) if dedup_rolling_subs else raw_vlm_subs

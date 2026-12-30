@@ -28,6 +28,15 @@ api_pool.local.json
 .DS_Store
 Thumbs.db
 
+# Portable build outputs & local offline model weights
+dist/
+models/*.gguf
+models/*.safetensors
+models/*.bin
+models/*.pt
+models/*.pth
+models/*.onnx
+
 .secrets/
 token.json
 auth.json

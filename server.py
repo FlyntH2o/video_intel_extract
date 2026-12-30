@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-视频内容多模态提取工具本地 Web 服务（0.1.0-alpha.13）
+视频内容多模态提取工具本地 Web 服务（0.1.0-alpha.14）
 - 仅使用 Python 标准库（ThreadingHTTPServer），严格绑定 127.0.0.1
 - 支持链接直扒（yt-dlp＋B 站多 CDN＋多级树状热评）与本地视频/字幕上传双模式
 - 预留 POST /api/ingest/bilibili 接收队列，并支持 POST /api/ingest/bilibili/run 一键触发提取
@@ -56,6 +56,7 @@ from video_intel_extract import (
     polish_subtitles_with_ai,
     run_pipeline,
     scan_local_cookie_files,
+    scan_local_models,
     split_ocr_subtitle_and_screen,
 )
 
@@ -232,6 +233,7 @@ def _run_job(job_id: str, params: dict[str, Any]) -> None:
             subtitle_priority=params.get("subtitle_priority", "hard_first"),
             dedup_rolling_subs=params.get("dedup_rolling_subs", True),
             remove_watermarks=params.get("remove_watermarks", True),
+            corner_pixel_mask=params.get("corner_pixel_mask", True),
             export_mode=params.get("export_mode", "compact"),
             cancel_event=cancel_event,
             progress_cb=progress_cb_pipeline,
@@ -686,6 +688,7 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
             "subtitle_priority": subtitle_priority,
             "dedup_rolling_subs": bool(body.get("dedup_rolling_subs", True)),
             "remove_watermarks": bool(body.get("remove_watermarks", True)),
+            "corner_pixel_mask": bool(body.get("corner_pixel_mask", True)),
             "export_mode": export_mode,
         }
 
@@ -733,6 +736,10 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
             if self.remote:
                 safe = {k: safe[k] for k in ("enabled_count", "vision_enabled_count", "available_count", "vision_available_count", "retry_after_sec") if k in safe}
             self._send_json({"ok": True, **safe})
+            return
+
+        if path == "/api/models/status":
+            self._send_json({"ok": True, **scan_local_models()})
             return
 
         if path == "/api/cookies/scan":

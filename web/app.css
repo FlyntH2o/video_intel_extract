@@ -1513,6 +1513,51 @@ html[data-capsule-theme="proglow"] .vie-group {
 }
 .vie-disclaimer svg { flex: none; opacity: 0.8; }
 
+.vie-rec-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+@media (max-width: 640px) {
+  .vie-rec-grid { grid-template-columns: 1fr; }
+}
+.vie-rec-card {
+  appearance: none;
+  text-align: left;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--vie-border-soft);
+  background: var(--vie-fill-1);
+  color: var(--vie-base-text);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+.vie-rec-card:hover, .vie-rec-card:focus-visible {
+  border-color: rgba(var(--vie-glow-rgb), 0.55);
+  background: var(--vie-step-3);
+  outline: none;
+}
+.vie-rec-tier {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--vie-glow-tonal-ink);
+  letter-spacing: 0.02em;
+}
+.vie-rec-name { font-size: 12.5px; font-weight: 600; }
+.vie-rec-desc { font-size: 11px; color: var(--vie-muted); line-height: 1.4; }
+.vie-models-status {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--vie-fill-1);
+  color: var(--vie-muted);
+  font-size: 11.5px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+}
+
 [hidden] { display: none !important; }
 
 @media (max-width: 960px) {
