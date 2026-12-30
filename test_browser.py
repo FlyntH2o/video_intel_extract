@@ -37,6 +37,7 @@ def sample_result(frames=16, count=60):
                            frame_url=f"/api/jobs/{JOB}/frames/{i}.png",
                            screen_text=f"Chapter {i+1:02}    Signal analysis", visual_desc="蓝色柱状图",
                            diff_score=.32, blur_score=81.6, ocr_boxes=2) for i in range(frames)],
+        "primary_subtitle_source":"官方人工软字幕",
         "soft_subtitles": lines, "subtitles_count": len(lines),
         "hard_subtitles": [dict(start_sec=0, end_sec=20, text="画面字幕")],
         "polished_subtitles": [dict(start_sec=1, end_sec=6, text="整理后的字幕")],
@@ -69,7 +70,7 @@ class BrowserReview(unittest.TestCase):
         if path in ("", "app.js", "app.css"):
             route.fulfill(path=WEB / (path or "index.html"))
         elif path == "api/health":
-            route.fulfill(json={"ok": True, "version": "0.1.0-alpha.12", "ytdlp_available": True, "ocr_backend": "rapidocr"})
+            route.fulfill(json={"ok": True, "version": "0.1.0-alpha.15", "ytdlp_available": True, "ocr_backend": "rapidocr"})
         elif path == "api/pool":
             route.fulfill(json={"ok": True, "nodes": [], "available_count": 1, "vision_available_count": 1})
         elif path == "api/extract":
@@ -302,6 +303,40 @@ class BrowserReview(unittest.TestCase):
         self.assertEqual(p.inner_text("#valFps"),"1.0")
         self.assertTrue(p.locator("#ocrFields").is_visible())
         self.assertEqual(p.get_attribute("[data-comment-sort=hot]","aria-pressed"),"true")
+        self.assertFalse(self.errors,self.errors)
+
+    def test_priority_and_frame_text(self):
+        p=self.start(1280,800)
+        self.data["primary_subtitle_source"]="画面硬字幕优先（AI 软字幕补漏）"
+        for row in self.data["soft_subtitles"]:
+            row["source"]="soft_ai"
+        for f in self.data["keyframes"]:
+            f.update(screen_text="t | 图例 | 1",subtitle_text="有效字幕")
+        self.run_job(p)
+        self.assertEqual(p.get_attribute("[data-sub-source=hard]","aria-pressed"),"true")
+        p.locator("#frameInfo summary").click()
+        text=p.inner_text("#frameDeck")
+        self.assertEqual(text.count("画面文字"),1)
+        self.assertIn("画面字幕 · 有效字幕",text)
+        self.assertEqual(p.inner_text("#frameScreenText"),"画面文字 · 图例")
+        self.assertIn("帧详情",p.inner_text("#ocrSummary"))
+
+    def test_cookie_json_paste(self):
+        p=self.start(1280,800)
+        counts=[]
+        def accept(route):
+            rows=route.request.post_data_json.get("cookies",[])
+            counts.append(len(rows))
+            route.fulfill(json={"ok":True,"filename":"sample","sessdata_valid":False})
+        p.route("**/api/cookies/import", accept)
+        p.locator("#cookiesFileInput").evaluate("""n=>{
+          const cb=new DataTransfer();
+          cb.setData('text/plain',JSON.stringify([{domain:'.bilibili.com',name:'demo',value:'demo'}]));
+          n.dispatchEvent(new ClipboardEvent('paste',{clipboardData:cb,cancelable:true}));
+        }""")
+        p.wait_for_timeout(300)
+        self.assertEqual(counts,[1])
+        self.assertNotIn("demo",p.input_value("#cookiesFileInput"))
         self.assertFalse(self.errors,self.errors)
 
     def test_seek(self):

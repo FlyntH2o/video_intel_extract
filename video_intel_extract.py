@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-视频内容多模态提取工具（本地优先、省词元原型 0.1.0-alpha.14）
+视频内容多模态提取工具（本地优先、省词元原型 0.1.0-alpha.15）
 管线流程：
 1. 低帧率扫描 + 像素差值/感知哈希去重 + 大跳变区间二分补帧 + 稳定性/清晰度过滤
 2. 本地离线 RapidOCR 提取画面文字，按文本相似度去重
@@ -35,7 +35,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-APP_VERSION = "0.1.0-alpha.14"
+APP_VERSION = "0.1.0-alpha.15"
 MODELS_DIR = Path(__file__).resolve().parent / "models"
 
 
@@ -850,6 +850,12 @@ def merge_authoritative_subtitles(
     return [], "暂无字幕"
 
 
+def _clean_screen(text: str) -> str:
+    """只剔除单独成框的英数和符号碎片，保留单个汉字和正文中的数字。"""
+    parts = (p.strip() for p in re.split(r"[|\n]", text))
+    return " | ".join(p for p in parts if p and not re.fullmatch(r"[a-zA-Z0-9\W_]", p))
+
+
 def split_ocr_subtitle_and_screen(
     frames: list[Any],
     sub_band: tuple[float, float] = (0.74, 0.98),
@@ -940,11 +946,16 @@ def split_ocr_subtitle_and_screen(
                 removed_samples[txt] = removed_samples.get(txt, 0) + 1
                 continue
 
-            # 硬字幕单框门禁：底部带 + 水平倾角 <= 12° + 居中覆盖中轴 + 置信度 >= 0.72 + 非道具/噪声/UI
+            # 低清帧仅对居中、横向且含多个汉字的台词放宽，手动重提的裁区不外扩。
+            low_res = (0 < int(b.get("source_height") or 0) <= 480
+                       and 0.30 <= xc <= 0.70 and x1 - x0 >= 0.08
+                       and len(re.findall(r"[一-龥]", txt)) >= 2)
             in_sub_band = y_lo <= yc <= y_hi
-            is_horizontal = angle_deg <= 12.0
+            if low_res and (y_lo, y_hi) == (0.74, 0.98):
+                in_sub_band = 0.71 <= yc <= 0.985
+            is_horizontal = abs(angle_deg) <= 12.0
             is_centered = (0.22 <= xc <= 0.78) or (x0 <= 0.45 and x1 >= 0.55)
-            good_conf = score >= 0.72
+            good_conf = score >= (0.65 if low_res else 0.72)
             is_dialogue_box = (
                 in_sub_band
                 and is_horizontal
@@ -985,7 +996,7 @@ def split_ocr_subtitle_and_screen(
         sub_text = " ".join(str(b.get("text") or "").strip() for b in sub_boxes).strip()
         scr_text = " | ".join(str(b.get("text") or "").strip() for b in scr_boxes).strip()
         _set(fr, "subtitle_text", sub_text)
-        _set(fr, "screen_text", scr_text)
+        _set(fr, "screen_text", _clean_screen(scr_text))
 
         if sub_text:
             ts_sec = float(_get(fr, "timestamp_sec", 0.0) or 0.0)
@@ -1345,6 +1356,7 @@ def run_local_ocr(
                         {
                             "text": clean_t,
                             "score": round(float(score), 3),
+                            "source_height": h_orig,
                             "x_min": xmin,
                             "y_min": ymin,
                             "x_max": xmax,
@@ -1519,7 +1531,7 @@ def _apply_vlm_parsed_batch(batch: list[KeyframeItem], raw: str) -> None:
         if isinstance(val, dict):
             value = val.get("visual_desc") or val.get("desc") or val.get("description")
             desc = value.strip() if isinstance(value, str) else ""
-            screen = str(val.get("screen_text") or "").strip()
+            screen = _clean_screen(str(val.get("screen_text") or ""))
             sub = str(val.get("subtitle_text") or "").strip()
             if desc:
                 item.visual_desc = desc
@@ -1580,70 +1592,84 @@ def describe_with_vlm(
 
     batch_size = max(1, min(9, int(batch_size)))
     client = OpenAI(base_url=base_url, api_key=api_key) if pool_client is None else None
-    target_items = items
+    # 保留所有帧，免费池最多四帧一批，避免低清拼图和长片抽样漏帧。
     cols = 2
-    if pool_client is not None and len(items) > 40:
-        max_pool_frames = 72
-        if len(items) > max_pool_frames:
-            idxs = sorted({
-                int(round(k * (len(items) - 1) / (max_pool_frames - 1)))
-                for k in range(max_pool_frames)
-            })
-            target_items = [items[i] for i in idxs]
-        batch_size = max(batch_size, 6)
-        cols = 3 if batch_size >= 6 else 2
-        _emit(
-            progress_cb,
-            3,
-            62,
-            f"免费视觉池智能节流：总 {len(items)} 帧 → 均匀送审 {len(target_items)} 帧（{cols} 列×{batch_size} 帧/批，防 429 限频）",
-        )
-
-    total_batches = math.ceil(len(target_items) / batch_size)
+    interval = 2.5
+    if pool_client is not None:
+        batch_size = min(batch_size, 4)
+        nodes = pool_client.available_nodes("vision")
+        if len(nodes) == 1 and nodes[0].get("provider") != "local":
+            interval = 5.0
+        _emit(progress_cb, 3, 62, f"视觉池：{len(items)} 帧，2 列，每格 640px，{batch_size} 帧/批")
+    total_batches = math.ceil(len(items) / batch_size)
     mode_tag = "无障碍口述" if prompt_mode == "accessible_ad" else "标准摘要"
     if extract_text_and_subs:
         mode_tag = f"{mode_tag}+文字/硬字幕"
-    waited_cooldown_once = False
-    for b_idx, start in enumerate(range(0, len(target_items), batch_size), start=1):
+    for b_idx, start in enumerate(range(0, len(items), batch_size), start=1):
         _check_cancel(cancel_event)
-        batch = target_items[start : start + batch_size]
-        _emit(progress_cb, 3, 62 + int((b_idx / total_batches) * 20), f"拼图视觉分析批次 {b_idx}/{total_batches}（{mode_tag}）...")
-        sheet_bytes = build_contact_sheet(batch, cols=cols)
-        b64 = base64.b64encode(sheet_bytes).decode("ascii")
-        payload = build_vlm_request_payload(
-            batch,
-            b64,
-            model or "vision",
-            prompt_mode=prompt_mode,
-            no_think=no_think,
-            extract_text_and_subs=extract_text_and_subs,
-        )
+        batch = items[start : start + batch_size]
+        progress = 62 + int((b_idx - 1) / total_batches * 20)
 
-        if pool_client is not None:
-            raw, note = pool_client.chat_completion(
-                messages=payload["messages"],
-                capability="vision",
-                thinking_override=("off" if no_think else "on"),
-                temperature=0.2,
-                timeout=45.0,
-                min_interval_sec=2.5,
-                max_429_retries=2,
-                cancel_event=cancel_event,
-                log_fn=lambda m: _emit(progress_cb, 3, 62 + int((b_idx / total_batches) * 20), m),
-            )
-            if not raw:
-                _emit(progress_cb, 3, 62 + int((b_idx / total_batches) * 20), f"API 轮换池批次 {b_idx} 未返回内容：{note}")
-                if "冷却中" in note and b_idx < total_batches and not waited_cooldown_once:
-                    waited_cooldown_once = True
-                    _emit(progress_cb, 3, 62 + int((b_idx / total_batches) * 20), "视觉池节点冷却中，短暂等待 10s 后继续后续批次...")
-                    for _ in range(50):
+        def report(message: str) -> None:
+            _emit(progress_cb, 3, progress, f"视觉批次 {b_idx}/{total_batches} · {message}")
+
+        report(f"{mode_tag}，{len(batch)} 帧")
+        pending = batch
+        budget = 185
+        for attempt in range(1, 4):
+            _check_cancel(cancel_event)
+            if pool_client is not None:
+                wait = pool_client.next_available_wait_sec("vision")
+                if wait is None or (wait and wait + 1 > budget):
+                    reason = "无可用节点" if wait is None else f"剩余冷却 {wait}s 超出本批等待预算"
+                    report(f"{reason}，停止识图，保留已有结果")
+                    return
+                if wait:
+                    delay = wait + 1
+                    budget -= delay
+                    report(f"全池冷却，可取消等待 {delay}s 后继续本批")
+                    if cancel_event is None:
+                        time.sleep(delay)
+                    else:
+                        cancel_event.wait(delay)
                         _check_cancel(cancel_event)
-                        time.sleep(0.2)
-                continue
-            waited_cooldown_once = False
-            if b_idx == 1 and note:
-                _emit(progress_cb, 3, 62 + int((b_idx / total_batches) * 20), f"视觉池：{note}")
-            _apply_vlm_parsed_batch(batch, raw)
+            sheet_bytes = build_contact_sheet(pending, cols=cols, tile_w=640)
+            payload = build_vlm_request_payload(
+                pending, base64.b64encode(sheet_bytes).decode("ascii"), model or "vision",
+                prompt_mode=prompt_mode, no_think=no_think, extract_text_and_subs=extract_text_and_subs,
+            )
+            if pool_client is None:
+                break
+            if attempt > 1:
+                report(f"重试 {attempt - 1}/2，尚缺 {len(pending)} 帧")
+            try:
+                raw, note = pool_client.chat_completion(
+                    messages=payload["messages"], capability="vision",
+                    thinking_override=("off" if no_think else "on"), temperature=0.2,
+                    timeout=60.0, min_interval_sec=interval, max_429_retries=0,
+                    cancel_event=cancel_event,
+                )
+            except InterruptedError:
+                _check_cancel(cancel_event)
+                raise
+            _check_cancel(cancel_event)
+            if raw:
+                _apply_vlm_parsed_batch(pending, raw)
+                pending = [f for f in pending if not f.visual_desc.strip()]
+                if not pending:
+                    report(f"成功 {len(batch)}/{len(batch)} 帧")
+                    break
+                report(f"缺少有效描述 {len(pending)} 帧，检查 JSON 与帧编号")
+            else:
+                # 不将供应商响应、节点自定义名称或地址写进任务日志。
+                errors = re.findall(r"HTTP [0-9]{3}|冷却中|(?:连接超时/异常|调用异常)（[A-Za-z]+）", note or "")
+                report("、".join(errors) or "返回空内容")
+        if pool_client is not None:
+            if pending:
+                report(f"重试上限，本批成功 {len(batch) - len(pending)}/{len(batch)} 帧")
+                if pool_client.next_available_wait_sec("vision") != 0:
+                    report("节点持续不可用，停止识图，保留已完成批次")
+                    return
             continue
 
         assert client is not None

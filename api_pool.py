@@ -444,6 +444,15 @@ class ApiPoolClient:
         cands.sort(key=lambda x: int(x.get("priority", 50)))
         return cands
 
+    def next_available_wait_sec(self, capability: str = "vision") -> int | None:
+        """无配置返回 None，至少一个就绪返回 0；否则取最早解封时刻。"""
+        nodes = self.available_nodes(capability)
+        if not nodes:
+            return None
+        with self._lock:
+            first = min(self._cooldowns.get(n["id"], 0) for n in nodes)
+        return max(0, ceil(first - time.time()))
+
     def _sleep_cancelable(self, seconds: float, cancel_event: Any = None) -> None:
         end_ts = time.time() + max(0.0, float(seconds))
         while time.time() < end_ts:
@@ -484,15 +493,23 @@ class ApiPoolClient:
             attempt = 0
 
             while True:
-                if not is_local and min_interval_sec > 0:
+                # 多任务竞争同一节点时，检查间隔和预留发送时刻需要持有同一把锁。
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise InterruptedError("任务已取消")
                     with self._lock:
-                        last_ts = self._last_call_ts.get(nid, 0.0)
-                    wait_need = float(min_interval_sec) - (time.time() - last_ts)
-                    if wait_need > 0:
-                        self._sleep_cancelable(wait_need, cancel_event=cancel_event)
+                        now = time.time()
+                        cooling = self._cooldowns.get(nid, 0) > now
+                        wait_need = 0 if is_local else self._last_call_ts.get(nid, 0) + min_interval_sec - now
+                        if cooling or wait_need <= 0:
+                            if not cooling:
+                                self._last_call_ts[nid] = now
+                            break
+                    self._sleep_cancelable(wait_need, cancel_event=cancel_event)
+                if cooling:
+                    errors.append("节点冷却中")
+                    break
                 try:
-                    with self._lock:
-                        self._last_call_ts[nid] = time.time()
                     content = self._call_single_node(
                         node,
                         messages,
@@ -504,6 +521,7 @@ class ApiPoolClient:
                     return content, f"命中节点：{node['name']}（思考：{tmode}）"
                 except HTTPError as exc:
                     retry_after_hdr = (exc.headers or {}).get("Retry-After", "")
+                    exc.close()
                     if exc.code == 429 and retries_left > 0:
                         attempt += 1
                         retries_left -= 1

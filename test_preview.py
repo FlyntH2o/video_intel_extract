@@ -54,7 +54,7 @@ class Preview(unittest.TestCase):
                 self.assertIn("manifest+json", headers["Content-Type"])
                 self.assertEqual(json.loads(data)["share_target"]["method"],"GET")
             if path.endswith("health"):
-                self.assertEqual(json.loads(data)["version"], "0.1.0-alpha.12")
+                self.assertEqual(json.loads(data)["version"], "0.1.0-alpha.15")
         self.assertEqual(self.request("/server.py")[0], 404)
 
     def test_remote(self):
@@ -153,6 +153,50 @@ class Preview(unittest.TestCase):
         for bad in ["","file:///test","invalid"]:
             with self.assertRaises(ValueError):
                 video.normalize_video_url(bad)
+
+    def test_vision_recovery(self):
+        from urllib.error import HTTPError
+        from types import SimpleNamespace
+        nodes = [dict(id="single", name="demo", provider="remote", api_key=self.access,
+                      base_url="https://example.invalid", model="demo", capabilities=["vision"], enabled=True)]
+        client = pool.ApiPoolClient(config_data=dict(nodes=nodes))
+        frames = [SimpleNamespace(index=i, timestamp_str="0:00", visual_desc="", ocr_text="") for i in range(1,83)]
+        now, calls, ids = [1000.0], [], []
+        def sheet(batch, cols, tile_w):
+            self.assertEqual((cols, tile_w),(2,640))
+            self.assertLessEqual(len(batch),4)
+            ids[:] = [f.index for f in batch]
+            return b""
+        def send(*args, **kw):
+            self.assertEqual(kw["timeout"],60)
+            calls.append((now[0], ids[:]))
+            if len(calls) in (2, 5):
+                raise HTTPError("https://example.invalid",429,"",{"Retry-After":"47"},None)
+            return json.dumps({str(i):"ok" for i in ids})
+        def advance(sec):
+            now[0] += sec
+        with patch.object(video,"build_contact_sheet",sheet), patch.object(client,"_call_single_node",send), \
+             patch.object(pool.time,"time",lambda:now[0]), patch.object(pool.time,"sleep",advance):
+            video.describe_with_vlm(frames,batch_size=6,pool_client=client)
+            self.assertEqual(len(calls),23)
+            self.assertTrue(all(f.visual_desc=="ok" for f in frames))
+            for i in (1,4):
+                self.assertEqual(calls[i][1],calls[i+1][1])
+                self.assertGreaterEqual(calls[i+1][0]-calls[i][0],48)
+            self.assertTrue(all(b[0]-a[0]>=5 for a,b in zip(calls,calls[1:])))
+            client._mark_cooldown("single",50)
+            event=threading.Event()
+            with patch.object(event,"wait",side_effect=lambda n:event.set()):
+                with self.assertRaises(video.JobCancelledError):
+                    video.describe_with_vlm(frames,pool_client=client,cancel_event=event)
+
+    def test_ocr_low_resolution(self):
+        b=dict(source_height=480, x_min=.35,x_max=.65,y_min=.70,y_max=.75,score=.67)
+        f=dict(ocr_boxes_detail=[dict(b,text=t) for t in ["t","1","—","I","这是画面字幕","山"]])
+        self.assertTrue(video.split_ocr_subtitle_and_screen([f]))
+        self.assertEqual(f["subtitle_text"],"这是画面字幕")
+        self.assertEqual(f["screen_text"],"山")
+        self.assertEqual(video._clean_screen("t | R2 | A股 | 1 | —"),"R2 | A股")
 
     def test_cooldown(self):
         cd=pool._cooldown_duration_for_status
@@ -259,6 +303,7 @@ class Preview(unittest.TestCase):
             from unittest.mock import Mock
             client=Mock()
             client.available_nodes.return_value=[{}]
+            client.next_available_wait_sec.return_value=0
             for raw,expected in [("","failed"),("invalid","failed"),("{}","failed"),
                                  ('{"1":{"visual_desc":"可见"}}',"partial"),
                                  (json.dumps({str(i):"画面" for i in range(1,12)}),"done")]:

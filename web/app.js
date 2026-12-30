@@ -8,7 +8,7 @@
       fps: 0.5,
       diff: 0.16,
       blur: 25,
-      batchSize: 6,
+      batchSize: 4,
       desc: '速度：极快 · 细节：基础｜适合长视频快速摸底、口播类少变动画面',
     },
     balanced: {
@@ -611,10 +611,23 @@
       return;
     }
     try {
+      let body = { content };
+      if (/^[\[{]/.test(content)) {
+        let data;
+        try { data = JSON.parse(content); }
+        catch { throw new Error('浏览器导出格式错误，请检查 JSON。'); }
+        const rows = Array.isArray(data) ? data : data?.cookies;
+        if (!Array.isArray(rows) || !rows.length || rows.some(c =>
+          !c || typeof c.domain !== 'string' || !/(^|\.)bilibili\.com$/i.test(c.domain)
+          || !c.name || typeof c.value !== 'string')) {
+          throw new Error('请仅粘贴 B 站的浏览器导出数组。');
+        }
+        body = { cookies: rows };
+      }
       const resp = await fetch('/api/cookies/import', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json; charset=utf-8' },
-        body: JSON.stringify({ content }),
+        body: JSON.stringify(body),
       });
       const data = await resp.json();
       if (!resp.ok || !data.ok) throw new Error(data.error || `导入失败 (${resp.status})`);
@@ -922,7 +935,7 @@
 
     $('cookiesFileInput').addEventListener('paste', (e) => {
       const pasted = e.clipboardData ? e.clipboardData.getData('text') : '';
-      if (pasted && (pasted.includes('\n') || pasted.includes('\t') || pasted.toLowerCase().includes('# netscape'))) {
+      if (pasted && (/^\s*[\[{]/.test(pasted) || pasted.includes('\n') || pasted.includes('\t') || pasted.toLowerCase().includes('# netscape'))) {
         e.preventDefault();
         importCookieText(pasted);
       }
@@ -1292,25 +1305,27 @@
       image.hidden = false;
       $('framePlaceholder').hidden = true;
       image.src = frame.frame_url;
-      const text = frame.screen_text || frame.ocr_text;
+      // 拆分结果为空时不能回退至含水印和碎片的原始 OCR。
+      const subtitle = (frame.subtitle_text || '').trim();
+      const raw = frame.screen_text ?? (subtitle ? '' : frame.ocr_text || '');
+      const screen = raw.split(/[|\n]/u).map(t => t.trim())
+        .filter(t => t && t !== subtitle && !/^[a-z0-9\p{P}\p{S}]$/iu.test(t)).join(' · ');
       const desc = (frame.visual_desc || '').trim();
-      const visual = $('frameDescription');
-      visual.textContent = desc ? '视觉描述 · ' + desc : '';
-      visual.hidden = !desc;
-      visual.scrollTop = 0;
-      const scrEl = $('frameScreenText');
-      if (scrEl) {
-        scrEl.textContent = text ? '画面文字 · ' + text : '';
-        scrEl.hidden = !text;
-        scrEl.scrollTop = 0;
+      for (const [id, label, value] of [
+        ['frameDescription', '视觉描述', desc],
+        ['frameSubtitle', '画面字幕', subtitle],
+        ['frameScreenText', '画面文字', screen],
+      ]) {
+        const row = $(id);
+        row.hidden = !value;
+        row.textContent = value ? label + ' · ' + value : '';
+        row.scrollTop = 0;
       }
-      $('ocrSummary').textContent = text ? '画面文字 · ' + text : frame.subtitle_text || '帧信息';
-      $('frameMetadata').textContent = [
-        '变化 ' + Number(frame.diff_score || 0).toFixed(2) + '   清晰度 ' + Number(frame.blur_score || 0).toFixed(1)
-          + '   OCR ' + (frame.ocr_boxes || 0) + ' 段',
-        text && '画面文字  ' + text,
-        frame.subtitle_text && '画面字幕  ' + frame.subtitle_text
-      ].filter(Boolean).join('\n');
+      $('ocrSummary').textContent = '帧详情 · 变化 ' + Number(frame.diff_score || 0).toFixed(2)
+        + ' · 清晰度 ' + Number(frame.blur_score || 0).toFixed(1) + ' · OCR ' + (frame.ocr_boxes || 0) + ' 段';
+      $('frameMetadata').textContent = '命中帧 #' + (frame.index ?? i + 1)
+        + ' · 时间 ' + Number(frame.timestamp_sec).toFixed(2) + ' 秒'
+        + ' · ' + (desc ? '已识图' : '无视觉描述');
       $('frameMetadata').scrollTop = 0;
     }
     highlightCaption(caption ?? nearestCaptionWithin(starts, times[i], captions, 4.0), caption === null);
@@ -1637,8 +1652,12 @@
     const hardArr = Array.isArray(result.hard_subtitles) ? result.hard_subtitles : [];
     state.subVersion = 'raw';
     document.querySelectorAll('[data-sub-version]').forEach(b => setChoice(b, b.dataset.subVersion === 'raw'));
-    if (softArr.length === 0 && hardArr.length > 0) state.subSource = 'hard';
-    else if (softArr.length > 0) state.subSource = 'soft';
+    const usable = rows => rows.some(row => String(row?.text || '').trim());
+    const primary = result.primary_subtitle_source || '';
+    const manualSoft = /人工软字幕|外挂软字幕/.test(primary)
+      && !softArr.some(row => row?.source === 'soft_ai');
+    const preferHard = state.subtitlePriority === 'hard_first' && !manualSoft;
+    state.subSource = usable(hardArr) && (!usable(softArr) || preferHard) ? 'hard' : 'soft';
     document.querySelectorAll('[data-sub-source]').forEach((b) => setChoice(b, b.dataset.subSource === state.subSource));
     if (Array.isArray(result.sub_band) && result.sub_band.length === 2) {
       $('subYMinInput').value = String(Math.round(Number(result.sub_band[0]) * 100));
