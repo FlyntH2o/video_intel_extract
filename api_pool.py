@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-多免费 OpenAI 兼容 API 轮换池与故障切换引擎（0.1.0-alpha.9）
+多免费 OpenAI 兼容 API 轮换池与故障切换引擎（0.1.0-alpha.10）
 - 私有密钥仅保存在本机 api_pool.local.json（已在 .gitignore 中排除，严禁上云）
 - 对外查询一律强制脱敏为 has_key + masked_key，绝不回传或打印明文 API Key
 - 自动处理 HTTP 429/402/401/403/5xx 与连接超时冷却并无缝切换下一节点
