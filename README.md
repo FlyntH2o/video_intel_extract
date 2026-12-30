@@ -6,7 +6,7 @@
 
 **本地优先、极度省词元的视频多模态省流工作台 —— 把长视频压成图文时间轴与精华热评**
 
-[![Version](https://img.shields.io/badge/Version-0.1.0--alpha.18-6366f1?style=flat-square)](#快速开始)
+[![Version](https://img.shields.io/badge/Version-0.1.0--alpha.19-6366f1?style=flat-square)](#快速开始)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-38bdf8?style=flat-square)](#快速开始)
 [![Mode](https://img.shields.io/badge/Local--First-Zero%20Telemetry-10b981?style=flat-square)](#隐私与安全)
 [![Suite](https://img.shields.io/badge/HaGemini%20Suite-HaTLDW-818cf8?style=flat-square)](#致谢与免责声明)
@@ -57,6 +57,11 @@
 </div>
 
 ---
+
+## 断线与多标签页
+
+应用只从网络读取外壳与接口。断线后状态胶囊可立即复检，回到页面或网络恢复时自动重连。若页面版本和服务不同，请保存未提交内容后点更新提示。新版不再用旧缓存显示工作台，导航离线时显示自动重连页。
+各标签页独立浏览，通过处理队列查看同一服务内的任务进度。取消会停止指定任务。重复启动遇到端口占用时，可在已有地址的 /api/health 确认服务版本。
 
 ## 视频库与批量任务
 

@@ -70,7 +70,7 @@ class BrowserReview(unittest.TestCase):
         if path in ("", "app.js", "app.css"):
             route.fulfill(path=WEB / (path or "index.html"))
         elif path == "api/health":
-            route.fulfill(json={"ok": True, "version": "0.1.0-alpha.18", "ytdlp_available": True, "ocr_backend": "rapidocr", "ocr_device": "DirectML GPU"})
+            route.fulfill(json={"ok": True, "version": "0.1.0-alpha.19", "ytdlp_available": True, "ocr_backend": "rapidocr", "ocr_device": "DirectML GPU"})
         elif path == "api/pool":
             route.fulfill(json={"ok": True, "nodes": [], "available_count": 1, "vision_available_count": 1})
         elif path == "api/extract":
@@ -156,6 +156,104 @@ class BrowserReview(unittest.TestCase):
         p.mouse.up()
         self.assertEqual(style, ["none","none"] if disabled else ["brightness(0.8)", "0.97"], (selector, style))
 
+
+    def test_worker_and_tabs(self):
+        """真实环回源，允许 SW，三页共用浏览器上下文和合成任务。"""
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from threading import Thread
+        import mimetypes
+        old, down, count = True, False, 1
+        version = '0.1.0-alpha.19'
+        old_worker = b"""self.oninstall=e=>e.waitUntil(caches.open('vie-shell-alpha10-v1')
+          .then(c=>c.put('/',new Response('stale alpha.10'))));
+          self.onactivate=e=>e.waitUntil(self.clients.claim());"""
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self,*args):
+                pass
+
+            def do_GET(self):
+                path = self.path.split('?')[0]
+                mime = 'application/json'
+                if path == '/api/health':
+                    if down:
+                        self.send_error(503)
+                        return
+                    body = json.dumps(dict(ok=True, version=version, active_jobs=0, ocr_device='CPU')).encode()
+                elif path == '/api/pool':
+                    body = json.dumps(dict(ok=True, nodes=[], available_count=count)).encode()
+                elif path == '/api/queue':
+                    body = json.dumps(dict(ok=True,rows=[dict(job_id=JOB,label='合成视频',status='running',percent=42)])).encode()
+                elif path == '/api/jobs/'+JOB:
+                    body = b'{"ok":true,"percent":42,"status":"running"}'
+                elif path == '/sw.js' and old:
+                    mime,body = 'text/javascript',old_worker
+                elif path == '/' and old:
+                    mime,body = 'text/html',b'<title>alpha.10</title>'
+                elif path in ('/','/index.html','/app.js','/app.css','/sw.js','/manifest.webmanifest','/icon-192.png','/icon-512.png'):
+                    if down and path == '/':
+                        self.close_connection = True
+                        return
+                    name = path[1:] or 'index.html'
+                    mime = 'text/javascript' if name.endswith('.js') else mimetypes.guess_type(name)[0] or 'application/octet-stream'
+                    body = (WEB/name).read_bytes()
+                else:
+                    self.send_error(404)
+                    return
+                self.send_response(200)
+                self.send_header('Content-Type',mime+'; charset=utf-8' if mime.startswith('text/') else mime)
+                self.send_header('Content-Length',str(len(body)))
+                self.send_header('Cache-Control','no-store')
+                self.end_headers()
+                self.wfile.write(body)
+
+        with ThreadingHTTPServer(('127.0.0.1',0),Handler) as http:
+            Thread(target=http.serve_forever,daemon=True).start()
+            base='http://127.0.0.1:'+str(http.server_port)+'/'
+            ctx=self.browser.new_context()
+            ctx.set_default_timeout(10000)
+            try:
+                pages=[ctx.new_page() for _ in range(3)]
+                a,b,c=pages
+                for page in pages:
+                    page.goto(base)
+                a.evaluate("async()=>{await navigator.serviceWorker.register('/sw.js');await navigator.serviceWorker.ready}")
+                for page in pages:
+                    page.wait_for_function('!!navigator.serviceWorker.controller')
+                self.assertIn('vie-shell-alpha10-v1',a.evaluate('caches.keys()'))
+                old=False
+                a.evaluate("async()=>{const r=await navigator.serviceWorker.ready;await r.update()}")
+                for page in pages:
+                    page.wait_for_selector('#healthPill.is-ok')
+                    self.assertEqual(page.inner_text('#versionBadge'),version)
+                    page.wait_for_function("document.querySelector('#queueCount').textContent.trim()==='1'")
+                    page.evaluate("""() => {window.checks=Promise.all(['health','pool','jobs/"""+JOB+"""']
+                        .map(p=>fetch('/api/'+p).then(r=>r.json())))}""")
+                for page in pages:
+                    self.assertEqual(page.evaluate('window.checks')[2]['percent'],42)
+                self.assertFalse([k for k in a.evaluate('caches.keys()') if k.startswith('vie-shell-')])
+                a.fill('#videoUrlInput','保留输入')
+                b.reload()
+                b.click('#openLibrary')
+                b.wait_for_selector('#queueRows :text("42%")')
+                self.assertEqual(a.input_value('#videoUrlInput'),'保留输入')
+                down=True
+                a.click('#healthPill')
+                a.wait_for_selector('#healthPill.is-err:not(.is-ok)')
+                c.goto(base)
+                c.wait_for_selector('h1:text("服务离线")')
+                count,down=3,False
+                a.wait_for_selector('#healthPill.is-ok:not(.is-err)')
+                a.wait_for_function("document.querySelector('#poolCountBadge').textContent==='3'")
+                c.wait_for_selector('#healthPill.is-ok')
+                self.assertEqual(a.input_value('#videoUrlInput'),'保留输入')
+                version='0.1.0-alpha.20'
+                a.evaluate("window.dispatchEvent(new Event('online'))")
+                a.wait_for_selector('#updateShell')
+                self.assertIn(version,a.inner_text('#updateShell'))
+                self.assertNotEqual(a.inner_text('#versionBadge'),version)
+            finally:
+                ctx.close()
+                http.shutdown()
 
     def test_library(self):
         for w,h in [(1440,900),(1280,800),(390,844)]:

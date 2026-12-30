@@ -336,6 +336,8 @@ html[data-capsule-theme="proglow"] .vie-primary-btn:not(:disabled) {
   background-color: var(--vie-fill-2);
 }
 .vie-status-dot { width: 7px; height: 7px; border-radius: 50%; background-color: var(--vie-muted); }
+#healthPill {cursor:pointer;border:0}
+#updateShell {max-width:100%;white-space:normal}
 .vie-status-pill.is-ok .vie-status-dot { background-color: #34a853; }
 .vie-status-pill.is-err .vie-status-dot { background-color: #ea4335; }
 

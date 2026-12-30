@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-视频内容多模态提取工具本地 Web 服务（0.1.0-alpha.18）
+视频内容多模态提取工具本地 Web 服务（0.1.0-alpha.19）
 - 仅使用 Python 标准库（ThreadingHTTPServer），严格绑定 127.0.0.1
 - 支持链接直扒（yt-dlp＋B 站多 CDN＋多级树状热评）与本地视频/字幕上传双模式
 - 预留 POST /api/ingest/bilibili 接收队列，并支持 POST /api/ingest/bilibili/run 一键触发提取
@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import argparse
 import ipaddress
+import errno
+import socket
 import os
 import secrets
 from http.cookies import CookieError, SimpleCookie
@@ -484,9 +486,39 @@ def _remote_result(value):
     return value
 
 
+class LocalHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+    request_queue_size = 32
+
+    def server_bind(self):
+        if not hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):
+            return super().server_bind()
+        # Windows 的 SO_REUSEADDR 可能抢占已有监听，独占绑定优先。
+        self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        self.allow_reuse_address = False
+        try:
+            super().server_bind()
+        finally:
+            self.allow_reuse_address = True
+
+    def handle_error(self, request, client_address):
+        if not isinstance(sys.exc_info()[1], (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+            super().handle_error(request, client_address)
+
+
 class VideoIntelHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     timeout = 60
+
+    def handle_one_request(self):
+        # 限制空闲 keep-alive，读取上传正文前恢复原超时。
+        self.connection.settimeout(12)
+        super().handle_one_request()
+
+    def parse_request(self):
+        self.connection.settimeout(self.timeout)
+        return super().parse_request()
 
     def log_message(self, format: str, *args: Any) -> None:
         return
@@ -1597,7 +1629,12 @@ def main() -> None:
     RUNS_DIR.mkdir(parents=True, exist_ok=True)
     INGEST_DIR.mkdir(parents=True, exist_ok=True)
 
-    server = ThreadingHTTPServer((args.host, args.port), VideoIntelHandler)
+    try:
+        server = LocalHTTPServer((args.host, args.port), VideoIntelHandler)
+    except OSError as exc:
+        if exc.errno not in (errno.EADDRINUSE, errno.EACCES) and getattr(exc,'winerror',0) not in (10048,10013):
+            raise
+        parser.error(f"端口 {args.port} 已占用或不可绑定。请先访问 http://{args.host}:{args.port}/api/health 核实已有服务，或指定其他端口。")
     server.gate = AccessGate(token, args.allow_origin)
     server.ocr_device = default_ocr_device()
     bound_host, bound_port = server.server_address[:2]

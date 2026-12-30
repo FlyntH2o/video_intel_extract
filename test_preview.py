@@ -19,7 +19,7 @@ from api_pool import _normalize_node
 class Preview(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.http = server.ThreadingHTTPServer(("127.0.0.1", 0), server.VideoIntelHandler)
+        cls.http = server.LocalHTTPServer(("127.0.0.1", 0), server.VideoIntelHandler)
         cls.origin = "https://preview.example.ts.net"
         cls.access = secrets.token_urlsafe(32)
         cls.http.gate = server.AccessGate(cls.access, [cls.origin])
@@ -45,6 +45,40 @@ class Preview(unittest.TestCase):
         finally:
             c.close()
 
+    def test_multi_page(self):
+        from contextlib import closing
+        from concurrent.futures import ThreadPoolExecutor
+        uid='c'*12
+        def tab(_):
+            with closing(http.client.HTTPConnection(*self.http.server_address,timeout=5)) as conn:
+                for path in ('health','pool','queue','jobs/'+uid):
+                    conn.request('GET','/api/'+path)
+                    response=conn.getresponse()
+                    self.assertEqual(response.status,200)
+                    self.assertEqual(response.getheader('Cache-Control'),'no-store')
+                    self.assertFalse(response.will_close)
+                    data=json.loads(response.read())
+                    if path=='queue':
+                        self.assertEqual(data['rows'][0]['percent'],44)
+                    if path.startswith('jobs/'):
+                        self.assertEqual(data['percent'],44)
+        self.assertTrue(self.http.allow_reuse_address and self.http.daemon_threads)
+        with self.assertRaises(OSError):
+            with server.LocalHTTPServer(self.http.server_address,server.VideoIntelHandler):
+                pass
+        jobs={uid:dict(job_id=uid,status='running',percent=44,stage=1)}
+        with patch.object(server,'_JOBS',jobs), patch.object(server,'load_pool_config',return_value={'nodes':[]}):
+            with ThreadPoolExecutor(max_workers=3) as executor:
+                list(executor.map(tab,range(3)))
+        for error in (BrokenPipeError,ConnectionResetError,ConnectionAbortedError):
+            with patch('http.server.ThreadingHTTPServer.handle_error') as report:
+                try:
+                    raise error()
+                except error:
+                    self.http.handle_error(None,None)
+                report.assert_not_called()
+        self.assertEqual(self.request('/api/health')[0],200)
+
     def test_shell(self):
         for path in ["/", "/app.css", "/app.js", "/manifest.webmanifest", "/sw.js",
                      "/icon-192.png", "/icon-512.png", "/favicon.ico", "/api/health"]:
@@ -54,10 +88,10 @@ class Preview(unittest.TestCase):
                 self.assertIn("manifest+json", headers["Content-Type"])
                 self.assertEqual(json.loads(data)["share_target"]["method"],"GET")
             if path == "/sw.js":
-                self.assertIn(b"vie-shell-alpha18-v1", data)
+                self.assertIn(b"vie-shell-alpha19-v1", data)
             if path.endswith("health"):
                 self.assertIn("ocr_device", json.loads(data))
-                self.assertEqual(json.loads(data)["version"], "0.1.0-alpha.18")
+                self.assertEqual(json.loads(data)["version"], "0.1.0-alpha.19")
         self.assertEqual(self.request("/server.py")[0], 404)
 
     def test_remote(self):

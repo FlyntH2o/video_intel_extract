@@ -313,10 +313,10 @@
 
     const poolCnt = Number(state.poolEnabledCount || 0);
     const poolTxt = $('pillPoolText');
-    if (poolTxt) poolTxt.textContent = `API 池 ${poolCnt} 可用`;
-    document.documentElement.dataset.poolReady = String(poolCnt > 0);
-    $('poolCountBadge').textContent = String(poolCnt);
-    $('pillPool')?.classList.toggle('is-on', poolCnt > 0);
+    if (poolTxt) poolTxt.textContent = !online ? 'API 池待连接' : `API 池 ${poolCnt} 可用`;
+    document.documentElement.dataset.poolReady = String(online && poolCnt > 0);
+    $('poolCountBadge').textContent = online ? String(poolCnt) : '–';
+    $('pillPool')?.classList.toggle('is-on', online && poolCnt > 0);
 
     const pv = $('pillVlmText');
     const vlmOn = (state.vlmSource === 'pool' && state.poolVisionCount > 0) || state.vlmSource === 'manual';
@@ -1973,6 +1973,7 @@
       const data = await resp.json();
       if (!resp.ok || !data.ok) throw new Error(data.error || `启动失败 (${resp.status})`);
       for (const id of data.job_ids || [data.job_id]) watched.add(id);
+      tabs?.postMessage('changed');
       updateQueue();
       state.currentJobId = data.job_id;
       $('stopBtn').hidden = false;
@@ -1998,6 +1999,7 @@
       const resp = await fetch(`/api/jobs/${state.currentJobId}/cancel`, { method: 'POST' });
       const data = await resp.json();
       if (!resp.ok || !data.ok) throw new Error(data.error || '取消失败');
+      tabs?.postMessage('changed');
       appendLocalLog('已发送停止任务请求，等待当前步骤安全退出...');
     } catch (err) {
       setError(err.message);
@@ -2005,38 +2007,80 @@
     }
   }
 
+  const pageVersion = $('versionBadge').textContent.trim();
+  const tabs = typeof BroadcastChannel === 'function' ? new BroadcastChannel('vie-queue') : null;
+  let checking = false, heartbeat, failures = 0, poolReady = false, poolSynced = false, online = false;
+
   async function checkHealth() {
+    if (checking) return;
+    checking = true;
+    clearTimeout(heartbeat);
     const pill = $('healthPill');
     const text = $('healthText');
+    const recovered = !online;
     try {
-      const resp = await fetch('/api/health');
+      const resp = await fetch('/api/health',{cache:'no-store',signal:AbortSignal.timeout(6000)});
       const data = await resp.json();
-      if (data.ok) {
-        pill.classList.add('is-ok');
-        $('versionBadge').textContent = data.version;
-        state.remote = !!data.remote;
-        if (state.remote) {
-          $('videoPathInput').hidden = true;
-          $('cookiesFileInput').value = '';
-          $('cookieToggle').checked = false;
-          if (state.vlmSource === 'manual') setVlmSourceUI('off');
-          $('autoCleanupToggle').checked = true;
-          $('autoCleanupToggle').disabled = true;
-          for (const node of document.querySelectorAll(
-            '#openPoolBtn,#pillPool,#pillAuth,[data-settings-tab=auth],.vie-pool-divider,[data-vlm-source=manual]')) {
-            node.hidden = true;
-          }
-        }
-        const ytdlpTag = data.ytdlp_available ? 'yt-dlp 就绪' : 'yt-dlp 未装';
-        text.textContent = data.ocr_device || data.ocr_backend;
-        pill.title = `${data.ocr_backend} · ${ytdlpTag}`;
-      } else {
-        throw new Error('服务异常');
+      if (!resp.ok || !data.ok) throw new Error();
+      online = true;
+      failures = 0;
+      $('updateShell').hidden = !data.version || data.version === pageVersion;
+      if (!$('updateShell').hidden) {
+        $('updateShell').textContent = '服务已更新到 '+data.version+'，点击刷新页面';
+        navigator.serviceWorker?.getRegistration().then(reg=>reg?.update()).catch(()=>{});
       }
-    } catch (_) {
-      pill.classList.add('is-err');
+      if (data.remote && !state.remote) {
+        state.remote = true;
+        $('videoPathInput').hidden = true;
+        $('cookiesFileInput').value = '';
+        $('cookieToggle').checked = false;
+        if (state.vlmSource === 'manual') setVlmSourceUI('off');
+        $('autoCleanupToggle').checked = true;
+        $('autoCleanupToggle').disabled = true;
+        for (const node of document.querySelectorAll(
+          '#openPoolBtn,#pillPool,#pillAuth,[data-settings-tab=auth],.vie-pool-divider,[data-vlm-source=manual]')) {
+          node.hidden = true;
+        }
+      }
+      text.textContent = data.ocr_device || data.ocr_backend;
+      pill.title = (data.ocr_backend || '在线') + ' · ' + (data.ytdlp_available ? 'yt-dlp 就绪' : 'yt-dlp 未装') + ' · 点击重新检测';
+      if (recovered || !poolSynced) loadPoolConfig(poolReady);
+      if (recovered || data.active_jobs || watched.size || panel === 'queue') updateQueue();
+    } catch {
+      online = poolSynced = false;
+      failures++;
       text.textContent = '服务离线';
+      pill.title = '正在重连，点击立即重试';
+      clearTimeout(queueTimer);
+      updateStatusPills();
+    } finally {
+      pill.classList.toggle('is-ok',online);
+      pill.classList.toggle('is-err',!online);
+      checking = false;
+      heartbeat = setTimeout(checkHealth,online ? (document.hidden ? 60000 : 25000)
+        : Math.min(30000,1000 * 2 ** Math.min(failures-1,5)));
     }
+  }
+
+  function bindConnection() {
+    $('healthPill').onclick = checkHealth;
+    $('updateShell').onclick = () => location.reload();
+    window.addEventListener('online',checkHealth);
+    document.addEventListener('visibilitychange',()=>{
+      if (!document.hidden) checkHealth();
+    });
+    if (tabs) tabs.onmessage = () => updateQueue();
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.addEventListener('controllerchange',checkHealth);
+      navigator.serviceWorker.addEventListener('message',e=>{
+        if (e.data === 'vie-version-check') {
+          e.ports[0]?.postMessage(pageVersion);
+          checkHealth();
+        }
+      });
+      navigator.serviceWorker.register('/sw.js',{updateViaCache:'none'}).catch(()=>{});
+    }
+    checkHealth();
   }
 
   function restoreSavedCookiePath() {
@@ -2395,11 +2439,13 @@
 
   async function loadPoolConfig(statusOnly = false) {
     try {
-      const resp = await fetch('/api/pool');
+      const resp = await fetch('/api/pool',{cache:'no-store',signal:AbortSignal.timeout(6000)});
       const data = await resp.json();
-      if (resp.ok && data.ok) {
+      if (resp.ok && data.ok && online) {
+        poolSynced = true;
         renderPoolBadge(data);
         if (statusOnly) return;
+        poolReady = true;
         state.poolConfig = {
           global_thinking_mode: data.global_thinking_mode || 'off',
           nodes: Array.isArray(data.nodes) ? data.nodes : [],
@@ -2408,9 +2454,10 @@
         if (!state.vlmSourceTouched && state.poolVisionCount > 0) {
           setVlmSourceUI('pool');
         }
+        if (!state.remote) renderPoolModal();
       }
     } catch (_) {
-      // ignore offline
+      // 首次读取失败由下次心跳重试，不覆盖正在编辑的配置。
     }
   }
 
@@ -2644,11 +2691,6 @@
         setError('请在输入框内手动粘贴');
       }
     };
-    if ('serviceWorker' in navigator) {
-      navigator.serviceWorker.register('/sw.js').catch(() => {
-        $('healthPill').title = '离线外壳暂不可用，可继续在线提取';
-      });
-    }
   }
 
   // 触屏滚动或取消时及时释放按压态，避免移动端悬停粘住。
@@ -2961,13 +3003,15 @@
     clearTimeout(queueTimer);
     queuePending = true;
     try {
-      const response = await fetch('/api/queue');
+      const response = await fetch('/api/queue',{cache:'no-store',signal:AbortSignal.timeout(6000)});
       if (!response.ok) throw new Error('队列不可用');
       const {rows} = await response.json();
       const names = {queued:'排队',running:'运行',done:'完成',cancelled:'已取消',error:'失败',cancelling:'中止中'};
       const box = $('queueRows');
       box.replaceChildren();
       let active = 0;
+      const known = new Set(rows.map(job=>job.job_id));
+      for (const id of watched) if (!known.has(id)) watched.delete(id);
       for (const job of rows.slice().reverse()) {
         const id = job.job_id;
         const live = ['queued','running','cancelling'].includes(job.status);
@@ -2981,6 +3025,7 @@
         row.append(btn);
         if (live) row.append(linkButton('取消',async()=>{
           await fetch('/api/jobs/'+id+'/cancel',{method:'POST'});
+          tabs?.postMessage('changed');
           updateQueue();
         }));
         box.append(row);
@@ -2990,7 +3035,7 @@
     } catch { if(panel==='queue') libError('无法读取队列'); }
     finally {
       queuePending = false;
-      if (watched.size || panel==='queue') queueTimer = setTimeout(updateQueue,1800);
+      if (online && (watched.size || panel==='queue')) queueTimer = setTimeout(updateQueue,1800);
     }
   }
 
@@ -3114,7 +3159,6 @@
         setTimeout(()=>URL.revokeObjectURL(a.href),30000);
       } catch(e) { libError(e.message); }
     };
-    updateQueue();
   }
 
   function init() {
@@ -3157,8 +3201,7 @@
       }
     });
 
-    checkHealth();
-    loadPoolConfig().then(() => { if (!state.remote) renderPoolModal(); });
+    bindConnection();
   }
 
   init();
