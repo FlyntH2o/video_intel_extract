@@ -327,6 +327,7 @@ class ApiPoolClient:
         self._config_data = config_data
         self._lock = threading.Lock()
         self._cooldowns: dict[str, float] = {}
+        self._last_call_ts: dict[str, float] = {}
         self._no_extra_body: set[str] = set()
 
     def get_config(self) -> dict[str, Any]:
@@ -443,6 +444,14 @@ class ApiPoolClient:
         cands.sort(key=lambda x: int(x.get("priority", 50)))
         return cands
 
+    def _sleep_cancelable(self, seconds: float, cancel_event: Any = None) -> None:
+        end_ts = time.time() + max(0.0, float(seconds))
+        while time.time() < end_ts:
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("任务已取消")
+            remain = end_ts - time.time()
+            time.sleep(min(0.2, max(0.01, remain)))
+
     def chat_completion(
         self,
         messages: list[dict[str, Any]],
@@ -451,50 +460,86 @@ class ApiPoolClient:
         temperature: float = 0.2,
         max_tokens: int | None = None,
         timeout: float = 35.0,
+        min_interval_sec: float = 0.0,
+        max_429_retries: int = 0,
+        cancel_event: Any = None,
         log_fn: Callable[[str], None] | None = None,
     ) -> tuple[str | None, str]:
-        """按优先级轮换调用免费 API 池；全部失败返回 (None, 脱敏原因)，不阻断主流程。"""
+        """按优先级轮换调用免费 API 池；支持节流间隔与 429 短退避重试，全部失败不阻断主流程。"""
         cfg = self.get_config()
         cands = self.available_nodes(capability=capability)
         if not cands:
             return None, f"未启用具备 {capability} 能力的可用 API 节点"
 
         errors: list[str] = []
-        for node in cands:
+        for idx, node in enumerate(cands):
             nid = node["id"]
             if self._is_cooling(nid):
                 errors.append(f"{node['name']}(冷却中)")
                 continue
             tmode = self._effective_thinking(cfg, node, thinking_override)
-            try:
-                content = self._call_single_node(
-                    node,
-                    messages,
-                    thinking_mode=tmode,
-                    temperature=temperature,
-                    max_tokens=max_tokens,
-                    timeout=timeout,
-                )
-                return content, f"命中节点：{node['name']}（思考：{tmode}）"
-            except HTTPError as exc:
-                cd = _cooldown_duration_for_status(exc.code, (exc.headers or {}).get("Retry-After", ""))
-                self._mark_cooldown(nid, cd)
-                note = f"{node['name']}: HTTP {exc.code}，已冷却 {cd}s"
-                errors.append(note)
-                if log_fn:
-                    log_fn(f"API 节点切换：{note}")
-            except (URLError, TimeoutError, OSError) as exc:
-                self._mark_cooldown(nid, 60)
-                note = f"{node['name']}: 连接超时/异常（{type(exc).__name__}），已冷却 60s"
-                errors.append(note)
-                if log_fn:
-                    log_fn(f"API 节点切换：{note}")
-            except Exception as exc:
-                self._mark_cooldown(nid, 60)
-                note = f"{node['name']}: 调用异常（{type(exc).__name__}）"
-                errors.append(note)
-                if log_fn:
-                    log_fn(f"API 节点切换：{note}")
+            is_local = str(node.get("provider") or "").lower() == "local"
+            has_alt = any(not self._is_cooling(c["id"]) for c in cands[idx + 1 :])
+            retries_left = max(0, int(max_429_retries)) if (not is_local and not has_alt) else 0
+            attempt = 0
+
+            while True:
+                if not is_local and min_interval_sec > 0:
+                    with self._lock:
+                        last_ts = self._last_call_ts.get(nid, 0.0)
+                    wait_need = float(min_interval_sec) - (time.time() - last_ts)
+                    if wait_need > 0:
+                        self._sleep_cancelable(wait_need, cancel_event=cancel_event)
+                try:
+                    with self._lock:
+                        self._last_call_ts[nid] = time.time()
+                    content = self._call_single_node(
+                        node,
+                        messages,
+                        thinking_mode=tmode,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        timeout=timeout,
+                    )
+                    return content, f"命中节点：{node['name']}（思考：{tmode}）"
+                except HTTPError as exc:
+                    retry_after_hdr = (exc.headers or {}).get("Retry-After", "")
+                    if exc.code == 429 and retries_left > 0:
+                        attempt += 1
+                        retries_left -= 1
+                        try:
+                            ra_val = int(float(retry_after_hdr)) if retry_after_hdr else 0
+                        except (TypeError, ValueError):
+                            ra_val = 0
+                        backoff = max(ra_val, min(12, 4 * attempt))
+                        backoff = min(15, backoff)
+                        if log_fn:
+                            log_fn(f"API 节点限频：{node['name']} HTTP 429，退避 {backoff}s 后第 {attempt} 次重试...")
+                        self._sleep_cancelable(backoff, cancel_event=cancel_event)
+                        continue
+                    cd = _cooldown_duration_for_status(exc.code, retry_after_hdr)
+                    if exc.code == 429 and max_429_retries > 0 and not has_alt:
+                        cd = min(cd, 30)
+                    self._mark_cooldown(nid, cd)
+                    note = f"{node['name']}: HTTP {exc.code}，已冷却 {cd}s"
+                    errors.append(note)
+                    if log_fn:
+                        log_fn(f"API 节点切换：{note}")
+                    break
+                except (URLError, TimeoutError, OSError) as exc:
+                    self._mark_cooldown(nid, 60)
+                    note = f"{node['name']}: 连接超时/异常（{type(exc).__name__}），已冷却 60s"
+                    errors.append(note)
+                    if log_fn:
+                        log_fn(f"API 节点切换：{note}")
+                    break
+                except Exception as exc:
+                    self._mark_cooldown(nid, 60)
+                    note = f"{node['name']}: 调用异常（{type(exc).__name__}）"
+                    errors.append(note)
+                    if log_fn:
+                        log_fn(f"API 节点切换：{note}")
+                    break
 
         return None, "；".join(errors) or "API 轮换池全部节点不可用"
 

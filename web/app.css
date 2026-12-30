@@ -1216,6 +1216,7 @@ html[data-page-scheme="dark"] .vie-review { --marker:rgb(var(--vie-glow-rim-rgb)
 #frameSegments.is-dense > span:nth-child(5n+1) {height:72%;}
 #frameSegments.is-dense > span.is-selected {height:100%;}
 #frameDescription {font-size:13px;line-height:1.55;padding:7px 4px 0;max-height:6.8em;overflow:auto;overflow-wrap:anywhere;white-space:pre-wrap;}
+#frameScreenText {font-size:12.5px;line-height:1.5;padding:6px 8px;margin-top:4px;border-radius:8px;background:var(--vie-fill-1);color:var(--vie-muted);max-height:96px;overflow:auto;overflow-wrap:anywhere;white-space:pre-wrap;}
 #frameInfo {font-size:12px;line-height:1.55;}
 #frameInfo summary {
   display:flex;gap:8px;align-items:center;min-height:36px;cursor:pointer;

@@ -1239,6 +1239,17 @@
     return time - times[lo - 1] <= times[lo] - time ? lo - 1 : lo;
   }
 
+  function nearestCaptionWithin(starts, time, intervals, maxGapSec = 4.0) {
+    const idx = nearestIndex(starts, time, intervals);
+    if (idx < 0 || !intervals || !intervals[idx]) return -1;
+    const item = intervals[idx];
+    const st = Number(starts[idx]) || 0;
+    const en = Number.isFinite(Number(item.end_sec)) ? Math.max(st, Number(item.end_sec)) : st + 1.5;
+    if (time >= st && time <= en) return idx;
+    const gap = time < st ? st - time : time - en;
+    return gap <= maxGapSec ? idx : -1;
+  }
+
   function highlightCaption(i, scroll = true) {
     const box = $('subtitlesBox');
     const row = box.children[i];
@@ -1284,6 +1295,12 @@
       visual.textContent = desc ? '视觉描述 · ' + desc : '';
       visual.hidden = !desc;
       visual.scrollTop = 0;
+      const scrEl = $('frameScreenText');
+      if (scrEl) {
+        scrEl.textContent = text ? '画面文字 · ' + text : '';
+        scrEl.hidden = !text;
+        scrEl.scrollTop = 0;
+      }
       $('ocrSummary').textContent = text ? '画面文字 · ' + text : frame.subtitle_text || '帧信息';
       $('frameMetadata').textContent = [
         '变化 ' + Number(frame.diff_score || 0).toFixed(2) + '   清晰度 ' + Number(frame.blur_score || 0).toFixed(1)
@@ -1293,7 +1310,7 @@
       ].filter(Boolean).join('\n');
       $('frameMetadata').scrollTop = 0;
     }
-    highlightCaption(caption ?? nearestIndex(starts, times[i], captions), caption === null);
+    highlightCaption(caption ?? nearestCaptionWithin(starts, times[i], captions, 4.0), caption === null);
   }
 
   function renderFrameRail(input) {
@@ -1376,7 +1393,7 @@
       if (para) frag.append(' ');
     });
     box.replaceChildren(frag);
-    if (review.index >= 0) highlightCaption(nearestIndex(review.starts, review.times[review.index], list));
+    if (review.index >= 0) highlightCaption(nearestCaptionWithin(review.starts, review.times[review.index], list, 4.0));
   }
 
   function bindReview() {

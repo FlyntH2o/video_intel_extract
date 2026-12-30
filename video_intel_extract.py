@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-视频内容多模态提取工具（本地优先、省词元原型 0.1.0-alpha.12）
+视频内容多模态提取工具（本地优先、省词元原型 0.1.0-alpha.13）
 管线流程：
 1. 低帧率扫描 + 像素差值/感知哈希去重 + 大跳变区间二分补帧 + 稳定性/清晰度过滤
 2. 本地离线 RapidOCR 提取画面文字，按文本相似度去重
@@ -35,7 +35,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-APP_VERSION = "0.1.0-alpha.12"
+APP_VERSION = "0.1.0-alpha.13"
 
 
 class JobCancelledError(Exception):
@@ -504,6 +504,91 @@ def _dedup_hard_subtitles(entries: list[dict[str, Any]], max_gap_sec: float = 8.
     return merged
 
 
+def _ocr_box_geometry(box: Any, img_w: int, img_h: int) -> tuple[float, float]:
+    """从 OCR 四角点估算水平倾角（度，0..90）与归一化宽高比。"""
+    angle_deg = 0.0
+    aspect_ratio = 1.0
+    if box is None:
+        return (angle_deg, aspect_ratio)
+    try:
+        pts = [(float(pt[0]), float(pt[1])) for pt in box if len(pt) >= 2]
+        if len(pts) >= 2:
+            # 优先使用顶边向量（pt[0] -> pt[1]）计算相对水平线的倾角
+            dx = pts[1][0] - pts[0][0]
+            dy = pts[1][1] - pts[0][1]
+            if abs(dx) > 1e-3 or abs(dy) > 1e-3:
+                raw_ang = abs(math.degrees(math.atan2(dy, dx)))
+                if raw_ang > 90.0:
+                    raw_ang = 180.0 - raw_ang
+                angle_deg = round(raw_ang, 2)
+            edge_w = math.hypot(dx, dy)
+            edge_h = math.hypot(pts[2][0] - pts[1][0], pts[2][1] - pts[1][1]) if len(pts) >= 3 else 0.0
+            if edge_h > 1e-3:
+                aspect_ratio = round(edge_w / edge_h, 2)
+            elif img_w > 0 and img_h > 0:
+                xs = [p[0] for p in pts]
+                ys = [p[1] for p in pts]
+                h_px = max(ys) - min(ys)
+                if h_px > 1e-3:
+                    aspect_ratio = round((max(xs) - min(xs)) / h_px, 2)
+    except (TypeError, ValueError):
+        pass
+    return (angle_deg, aspect_ratio)
+
+
+_PROP_NOISE_PATTERNS = (
+    re.compile(r"^[\s\d,.:;/+\-~×xX%$¥€£•·#]+$"),  # 纯数字/编号/时间/日期/金额序列
+    re.compile(r"^\d+(?:\.\d+)?\s*(?:V|A|W|mA|kW|Hz|GHz|MHz|GB|MB|TB|mm|cm|m|kg|℃|°C)\b", re.I),  # 电气与硬件参数
+    re.compile(r"\b\d+\s*[VvAaWw]\s*[~～]?\s*\d*\s*[AaWw]?\b"),  # 类似 "250V~ 10A"
+    re.compile(r"\b\d+\s*[×xX]\s*\d+\s*[GgMmTt]\b"),  # 类似 "8×24G"
+    re.compile(r"\b(?:MAX|MIN|USB|HDMI|TYPE-?C|AC|DC)\b", re.I),  # 常见设备铭牌
+)
+
+_UI_CHROME_TOKENS = (
+    "最后登录", "注册时间", "发短消息", "返回顶部", "举报", "引用", "编辑", "管理",
+    "发件人", "上次同步", "队列", "应用程序", "下载 中简", "自动扣款", "担保放款",
+    "KDE Connect", "AutoPay", "Visa", "USDT", "Debian", "中简",
+)
+
+
+def _is_prop_or_noise_text(txt: str) -> bool:
+    """判定文本是否为明显非台词的道具铭牌、纯数字、电气参数、乱码符号或短英文型号。"""
+    s = re.sub(r"\s+", " ", str(txt or "")).strip()
+    if not s or len(s) <= 1:
+        return True
+    if re.fullmatch(r"[\W_]+", s):
+        return True
+    for pat in _PROP_NOISE_PATTERNS:
+        if pat.search(s):
+            return True
+    # 孤立短英文/型号词（不含中文且 <= 3 个词、无常见完整句标点）
+    has_cjk = bool(re.search(r"[\u4e00-\u9fff]", s))
+    if not has_cjk:
+        words = [w for w in re.split(r"\s+", s) if w]
+        if len(words) <= 3 and len(s) <= 22 and not re.search(r"[.!?]$", s):
+            return True
+    # 字符集异常：含大量非中英文非标点噪声
+    alnum_cjk = len(re.findall(r"[\u4e00-\u9fffA-Za-z0-9]", s))
+    if alnum_cjk == 0 or (alnum_cjk / max(len(s.replace(" ", "")), 1)) < 0.45:
+        return True
+    return False
+
+
+def _is_ui_chrome_text(txt: str) -> bool:
+    """判定候选硬字幕是否像网页/论坛/桌面系统 UI 界面文字而非底部对话字幕。"""
+    s = str(txt or "").strip()
+    if not s:
+        return False
+    hits = sum(1 for tok in _UI_CHROME_TOKENS if tok in s)
+    if hits >= 2:
+        return True
+    if hits >= 1 and len(s) >= 18:
+        return True
+    if "|" in s and s.count("|") >= 2:
+        return True
+    return False
+
+
 def merge_authoritative_subtitles(
     soft_dicts: list[dict[str, Any]],
     hard_subs: list[dict[str, Any]],
@@ -592,7 +677,9 @@ def split_ocr_subtitle_and_screen(
 
     removed_count = 0
     removed_samples: dict[str, int] = {}
-    raw_hard_subs: list[dict[str, Any]] = []
+    frame_work: list[tuple[Any, list[dict[str, Any]], list[dict[str, Any]]]] = []
+    valid_dialogue_frames = 0
+
     for fr in frames:
         boxes = list(_get(fr, "ocr_boxes_detail", []) or [])
         sub_boxes: list[dict[str, Any]] = []
@@ -602,7 +689,12 @@ def split_ocr_subtitle_and_screen(
             txt = str(b.get("text") or "").strip()
             if not txt:
                 continue
+            x0 = float(b.get("x_min", 0.0))
+            x1 = float(b.get("x_max", 0.0))
+            xc = (x0 + x1) / 2.0
             yc = (float(b.get("y_min", 0.0)) + float(b.get("y_max", 0.0))) / 2.0
+            angle_deg = float(b.get("angle_deg", 0.0) or 0.0)
+            score = float(b.get("score", 1.0) or 0.0)
             in_corner = _is_corner_box(b)
             is_wm = False
             if remove_watermarks and in_corner:
@@ -620,14 +712,49 @@ def split_ocr_subtitle_and_screen(
                 removed_count += 1
                 removed_samples[txt] = removed_samples.get(txt, 0) + 1
                 continue
-            if y_lo <= yc <= y_hi:
+
+            # 硬字幕单框门禁：底部带 + 水平倾角 <= 12° + 居中覆盖中轴 + 置信度 >= 0.72 + 非道具/噪声/UI
+            in_sub_band = y_lo <= yc <= y_hi
+            is_horizontal = angle_deg <= 12.0
+            is_centered = (0.22 <= xc <= 0.78) or (x0 <= 0.45 and x1 >= 0.55)
+            good_conf = score >= 0.72
+            is_dialogue_box = (
+                in_sub_band
+                and is_horizontal
+                and is_centered
+                and good_conf
+                and not _is_prop_or_noise_text(txt)
+                and not _is_ui_chrome_text(txt)
+            )
+            if is_dialogue_box:
                 sub_boxes.append(b)
             else:
                 scr_boxes.append(b)
 
         sub_boxes.sort(key=lambda b: (round(float(b.get("y_min", 0.0)) / 0.04), float(b.get("x_min", 0.0))))
         scr_boxes.sort(key=lambda b: (round(float(b.get("y_min", 0.0)) / 0.04), float(b.get("x_min", 0.0))))
+        joined_sub = " ".join(str(b.get("text") or "").strip() for b in sub_boxes).strip()
+        if joined_sub and 2 <= len(joined_sub) <= 60 and not _is_ui_chrome_text(joined_sub):
+            valid_dialogue_frames += 1
+        frame_work.append((fr, sub_boxes, scr_boxes))
 
+    # 全片一致性检测：若几乎没有连贯底部对话字幕，则判定本片无可靠底部硬字幕轨，全部归还 screen_text
+    has_real_hard_sub_track = True
+    if total_frames >= 5:
+        ratio = valid_dialogue_frames / float(total_frames)
+        if valid_dialogue_frames < 3 or (ratio < 0.08 and valid_dialogue_frames < 8):
+            has_real_hard_sub_track = False
+    elif valid_dialogue_frames == 0:
+        has_real_hard_sub_track = False
+
+    raw_hard_subs: list[dict[str, Any]] = []
+    for fr, sub_boxes, scr_boxes in frame_work:
+        if not has_real_hard_sub_track and sub_boxes:
+            scr_boxes = sorted(
+                scr_boxes + sub_boxes,
+                key=lambda b: (round(float(b.get("y_min", 0.0)) / 0.04), float(b.get("x_min", 0.0))),
+            )
+            sub_boxes = []
         sub_text = " ".join(str(b.get("text") or "").strip() for b in sub_boxes).strip()
         scr_text = " | ".join(str(b.get("text") or "").strip() for b in scr_boxes).strip()
         _set(fr, "subtitle_text", sub_text)
@@ -650,6 +777,8 @@ def split_ocr_subtitle_and_screen(
         top_samples = sorted(removed_samples.items(), key=lambda kv: kv[1], reverse=True)[:8]
         stats_out["removed_count"] = removed_count
         stats_out["samples"] = [k for k, _ in top_samples]
+        stats_out["hard_sub_rejected_as_props"] = not has_real_hard_sub_track
+        stats_out["valid_dialogue_frames"] = valid_dialogue_frames
 
     return _dedup_hard_subtitles(raw_hard_subs) if dedup_rolling_subs else raw_hard_subs
 
@@ -971,9 +1100,10 @@ def run_local_ocr(
             ordered = sorted(entries, key=lambda r: (round(float(r[0][0][1]) / 18), float(r[0][0][0])))
             for box, text, score in ordered:
                 clean_t = text.strip()
-                if score >= 0.55 and clean_t:
+                if score >= 0.65 and clean_t and not re.fullmatch(r"[\W_]+", clean_t):
                     lines.append(clean_t)
                     xmin, ymin, xmax, ymax = _normalize_ocr_box(box, w_cur, h_cur)
+                    angle_deg, aspect_ratio = _ocr_box_geometry(box, w_cur, h_cur)
                     boxes_detail.append(
                         {
                             "text": clean_t,
@@ -982,6 +1112,8 @@ def run_local_ocr(
                             "y_min": ymin,
                             "x_max": xmax,
                             "y_max": ymax,
+                            "angle_deg": angle_deg,
+                            "aspect_ratio": aspect_ratio,
                         }
                     )
         merged_text = " | ".join(lines)
@@ -1211,15 +1343,35 @@ def describe_with_vlm(
 
     batch_size = max(1, min(9, int(batch_size)))
     client = OpenAI(base_url=base_url, api_key=api_key) if pool_client is None else None
-    total_batches = math.ceil(len(items) / batch_size)
+    target_items = items
+    cols = 2
+    if pool_client is not None and len(items) > 40:
+        max_pool_frames = 72
+        if len(items) > max_pool_frames:
+            idxs = sorted({
+                int(round(k * (len(items) - 1) / (max_pool_frames - 1)))
+                for k in range(max_pool_frames)
+            })
+            target_items = [items[i] for i in idxs]
+        batch_size = max(batch_size, 6)
+        cols = 3 if batch_size >= 6 else 2
+        _emit(
+            progress_cb,
+            3,
+            62,
+            f"免费视觉池智能节流：总 {len(items)} 帧 → 均匀送审 {len(target_items)} 帧（{cols} 列×{batch_size} 帧/批，防 429 限频）",
+        )
+
+    total_batches = math.ceil(len(target_items) / batch_size)
     mode_tag = "无障碍口述" if prompt_mode == "accessible_ad" else "标准摘要"
     if extract_text_and_subs:
         mode_tag = f"{mode_tag}+文字/硬字幕"
-    for b_idx, start in enumerate(range(0, len(items), batch_size), start=1):
+    waited_cooldown_once = False
+    for b_idx, start in enumerate(range(0, len(target_items), batch_size), start=1):
         _check_cancel(cancel_event)
-        batch = items[start : start + batch_size]
+        batch = target_items[start : start + batch_size]
         _emit(progress_cb, 3, 62 + int((b_idx / total_batches) * 20), f"拼图视觉分析批次 {b_idx}/{total_batches}（{mode_tag}）...")
-        sheet_bytes = build_contact_sheet(batch, cols=2)
+        sheet_bytes = build_contact_sheet(batch, cols=cols)
         b64 = base64.b64encode(sheet_bytes).decode("ascii")
         payload = build_vlm_request_payload(
             batch,
@@ -1237,11 +1389,21 @@ def describe_with_vlm(
                 thinking_override=("off" if no_think else "on"),
                 temperature=0.2,
                 timeout=45.0,
+                min_interval_sec=2.5,
+                max_429_retries=2,
+                cancel_event=cancel_event,
                 log_fn=lambda m: _emit(progress_cb, 3, 62 + int((b_idx / total_batches) * 20), m),
             )
             if not raw:
                 _emit(progress_cb, 3, 62 + int((b_idx / total_batches) * 20), f"API 轮换池批次 {b_idx} 未返回内容：{note}")
+                if "冷却中" in note and b_idx < total_batches and not waited_cooldown_once:
+                    waited_cooldown_once = True
+                    _emit(progress_cb, 3, 62 + int((b_idx / total_batches) * 20), "视觉池节点冷却中，短暂等待 10s 后继续后续批次...")
+                    for _ in range(50):
+                        _check_cancel(cancel_event)
+                        time.sleep(0.2)
                 continue
+            waited_cooldown_once = False
             if b_idx == 1 and note:
                 _emit(progress_cb, 3, 62 + int((b_idx / total_batches) * 20), f"视觉池：{note}")
             _apply_vlm_parsed_batch(batch, raw)
@@ -1770,6 +1932,7 @@ def download_video_with_ytdlp(
     _emit(progress_cb, 0, 20, f"[0/4] 完成，耗时 {stage0_sec:.1f}s（{fast_label}｜{sub_hint}）")
 
     title = str((info or {}).get("title") or video_path.stem).strip()
+    uploader = str((info or {}).get("uploader") or (info or {}).get("channel") or "").strip()
     duration_sec = (info or {}).get("duration")
     width = (info or {}).get("width")
     height = (info or {}).get("height")
@@ -1786,6 +1949,8 @@ def download_video_with_ytdlp(
         "aid": aid_val,
         "source_meta": {
             "title": title,
+            "uploader": uploader,
+            "author": uploader,
             "url": clean_url,
             "duration_sec": float(duration_sec) if duration_sec else None,
             "resolution": resolution,
