@@ -53,8 +53,11 @@ class Preview(unittest.TestCase):
             if path.endswith("webmanifest"):
                 self.assertIn("manifest+json", headers["Content-Type"])
                 self.assertEqual(json.loads(data)["share_target"]["method"],"GET")
+            if path == "/sw.js":
+                self.assertIn(b"vie-shell-alpha17-v1", data)
             if path.endswith("health"):
-                self.assertEqual(json.loads(data)["version"], "0.1.0-alpha.16")
+                self.assertIn("ocr_device", json.loads(data))
+                self.assertEqual(json.loads(data)["version"], "0.1.0-alpha.17")
         self.assertEqual(self.request("/server.py")[0], 404)
 
     def test_remote(self):
@@ -245,6 +248,99 @@ class Preview(unittest.TestCase):
                 return_value={"nodes":[dict(node,api_key=self.access)]}):
             saved=pool.save_pool_config(Path(d)/"pool.json",{"nodes":[other]})
             self.assertFalse(saved["nodes"][0]["api_key"])
+
+    def test_ocr_pipeline(self):
+        engines = set()
+        ready = threading.Event()
+        def create(*args, **kwargs):
+            def engine(img, use_cls):
+                engines.add(engine)
+                self.assertTrue(use_cls)
+                n = int(img[0, 0, 0])
+                if n == 0:
+                    self.assertTrue(ready.wait(2))
+                ready.set()
+                return [([[0,0],[4,0],[4,4],[0,4]], str(n // 2), 1.)]
+            return engine
+
+        def read(path):
+            return video.np.full((8, 8, 3), int(path.name), dtype="uint8")
+
+        items = [video.KeyframeItem(i, i, str(i), str(i), .1, 1) for i in range(8)]
+        events = []
+        with patch.object(video.os,"cpu_count",return_value=12), patch.object(video,"_create_rapidocr_engine",side_effect=create), \
+             patch.object(video,"load_image_for_ocr",side_effect=read):
+            out = video.run_local_ocr(items, ocr_threads=12, ocr_device="cpu", use_cls=True,
+                                      corner_pixel_mask=False, progress_cb=events.append)
+        self.assertGreater(len(engines), 1)
+        self.assertEqual([(i.index,i.timestamp_sec,i.ocr_text) for i in out],
+                         [(n+1,n*2,str(n)) for n in range(4)])
+        pct = [e["percent"] for e in events]
+        self.assertEqual(pct,sorted(pct))
+
+    def test_ocr_fallback(self):
+        item = video.KeyframeItem(1,0,"0","0",1,1)
+        events = []
+        with patch.object(video,"_gpu_provider",return_value=("CUDA", {})), \
+             patch.object(video,"_create_rapidocr_engine") as create, \
+             patch.object(video,"load_image_for_ocr",return_value=video.np.zeros((8,8,3))) as read:
+            cpu = create.return_value
+            cpu.return_value = []
+            create.side_effect = [RuntimeError("GPU unavailable"),cpu]
+            video.run_local_ocr([item], ocr_device="gpu",progress_cb=events.append)
+            self.assertFalse(cpu.call_args.kwargs["use_cls"])
+            self.assertTrue(any("CPU" in e.get("ocr_device","") for e in events))
+            read.reset_mock()
+            cancel = threading.Event()
+            cancel.set()
+            with self.assertRaises(video.JobCancelledError):
+                video.run_local_ocr([item],cancel_event=cancel)
+            read.assert_not_called()
+
+    def test_ocr_cancel_running(self):
+        cancel, release, finished = threading.Event(), threading.Event(), threading.Event()
+
+        def engine(img, use_cls):
+            cancel.set()
+            release.wait(3)
+            finished.set()
+            return []
+
+        item = video.KeyframeItem(1,0,"0","0",1,1)
+        with patch.object(video,"_create_rapidocr_engine",return_value=engine), \
+             patch.object(video,"load_image_for_ocr",return_value=video.np.zeros((8,8,3))):
+            try:
+                with self.assertRaises(video.JobCancelledError):
+                    video.run_local_ocr([item], ocr_device="cpu", cancel_event=cancel)
+                self.assertFalse(finished.is_set())
+            finally:
+                release.set()
+
+    def test_ocr_api(self):
+        handler = object.__new__(server.VideoIntelHandler)
+        handler.remote = False
+        cfg = handler._parse_common_params(dict(vlm_source="off", ocr_device="gpu", use_cls=True))
+        self.assertEqual((cfg["ocr_device"],cfg["use_cls"]), ("gpu",True))
+        cfg = handler._parse_common_params(dict(vlm_source="off", ocr_device="npu", use_cls="false"))
+        self.assertEqual((cfg["ocr_device"],cfg["use_cls"]), ("auto",False))
+        job = dict(stage=2,status="running",ocr_device="CPU 4×3")
+        with patch.dict(server._JOBS, {"a":job}):
+            self.assertEqual(json.loads(self.request("/api/health")[2])["ocr_device"],"CPU 4×3")
+
+    def test_gpu_sessions(self):
+        import onnxruntime as ort
+        with patch.object(ort, "get_available_providers", return_value=["CPUExecutionProvider"]):
+            self.assertIsNone(video._gpu_provider())
+        with patch.object(video, "_create_rapidocr_engine") as create:
+            det = create.return_value.text_det.session.session
+            det.get_providers.return_value = ["CPUExecutionProvider"]
+            with self.assertRaises(RuntimeError):
+                video._gpu_engine(("DirectML", {"device_id":"0"}), 4, False)
+            det.get_providers.return_value = ["DmlExecutionProvider"]
+            rec = create.return_value.text_rec.session.session
+            rec.get_providers.return_value = ["DmlExecutionProvider"]
+            video._gpu_engine(("DirectML", {"device_id":"1"}), 4, False)
+            rec.set_providers.assert_called_once_with([("DmlExecutionProvider", {"device_id":"1"}), "CPUExecutionProvider"])
 
     def test_ocr_limits(self):
         with patch.object(video,"OCR_BACKEND","rapidocr"), patch.object(video,"RapidOCR") as init:

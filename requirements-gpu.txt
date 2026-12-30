@@ -1,0 +1,2 @@
+# Windows DirectML. Replace the CPU runtime first (see README).
+onnxruntime-directml==1.24.4; sys_platform == "win32"

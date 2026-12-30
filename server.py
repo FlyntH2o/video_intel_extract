@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-视频内容多模态提取工具本地 Web 服务（0.1.0-alpha.16）
+视频内容多模态提取工具本地 Web 服务（0.1.0-alpha.17）
 - 仅使用 Python 标准库（ThreadingHTTPServer），严格绑定 127.0.0.1
 - 支持链接直扒（yt-dlp＋B 站多 CDN＋多级树状热评）与本地视频/字幕上传双模式
 - 预留 POST /api/ingest/bilibili 接收队列，并支持 POST /api/ingest/bilibili/run 一键触发提取
@@ -43,6 +43,7 @@ from video_intel_extract import (
     KeyframeItem,
     SubtitleItem,
     chrome_cookies_to_netscape,
+    default_ocr_device,
     download_video_with_ytdlp,
     fetch_bilibili_hot_comments,
     fetch_soft_subtitles_only,
@@ -154,6 +155,9 @@ def _run_job(job_id: str, params: dict[str, Any]) -> None:
         _append_log(job_id, event["stage"], event["percent"], event["message"])
 
     def progress_cb_pipeline(event: dict[str, Any]) -> None:
+        if "ocr_device" in event:
+            with _JOBS_LOCK:
+                _JOBS[job_id]["ocr_device"] = event["ocr_device"]
         pct = event["percent"]
         if video_url:
             pct = 20 + int(round((pct / 100.0) * 80))
@@ -218,6 +222,8 @@ def _run_job(job_id: str, params: dict[str, Any]) -> None:
             batch_size=params["batch_size"],
             ocr_enabled=params.get("ocr_enabled", True),
             ocr_threads=params.get("ocr_threads", 4),
+            ocr_device=params["ocr_device"],
+            use_cls=params["use_cls"],
             ocr_max_width=params.get("ocr_max_width", 1280),
             vlm_url=params["vlm_url"],
             vlm_key=params["vlm_key"],
@@ -667,6 +673,8 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
             "blur": _clamp_float(body.get("blur"), 35.0, 0.0, 500.0),
             "batch_size": _clamp_int(body.get("batch_size"), 4, 1, 9),
             "ocr_enabled": bool(body.get("ocr_enabled", True)),
+            "ocr_device": body.get("ocr_device") if body.get("ocr_device") in ("cpu", "gpu") else "auto",
+            "use_cls": body.get("use_cls") is True,
             "ocr_threads": _clamp_int(body.get("ocr_threads"), 4, 0, 12),
             "ocr_max_width": _clamp_int(body.get("ocr_max_width"), 1280, 640, 2560),
             "fetch_comments": bool(body.get("fetch_comments", True)),
@@ -691,6 +699,13 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
             "corner_pixel_mask": bool(body.get("corner_pixel_mask", True)),
             "export_mode": export_mode,
         }
+
+    def _ocr_device(self):
+        with _JOBS_LOCK:
+            for job in reversed(_JOBS.values()):
+                if job.get("ocr_device") and job["stage"] == 2 and job["status"] == "running":
+                    return job["ocr_device"]
+        return getattr(self.server, "ocr_device", "CPU")
 
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
@@ -722,6 +737,7 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
                     "remote": self.remote,
                     "active_jobs": _active_jobs(),
                     "ocr_backend": OCR_BACKEND,
+                    "ocr_device": self._ocr_device(),
                     "ytdlp_available": YTDLP_AVAILABLE,
                     "ffmpeg_available": bool(shutil.which("ffmpeg")),
                     "default_vlm_url": "http://127.0.0.1:1234/v1",
@@ -1525,6 +1541,7 @@ def main() -> None:
 
     server = ThreadingHTTPServer((args.host, args.port), VideoIntelHandler)
     server.gate = AccessGate(token, args.allow_origin)
+    server.ocr_device = default_ocr_device()
     bound_host, bound_port = server.server_address[:2]
     print(f"video_intel_extract {APP_VERSION} listening on http://{bound_host}:{bound_port}", flush=True)
     print(f"ocr_backend={OCR_BACKEND} ytdlp_available={YTDLP_AVAILABLE}", flush=True)

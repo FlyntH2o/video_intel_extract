@@ -70,17 +70,18 @@ class BrowserReview(unittest.TestCase):
         if path in ("", "app.js", "app.css"):
             route.fulfill(path=WEB / (path or "index.html"))
         elif path == "api/health":
-            route.fulfill(json={"ok": True, "version": "0.1.0-alpha.16", "ytdlp_available": True, "ocr_backend": "rapidocr"})
+            route.fulfill(json={"ok": True, "version": "0.1.0-alpha.17", "ytdlp_available": True, "ocr_backend": "rapidocr", "ocr_device": "DirectML GPU"})
         elif path == "api/pool":
             route.fulfill(json={"ok": True, "nodes": [], "available_count": 1, "vision_available_count": 1})
         elif path == "api/extract":
             self.polls = 0
+            self.submitted = route.request.post_data_json
             route.fulfill(json={"ok": True, "job_id": JOB})
         elif path == f"api/jobs/{JOB}":
             self.polls += 1
             running = self.polls == 1
             route.fulfill(json=dict(ok=True, status="running" if running else "done",
-                                    percent=43 if running else 100, result=self.data,
+                                    ocr_device="CPU 4×3", percent=43 if running else 100, result=self.data,
                                     logs=[dict(ts="01:23:45", message="OCR 识别第 7/16 张")]))
         elif path.startswith(f"api/jobs/{JOB}/frames/"):
             route.fulfill(body=sample_image(int(Path(path).stem)), content_type="image/png")
@@ -98,6 +99,7 @@ class BrowserReview(unittest.TestCase):
         page.on("pageerror", lambda e: self.errors.append(str(e)))
         page.route("**/*", self.mock)
         page.goto(BASE + "?text=BV1JE411F741")
+        page.wait_for_load_state("networkidle")
         page.wait_for_selector("#healthPill.is-ok")
         self.data = sample_result()
         return page
@@ -155,6 +157,7 @@ class BrowserReview(unittest.TestCase):
         for w,h in [(1280,800),(1440,900),(390,844)]:
             p = self.start(w,h)
             self.run_job(p)
+            self.assertEqual(p.inner_text("#healthText"), "CPU 4×3")
             self.assertEqual(p.locator("#frameSegments > span").count(),16)
             self.assertEqual(p.locator("[data-tab]").count(),3)
             for scheme in ("dark","light"):
@@ -227,6 +230,14 @@ class BrowserReview(unittest.TestCase):
                     p.locator(f"[data-texture={texture}]").click()
                     if w==390:
                         p.locator("#themeToggle").tap()
+                    self.assertEqual(p.inner_text("#healthText"), "DirectML GPU")
+                    self.assertTrue(p.evaluate("""() => {
+                      const pill = document.querySelector('#healthPill'), r = pill.getBoundingClientRect();
+                      const controls = document.querySelector('.vie-topbar-actions').getBoundingClientRect();
+                      const title = document.querySelector('.vie-brand h1').getBoundingClientRect();
+                      return r.width > 60 && r.right <= controls.left && r.right <= innerWidth &&
+                        (r.left >= title.right || r.top >= title.bottom) && pill.scrollWidth <= pill.clientWidth + 1;
+                    }"""),key)
                     p.locator("#openSettingsBtn").click()
                     d=p.locator(".vie-settings-dialog")
                     p.mouse.move(1,1)
@@ -240,6 +251,9 @@ class BrowserReview(unittest.TestCase):
                         tab.click()
                         self.assertEqual(tab.get_attribute("aria-selected"),"true")
                         self.assertEqual(p.inner_text("#settingsSection"),tab.text_content().strip())
+                        if section=="video":
+                            self.assertTrue(p.locator("#ocrDevice").is_visible())
+                            self.assertTrue(p.locator("#ocrClsHint").is_visible())
                         if section=="vision":
                             p.locator("[data-vlm-source=pool]").click()
                             if not p.locator(".vie-pool-card").count():
@@ -289,6 +303,10 @@ class BrowserReview(unittest.TestCase):
         self.assertTrue(p.locator("#biliThreadsWrap").is_visible())
         p.locator("[data-param=fps] button").last.tap()
         self.assertEqual(p.inner_text("#valFps"),"1.5")
+        self.assertEqual(p.input_value("#ocrDevice"),"auto")
+        self.assertFalse(p.is_checked("#ocrCls"))
+        p.select_option("#ocrDevice","cpu")
+        p.locator("label.vie-switch[for=ocrCls]").tap()
         p.locator('label.vie-switch[for=ocrToggle]').tap()
         self.assertTrue(p.locator("#ocrFields").is_hidden())
         p.locator("[data-settings-tab=comments]").tap()
@@ -299,9 +317,20 @@ class BrowserReview(unittest.TestCase):
         self.assertEqual(p.get_attribute("[data-comment-sort=likes]","aria-pressed"),"true")
         self.assertEqual(p.inner_text("#valFps"),"1.5")
         self.assertTrue(p.locator("#ocrFields").is_hidden())
+        self.assertTrue(p.is_checked("#ocrCls"))
+        self.assertEqual(p.input_value("#ocrDevice"),"cpu")
         p.locator("#resetParamsBtn").tap()
+        self.assertFalse(p.is_checked("#ocrCls"))
+        self.assertEqual(p.input_value("#ocrDevice"),"auto")
         self.assertEqual(p.inner_text("#valFps"),"1.0")
         self.assertTrue(p.locator("#ocrFields").is_visible())
+        p.select_option("#ocrDevice","gpu")
+        p.locator("label.vie-switch[for=ocrCls]").tap()
+        p.keyboard.press("Escape")
+        p.fill("#videoUrlInput", "BV1JE411F741")
+        self.run_job(p)
+        self.assertEqual(self.submitted["ocr_device"],"gpu")
+        self.assertTrue(self.submitted["use_cls"])
         self.assertEqual(p.get_attribute("[data-comment-sort=hot]","aria-pressed"),"true")
         self.assertFalse(self.errors,self.errors)
 

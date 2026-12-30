@@ -115,6 +115,8 @@
         biliCdn: state.biliCdn,
         preset: state.preset,
         params: { ...state.params },
+        ocrDevice: $('ocrDevice').value,
+        useCls: $('ocrCls').checked,
         ocrEnabled: $('ocrToggle') ? $('ocrToggle').checked : true,
         autoCleanup: $('autoCleanupToggle') ? $('autoCleanupToggle').checked : true,
         subtitlePriority: state.subtitlePriority,
@@ -172,6 +174,8 @@
           }
         }
       }
+      if (['auto', 'gpu', 'cpu'].includes(p.ocrDevice)) $('ocrDevice').value = p.ocrDevice;
+      $('ocrCls').checked = p.useCls === true;
       if (typeof p.ocrEnabled === 'boolean' && $('ocrToggle')) {
         $('ocrToggle').checked = p.ocrEnabled;
         if ($('ocrFields')) $('ocrFields').hidden = !p.ocrEnabled;
@@ -910,6 +914,8 @@
       savePreferences();
     });
 
+    $('ocrDevice').addEventListener('change', savePreferences);
+    $('ocrCls').addEventListener('change', savePreferences);
     $('ocrToggle').addEventListener('change', (e) => {
       $('ocrFields').hidden = !e.target.checked;
       updateStatusPills();
@@ -1046,6 +1052,8 @@
       document.querySelectorAll('[data-vlm-mode]').forEach((b) => setChoice(b, b.dataset.vlmMode === 'standard'));
       if ($('ocrToggle')) $('ocrToggle').checked = true;
       if ($('ocrFields')) $('ocrFields').hidden = false;
+      $('ocrDevice').value = 'auto';
+      $('ocrCls').checked = false;
       if ($('autoCleanupToggle')) $('autoCleanupToggle').checked = true;
       if ($('dedupRollingToggle')) $('dedupRollingToggle').checked = true;
       if ($('removeWatermarkToggle')) $('removeWatermarkToggle').checked = true;
@@ -1835,6 +1843,7 @@
         $('progressFill').style.width = data.percent + '%';
         $('progressFill').parentElement.setAttribute('aria-valuenow', String(data.percent));
         appendLogs(data.logs);
+        if (data.ocr_device) $('healthText').textContent = data.ocr_device;
         if (data.status === 'done') {
           finish('', data.result?.timings?.total_sec);
           renderResults(data.result);
@@ -1905,6 +1914,8 @@
         batch_size: state.params.batchSize,
         ocr_enabled: $('ocrToggle').checked,
         ocr_threads: state.params.ocrThreads,
+        ocr_device: $('ocrDevice').value,
+        use_cls: $('ocrCls').checked,
         ocr_max_width: 1280,
         vlm_source: state.vlmSource,
         vlm_enabled: state.vlmSource === 'manual',
@@ -2005,7 +2016,8 @@
           }
         }
         const ytdlpTag = data.ytdlp_available ? 'yt-dlp 就绪' : 'yt-dlp 未装';
-        text.textContent = `OCR: ${data.ocr_backend} · ${ytdlpTag}`;
+        text.textContent = data.ocr_device || data.ocr_backend;
+        pill.title = `${data.ocr_backend} · ${ytdlpTag}`;
       } else {
         throw new Error('服务异常');
       }

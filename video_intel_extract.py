@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-视频内容多模态提取工具（本地优先、省词元原型 0.1.0-alpha.16）
+视频内容多模态提取工具（本地优先、省词元原型 0.1.0-alpha.17）
 管线流程：
 1. 低帧率扫描 + 像素差值/感知哈希去重 + 大跳变区间二分补帧 + 稳定性/清晰度过滤
 2. 本地离线 RapidOCR 提取画面文字，按文本相似度去重
@@ -20,7 +20,8 @@ import re
 import shutil
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait
 from tempfile import NamedTemporaryFile
 from dataclasses import asdict, dataclass, field
 from difflib import SequenceMatcher
@@ -35,7 +36,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-APP_VERSION = "0.1.0-alpha.16"
+APP_VERSION = "0.1.0-alpha.17"
 MODELS_DIR = Path(__file__).resolve().parent / "models"
 
 
@@ -146,6 +147,7 @@ def _emit(
     stage: int,
     percent: int,
     message: str,
+    **details: Any,
 ) -> None:
     if progress_cb is not None:
         progress_cb(
@@ -154,6 +156,7 @@ def _emit(
                 "total_stages": 4,
                 "percent": max(0, min(100, int(percent))),
                 "message": message,
+                **details,
             }
         )
 
@@ -475,7 +478,75 @@ def scan_local_models(models_dir: Path | None = None) -> dict[str, Any]:
     }
 
 
-def _create_rapidocr_engine(ocr_threads: int = 4, models_dir: Path | None = None) -> Any:
+_GPU_SLOT = threading.Lock()
+
+
+def _gpu_provider() -> tuple[str, dict] | None:
+    if OCR_BACKEND != "rapidocr":
+        return None
+    try:
+        import onnxruntime as ort
+
+        available = ort.get_available_providers()
+        if "CUDAExecutionProvider" in available:
+            if hasattr(ort, "preload_dlls"):
+                ort.preload_dlls()
+            return "CUDA", {}
+        if "DmlExecutionProvider" in available:
+            for ep in ort.get_ep_devices():
+                if ep.ep_name == "DmlExecutionProvider" and ep.device.metadata.get("Discrete") == "1":
+                    return "DirectML", {"device_id": ep.ep_options["device_id"]}
+        if "OpenVINOExecutionProvider" in available:
+            from openvino import Core
+
+            core = Core()
+            for name in core.available_devices:
+                if name.startswith("GPU") and "DISCRETE" in str(core.get_property(name, "DEVICE_TYPE")).upper():
+                    return "OpenVINO", {"device_type": name}
+    except Exception:
+        # 驱动、运行库或独显信息不可用时不启动 GPU 会话。
+        return None
+    return None
+
+
+def _cpu_layout(threads: int, frames: int) -> tuple[int, int, str]:
+    budget = min(os.cpu_count() or 1, max(1, threads or 12), 12)
+    workers = min(frames, 4, max(1, budget // 2))
+    intra = budget // workers
+    return workers, intra, f"CPU {workers}×{intra}"
+
+
+def _gpu_engine(provider: tuple[str, dict], threads: int, use_cls: bool):
+    name, options = provider
+    ep = ("Dml" if name == "DirectML" else name) + "ExecutionProvider"
+    explicit = name == "OpenVINO" or options.get("device_id", "0") != "0"
+    engine = _create_rapidocr_engine(min(threads or 3, 3), gpu="" if explicit else name)
+    # RapidOCR 延迟创建会话。只检查已安装的 EP 会把驱动回退误报为 GPU。
+    for part in ("det", "rec", "cls") if use_cls else ("det", "rec"):
+        model = getattr(engine, f"text_{part}") or getattr(engine, f"_load_{part}_model")()
+        session = model.session.session
+        if explicit:
+            session.set_providers([(ep, options), "CPUExecutionProvider"])
+        if session.get_providers()[0] != ep:
+            raise RuntimeError("OCR 会话未启用独显")
+        session.disable_fallback()
+    return engine
+
+
+def default_ocr_device() -> str:
+    if RapidOCR is None:
+        return "未安装"
+    provider = _gpu_provider()
+    if provider:
+        try:
+            _gpu_engine(provider, 4, False)
+            return provider[0] + " GPU"
+        except Exception:
+            pass
+    return _cpu_layout(4, 4)[2]
+
+
+def _create_rapidocr_engine(ocr_threads: int = 4, models_dir: Path | None = None, *, gpu: str = "") -> Any:
     """创建受线程上限约束的 RapidOCR 引擎，优先挂载本地 models/ 中完整的离线 ONNX 包。"""
     threads = int(ocr_threads or 0)
     if threads > 0:
@@ -490,7 +561,11 @@ def _create_rapidocr_engine(ocr_threads: int = 4, models_dir: Path | None = None
     local_cls = str(root / scan["ocr_packs"]["cls"][0]) if (scan.get("ocr_ready") and scan["ocr_packs"]["cls"]) else ""
 
     if OCR_BACKEND == "rapidocr":
-        params: dict[str, Any] = {}
+        params: dict[str, Any] = {"Rec.rec_batch_num": 6}
+        if gpu == "DirectML":
+            params["EngineConfig.onnxruntime.use_dml"] = True
+        elif gpu == "CUDA":
+            params["EngineConfig.onnxruntime.use_cuda"] = True
         if threads > 0:
             params["EngineConfig.onnxruntime.intra_op_num_threads"] = threads
             params["EngineConfig.onnxruntime.inter_op_num_threads"] = 1
@@ -499,14 +574,12 @@ def _create_rapidocr_engine(ocr_threads: int = 4, models_dir: Path | None = None
             params["Rec.model_path"] = local_rec
             if local_cls:
                 params["Cls.model_path"] = local_cls
-        if params:
-            try:
-                return RapidOCR(params=params)
-            except Exception:
-                # 本地包不兼容时安全回退默认内置模型
-                fallback_params = {k: v for k, v in params.items() if not k.endswith(".model_path")}
-                return RapidOCR(params=fallback_params) if fallback_params else RapidOCR()
-        return RapidOCR()
+        try:
+            return RapidOCR(params=params)
+        except Exception:
+            if not local_det or gpu:
+                raise
+            return RapidOCR(params={k: v for k, v in params.items() if not k.endswith(".model_path")})
 
     kwargs: dict[str, Any] = {}
     if threads > 0:
@@ -1331,6 +1404,81 @@ def fetch_soft_subtitles_only(
         shutil.rmtree(dl_dir, ignore_errors=True)
 
 
+def _ocr_frames(items, max_w, static_mask, ocr_threads, ocr_device, use_cls, cancel_event, progress_cb):
+    def prepare(item):
+        _check_cancel(cancel_event)
+        img = load_image_for_ocr(Path(item.frame_path))
+        if static_mask is not None:
+            img = apply_corner_static_mask(img, static_mask)
+        h, w = img.shape[:2]
+        if w > max_w:
+            img = cv2.resize(img, (max_w, max(1, round(h * max_w / w))), interpolation=cv2.INTER_AREA)
+        return img, h
+
+    def infer(source):
+        img, height = source.result()
+        _check_cancel(cancel_event)
+        if not hasattr(local, "engine"):
+            local.engine = (_gpu_engine(provider, ocr_threads, use_cls) if provider
+                            else _create_rapidocr_engine(intra))
+        _check_cancel(cancel_event)
+        raw = local.engine(img, use_cls=use_cls)
+        return raw, height, img.shape[:2]
+
+    provider = None if ocr_device == "cpu" else _gpu_provider()
+    if provider and not _GPU_SLOT.acquire(blocking=False):
+        provider = None
+    pos = 0
+    while pos < len(items):
+        workers, intra, label = _cpu_layout(ocr_threads, len(items) - pos)
+        if provider:
+            workers, label = 1, provider[0] + " GPU"
+        local = threading.local()
+        reader = ThreadPoolExecutor(2)
+        pool = ThreadPoolExecutor(workers)
+        pending = deque()
+        announced = False
+        try:
+            ahead = reader.submit(prepare, items[pos])
+            while pos < len(items):
+                _check_cancel(cancel_event)
+                while ahead is not None and len(pending) < (1 if provider else workers * 2):
+                    pending.append(pool.submit(infer, ahead))
+                    next_pos = pos + len(pending)
+                    ahead = reader.submit(prepare, items[next_pos]) if next_pos < len(items) else None
+                future = pending[0]
+                if cancel_event is not None:
+                    while not future.done():
+                        _check_cancel(cancel_event)
+                        wait([future], timeout=.05)
+                try:
+                    result = future.result()
+                except JobCancelledError:
+                    raise
+                except Exception:
+                    if not provider:
+                        raise
+                    break  # 从出错帧切换 CPU，已汇总的帧不重跑。
+                _check_cancel(cancel_event)
+                if not announced:
+                    _emit(progress_cb, 2, 30 + pos * 28 // len(items),
+                          f"{OCR_BACKEND} · {label} · 倒置检测{'开' if use_cls else '关'}", ocr_device=label)
+                    announced = True
+                pending.popleft()
+                yield result
+                pos += 1
+        finally:
+            reader.shutdown(wait=False, cancel_futures=True)
+            pool.shutdown(wait=False, cancel_futures=True)
+            if provider:
+                # 取消不等待原生推理，GPU 槽位保留到最后一帧退出。
+                if pending:
+                    pending[0].add_done_callback(lambda _: _GPU_SLOT.release())
+                else:
+                    _GPU_SLOT.release()
+        provider = None
+
+
 def run_local_ocr(
     items: list[KeyframeItem],
     text_dedup_ratio: float = 0.88,
@@ -1343,13 +1491,17 @@ def run_local_ocr(
     dedup_rolling_subs: bool = True,
     cancel_event: threading.Event | None = None,
     progress_cb: ProgressCallback | None = None,
+    ocr_device: str = "auto",
+    use_cls: bool = False,
 ) -> list[KeyframeItem]:
     if RapidOCR is None:
         _emit(progress_cb, 2, 55, "未安装 RapidOCR，跳过本地 OCR 步骤。")
         return items
 
     max_w = max(640, int(ocr_max_width or 1280))
-    engine = _create_rapidocr_engine(ocr_threads=ocr_threads)
+    _check_cancel(cancel_event)
+    if not items:
+        return items
     static_mask = (
         compute_corner_static_mask([Path(it.frame_path) for it in items])
         if (corner_pixel_mask and remove_watermarks and len(items) >= 3)
@@ -1361,18 +1513,9 @@ def run_local_ocr(
     last_text = ""
     total = max(len(items), 1)
 
-    for pos, item in enumerate(items, start=1):
-        _check_cancel(cancel_event)
-        img_bgr = load_image_for_ocr(Path(item.frame_path))
-        if static_mask is not None:
-            img_bgr = apply_corner_static_mask(img_bgr, static_mask)
-        # 仅对超宽画面等比缩小（不放大低清帧），控制 OCR 单帧耗时且不损伤字幕可读性
-        h_orig, w_orig = img_bgr.shape[:2]
-        if w_orig > max_w:
-            scale = float(max_w) / float(w_orig)
-            img_bgr = cv2.resize(img_bgr, (max_w, max(1, int(round(h_orig * scale)))), interpolation=cv2.INTER_AREA)
-        h_cur, w_cur = img_bgr.shape[:2]
-        raw_out = engine(img_bgr)
+    frames = _ocr_frames(items, max_w, static_mask, ocr_threads, ocr_device, use_cls, cancel_event, progress_cb)
+    for pos, (raw_out, h_orig, (h_cur, w_cur)) in enumerate(frames, start=1):
+        item = items[pos - 1]
         entries = _parse_ocr_entries(raw_out)
         lines: list[str] = []
         boxes_detail: list[dict[str, Any]] = []
@@ -3316,6 +3459,8 @@ def run_pipeline(
     soft_is_ai: bool | None = None,
     cancel_event: threading.Event | None = None,
     progress_cb: ProgressCallback | None = None,
+    ocr_device: str = "auto",
+    use_cls: bool = False,
 ) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     comments_list = comments or []
@@ -3338,11 +3483,12 @@ def run_pipeline(
     _check_cancel(cancel_event)
     t2 = time.perf_counter()
     if ocr_enabled:
-        thread_label = f"{ocr_threads} 线程" if ocr_threads > 0 else "自动线程"
-        _emit(progress_cb, 2, 28, f"[2/4] 正在运行本地离线 RapidOCR（{OCR_BACKEND} / {thread_label} / 限宽 {ocr_max_width}px）...")
+        _emit(progress_cb, 2, 28, f"[2/4] 正在启动本地 OCR（限宽 {ocr_max_width}px）...")
         kfs = run_local_ocr(
             kfs,
             ocr_threads=ocr_threads,
+            ocr_device=ocr_device,
+            use_cls=use_cls,
             ocr_max_width=ocr_max_width,
             author_name=author_name,
             remove_watermarks=remove_watermarks,
@@ -3532,6 +3678,8 @@ def main() -> None:
     parser.add_argument("--blur", type=float, default=35.0, help="清晰度检测阈值，默认 35")
     parser.add_argument("--batch-size", type=int, default=4, help="视觉拼图每批帧数，默认 4")
     parser.add_argument("--no-ocr", action="store_true", help="关闭离线 OCR（极速纯抽帧＋字幕模式）")
+    parser.add_argument("--ocr-device", choices=("auto", "gpu", "cpu"), default="auto")
+    parser.add_argument("--use-cls", action="store_true", help="检测并校正倒置文字")
     parser.add_argument("--ocr-threads", type=int, default=4, help="RapidOCR ONNX 线程上限，默认 4（0 为自动）")
     parser.add_argument("--ocr-max-width", type=int, default=1280, help="OCR 输入最长边缩放上限，默认 1280")
     parser.add_argument("--vlm-url", type=str, default="", help="可选视觉模型地址，如 http://127.0.0.1:1234/v1")
@@ -3554,6 +3702,8 @@ def main() -> None:
         batch_size=args.batch_size,
         ocr_enabled=not args.no_ocr,
         ocr_threads=args.ocr_threads,
+        ocr_device=args.ocr_device,
+        use_cls=args.use_cls,
         ocr_max_width=args.ocr_max_width,
         vlm_url=args.vlm_url,
         vlm_key=args.vlm_key,

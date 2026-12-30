@@ -6,7 +6,7 @@
 
 **本地优先、极度省词元的视频多模态省流工作台 —— 把长视频压成图文时间轴与精华热评**
 
-[![Version](https://img.shields.io/badge/Version-0.1.0--alpha.16-6366f1?style=flat-square)](#快速开始)
+[![Version](https://img.shields.io/badge/Version-0.1.0--alpha.17-6366f1?style=flat-square)](#快速开始)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-38bdf8?style=flat-square)](#快速开始)
 [![Mode](https://img.shields.io/badge/Local--First-Zero%20Telemetry-10b981?style=flat-square)](#隐私与安全)
 [![Suite](https://img.shields.io/badge/HaGemini%20Suite-HaTLDW-818cf8?style=flat-square)](#致谢与免责声明)
@@ -77,6 +77,24 @@ python server.py --host 127.0.0.1 --port 51621
 > 命令行也可直接运行 `video_intel_extract.py` 批量处理本地视频与外挂字幕。
 
 ---
+
+### 离线 OCR 加速
+
+默认安装使用 CPU。设置中心 → 视频提取 → 离线 OCR 可选自动、优先 GPU 或仅 CPU。自动和优先 GPU 都会尝试已安装的独显后端，初始化或推理失败时从当前帧切回 CPU。GPU 每次处理一个任务，其他任务使用 CPU。线程上限 12 时，长视频的 CPU 模式使用 4 个独立实例，每个 3 线程。顶栏显示设备，任务日志记录实际配置。`/api/health` 的 `ocr_device` 空闲时表示启动时核验的默认设备，识别期间显示活动任务的后端。
+
+文字倒置检测默认关闭。需要识别旋转 180° 的文字或复现旧版行为时开启。识别批量保留 6，密集帧测试中 16 和 32 更慢且改变了部分文本。命令行对应 `--ocr-device auto|gpu|cpu` 和 `--use-cls`。
+
+Windows 可在**新的独立虚拟环境**按上方步骤装好基础依赖，再执行以下命令。每个环境只保留一种 ONNX Runtime。切换前停止使用该环境的进程。
+
+```powershell
+python -m pip uninstall -y onnxruntime
+python -m pip install -r requirements-gpu.txt
+python -m pip check
+```
+
+- [DirectML](https://onnxruntime.ai/docs/execution-providers/DirectML-ExecutionProvider.html) 使用上面的命令。若系统未提供独显标志，将使用 CPU。
+- [NVIDIA CUDA](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html) 请先核对显卡驱动及 CUDA、cuDNN 版本，将第二行换成 `python -m pip install "onnxruntime-gpu[cuda,cudnn]"`。
+- 已装 [OpenVINO EP](https://onnxruntime.ai/docs/execution-providers/OpenVINO-ExecutionProvider.html) 和 OpenVINO Python 运行库时，只选可确认的 Intel 独显，跳过 NPU。恢复 CPU 可在新环境安装 `requirements.txt`。
 
 ## 配置与模型池
 

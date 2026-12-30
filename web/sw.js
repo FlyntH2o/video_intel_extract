@@ -1,4 +1,4 @@
-const cacheName = 'vie-shell-alpha16-v1';
+const cacheName = 'vie-shell-alpha17-v1';
 const shell = ['/', '/app.js', '/app.css', '/manifest.webmanifest', '/icon-192.png', '/icon-512.png'];
 self.addEventListener('install', event => {
   event.waitUntil(caches.open(cacheName).then(cache => cache.addAll(shell)));
