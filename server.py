@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-视频内容多模态提取工具本地 Web 服务（0.1.0-alpha.15）
+视频内容多模态提取工具本地 Web 服务（0.1.0-alpha.16）
 - 仅使用 Python 标准库（ThreadingHTTPServer），严格绑定 127.0.0.1
 - 支持链接直扒（yt-dlp＋B 站多 CDN＋多级树状热评）与本地视频/字幕上传双模式
 - 预留 POST /api/ingest/bilibili 接收队列，并支持 POST /api/ingest/bilibili/run 一键触发提取
@@ -269,7 +269,7 @@ def _run_job(job_id: str, params: dict[str, Any]) -> None:
                 "raw_subtitles": res.get("raw_subtitles") or [],
                 "polished_subtitles": res.get("polished_subtitles") or [],
                 "primary_subtitle_source": res.get("primary_subtitle_source") or "暂无字幕",
-                "sub_band": res.get("sub_band") or [0.74, 0.98],
+                "sub_band": res.get("sub_band") or [0.82, 0.98],
                 "comments": res.get("comments") or [],
                 "comments_count": res.get("comments_count", 0),
                 "comment_note": comment_note if video_url else "",
@@ -967,7 +967,7 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
                     ]
                 hard_list = list(tdata.get("hard_subtitles") or [])
                 polished_list = list(tdata.get("polished_subtitles") or [])
-                sb_raw = tdata.get("sub_band") or [0.74, 0.98]
+                sb_raw = tdata.get("sub_band") or [0.82, 0.98]
                 sub_band = (float(sb_raw[0]), float(sb_raw[1]))
                 primary_source = str(tdata.get("primary_subtitle_source") or "")
                 note = ""
@@ -1164,7 +1164,7 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
                     SubtitleItem(float(s.get("start_sec", 0.0)), float(s.get("end_sec", 0.0)), str(s.get("text") or ""))
                     for s in soft_list
                 ]
-                sb_raw = tdata.get("sub_band") or [0.74, 0.98]
+                sb_raw = tdata.get("sub_band") or [0.82, 0.98]
                 _md_p, _js_p, md_text = merge_timeline_markdown(
                     Path(str(tdata.get("video") or "video.mp4")),
                     kfs_objs,

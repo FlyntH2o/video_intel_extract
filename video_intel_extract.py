@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-视频内容多模态提取工具（本地优先、省词元原型 0.1.0-alpha.15）
+视频内容多模态提取工具（本地优先、省词元原型 0.1.0-alpha.16）
 管线流程：
 1. 低帧率扫描 + 像素差值/感知哈希去重 + 大跳变区间二分补帧 + 稳定性/清晰度过滤
 2. 本地离线 RapidOCR 提取画面文字，按文本相似度去重
@@ -35,7 +35,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-APP_VERSION = "0.1.0-alpha.15"
+APP_VERSION = "0.1.0-alpha.16"
 MODELS_DIR = Path(__file__).resolve().parent / "models"
 
 
@@ -213,6 +213,30 @@ def read_frame_at(cap: cv2.VideoCapture, frame_idx: int) -> np.ndarray | None:
     return frame if ok else None
 
 
+def _resolve_frame_ts_sec(
+    cap: cv2.VideoCapture,
+    frame_idx: int,
+    fps: float,
+    prev_ts_sec: float | None = None,
+) -> float:
+    """优先使用视频容器真实毫秒时间戳（规避 VFR 长片漂移），异常时安全回退 frame_idx / fps。"""
+    fallback = frame_idx / fps if fps > 0 else 0.0
+    try:
+        pos_ms = float(cap.get(cv2.CAP_PROP_POS_MSEC))
+    except Exception:
+        return fallback
+    if not math.isfinite(pos_ms) or pos_ms < 0:
+        return fallback
+    ts = pos_ms / 1000.0
+    if frame_idx == 0:
+        return ts if ts <= 1.0 else fallback
+    if ts <= 0:
+        return fallback
+    if prev_ts_sec is not None and ts < prev_ts_sec - 1e-3:
+        return fallback
+    return ts
+
+
 def extract_keyframes(
     video_path: Path,
     out_dir: Path,
@@ -242,10 +266,11 @@ def extract_keyframes(
         candidate_indices.append(total_frames - 1)
     target_set = set(candidate_indices)
 
-    kept_raw: list[tuple[int, float, float, np.ndarray]] = []
+    kept_raw: list[tuple[int, float, float, np.ndarray, float]] = []
     prev_small: np.ndarray | None = None
     prev_hash: np.ndarray | None = None
     prev_idx = -1
+    last_ts_sec: float | None = None
 
     def to_small_gray(bgr: np.ndarray) -> np.ndarray:
         gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
@@ -263,14 +288,17 @@ def extract_keyframes(
         idx_b: int,
         frame_b: np.ndarray,
         depth: int = 0,
+        ts_b: float | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
-        nonlocal prev_small, prev_hash, prev_idx
+        nonlocal prev_small, prev_hash, prev_idx, last_ts_sec
         small_b = to_small_gray(frame_b)
         hash_b = compute_dhash(small_b)
+        frame_ts_b = ts_b if ts_b is not None else (idx_b / fps)
 
         if small_a is None:
             blur_b = laplacian_blur_score(cv2.cvtColor(frame_b, cv2.COLOR_BGR2GRAY))
-            kept_raw.append((idx_b, 1.0, blur_b, frame_b))
+            kept_raw.append((idx_b, 1.0, blur_b, frame_b, frame_ts_b))
+            last_ts_sec = frame_ts_b
             return small_b, hash_b
 
         diff = fast_diff(small_a, small_b)
@@ -284,7 +312,8 @@ def extract_keyframes(
             mid_idx = (idx_a + idx_b) // 2
             mid_frame = read_frame_at(cap, mid_idx)
             if mid_frame is not None:
-                prev_small, prev_hash = inspect_and_add(idx_a, small_a, mid_idx, mid_frame, depth + 1)
+                mid_ts = _resolve_frame_ts_sec(cap, mid_idx, fps, last_ts_sec)
+                prev_small, prev_hash = inspect_and_add(idx_a, small_a, mid_idx, mid_frame, depth + 1, mid_ts)
                 prev_idx = mid_idx
                 small_a = prev_small
                 diff = fast_diff(small_a, small_b)
@@ -292,19 +321,21 @@ def extract_keyframes(
 
         if diff >= diff_threshold or h_dist >= dhash_threshold:
             blur_b = laplacian_blur_score(cv2.cvtColor(frame_b, cv2.COLOR_BGR2GRAY))
-            best_frame, best_idx, best_blur = frame_b, idx_b, blur_b
+            best_frame, best_idx, best_blur, best_ts = frame_b, idx_b, blur_b, frame_ts_b
             if blur_b < min_blur and idx_b + 2 < total_frames:
                 probe = read_frame_at(cap, idx_b + 2)
                 if probe is not None:
+                    probe_ts = _resolve_frame_ts_sec(cap, idx_b + 2, fps, last_ts_sec)
                     probe_gray = cv2.cvtColor(probe, cv2.COLOR_BGR2GRAY)
                     probe_blur = laplacian_blur_score(probe_gray)
                     if probe_blur > best_blur:
-                        best_frame, best_idx, best_blur = probe, idx_b + 2, probe_blur
+                        best_frame, best_idx, best_blur, best_ts = probe, idx_b + 2, probe_blur, probe_ts
                         small_b = cv2.resize(probe_gray, (160, 90), interpolation=cv2.INTER_AREA)
                         hash_b = compute_dhash(small_b)
 
             if not kept_raw or (best_idx - kept_raw[-1][0]) >= int(fps * min_gap_sec):
-                kept_raw.append((best_idx, diff, best_blur, best_frame))
+                kept_raw.append((best_idx, diff, best_blur, best_frame, best_ts))
+                last_ts_sec = best_ts
                 return small_b, hash_b
 
         return small_a, (prev_hash if prev_hash is not None else hash_b)
@@ -322,7 +353,8 @@ def extract_keyframes(
             ok, frame = cap.retrieve()
             if ok and frame is not None:
                 sampled_pos += 1
-                prev_small, prev_hash = inspect_and_add(prev_idx, prev_small, cur_idx, frame, 0)
+                cur_ts = _resolve_frame_ts_sec(cap, cur_idx, fps, last_ts_sec)
+                prev_small, prev_hash = inspect_and_add(prev_idx, prev_small, cur_idx, frame, 0, cur_ts)
                 prev_idx = cur_idx
                 # 二分补检或顺延清晰度探测可能移动了 cap 内部位置，恢复到 cur_idx + 1。
                 pos_now = int(cap.get(cv2.CAP_PROP_POS_FRAMES) or 0)
@@ -336,8 +368,8 @@ def extract_keyframes(
     cap.release()
 
     items: list[KeyframeItem] = []
-    for n, (f_idx, diff, blur, bgr) in enumerate(kept_raw, start=1):
-        ts_sec = f_idx / fps
+    for n, (f_idx, diff, blur, bgr, raw_ts) in enumerate(kept_raw, start=1):
+        ts_sec = raw_ts if math.isfinite(raw_ts) and raw_ts >= 0 else (f_idx / fps)
         ts_str = fmt_ts(ts_sec)
         safe_ts = ts_str.replace(":", "-")
         img_path = frames_dir / f"kf_{n:04d}_{safe_ts}.jpg"
@@ -858,7 +890,7 @@ def _clean_screen(text: str) -> str:
 
 def split_ocr_subtitle_and_screen(
     frames: list[Any],
-    sub_band: tuple[float, float] = (0.74, 0.98),
+    sub_band: tuple[float, float] = (0.82, 0.98),
     author_name: str = "",
     remove_watermarks: bool = True,
     dedup_rolling_subs: bool = True,
@@ -951,8 +983,8 @@ def split_ocr_subtitle_and_screen(
                        and 0.30 <= xc <= 0.70 and x1 - x0 >= 0.08
                        and len(re.findall(r"[一-龥]", txt)) >= 2)
             in_sub_band = y_lo <= yc <= y_hi
-            if low_res and (y_lo, y_hi) == (0.74, 0.98):
-                in_sub_band = 0.71 <= yc <= 0.985
+            if low_res and (y_lo, y_hi) == (0.82, 0.98):
+                in_sub_band = 0.79 <= yc <= 0.985
             is_horizontal = abs(angle_deg) <= 12.0
             is_centered = (0.22 <= xc <= 0.78) or (x0 <= 0.45 and x1 >= 0.55)
             good_conf = score >= (0.65 if low_res else 0.72)
@@ -1304,7 +1336,7 @@ def run_local_ocr(
     text_dedup_ratio: float = 0.88,
     ocr_threads: int = 4,
     ocr_max_width: int = 1280,
-    sub_band: tuple[float, float] = (0.74, 0.98),
+    sub_band: tuple[float, float] = (0.82, 0.98),
     author_name: str = "",
     remove_watermarks: bool = True,
     corner_pixel_mask: bool = True,
@@ -3022,7 +3054,7 @@ def merge_timeline_markdown(
     hard_subtitles: list[dict[str, Any]] | None = None,
     polished_subtitles: list[dict[str, Any]] | None = None,
     subtitle_source_label: str = "",
-    sub_band: tuple[float, float] = (0.74, 0.98),
+    sub_band: tuple[float, float] = (0.82, 0.98),
     author_name: str = "",
     soft_is_ai: bool = False,
     subtitle_priority: str = "hard_first",
@@ -3393,7 +3425,7 @@ def run_pipeline(
     if ocr_enabled:
         hard_subs = split_ocr_subtitle_and_screen(
             kfs,
-            sub_band=(0.74, 0.98),
+            sub_band=(0.82, 0.98),
             author_name=author_name,
             remove_watermarks=remove_watermarks,
             dedup_rolling_subs=dedup_rolling_subs,
@@ -3429,7 +3461,7 @@ def run_pipeline(
         comments=comments_list,
         hard_subtitles=hard_subs,
         subtitle_source_label=primary_source,
-        sub_band=(0.74, 0.98),
+        sub_band=(0.82, 0.98),
         author_name=author_name,
         soft_is_ai=detected_soft_ai,
         subtitle_priority=subtitle_priority,
@@ -3475,7 +3507,7 @@ def run_pipeline(
         "raw_subtitles": primary_subs,
         "polished_subtitles": [],
         "primary_subtitle_source": primary_source,
-        "sub_band": [0.74, 0.98],
+        "sub_band": [0.82, 0.98],
         "comments_count": len(comments_list),
         "comments": [asdict(c) for c in comments_list],
         "timings": {

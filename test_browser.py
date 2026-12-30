@@ -70,7 +70,7 @@ class BrowserReview(unittest.TestCase):
         if path in ("", "app.js", "app.css"):
             route.fulfill(path=WEB / (path or "index.html"))
         elif path == "api/health":
-            route.fulfill(json={"ok": True, "version": "0.1.0-alpha.15", "ytdlp_available": True, "ocr_backend": "rapidocr"})
+            route.fulfill(json={"ok": True, "version": "0.1.0-alpha.16", "ytdlp_available": True, "ocr_backend": "rapidocr"})
         elif path == "api/pool":
             route.fulfill(json={"ok": True, "nodes": [], "available_count": 1, "vision_available_count": 1})
         elif path == "api/extract":
@@ -190,7 +190,7 @@ class BrowserReview(unittest.TestCase):
                             self.capture(p,key+"-review")
                             self.touch(p)
                         else:
-                            for btn in ["#runBtn","#pillOcr","[data-tab=comments]","#toggleLogsBtn","#nextFrame","#reextractSubBtn","#copyMdBtn"]:
+                            for btn in ["#runBtn","#pillOcr","[data-tab=comments]","#toggleLogsBtn","#nextFrame","#subMoreBtn","#copyMdBtn"]:
                                 self.press(p,btn)
                             self.press(p,"#prevFrame",True)
                             p.locator("#openSettingsBtn").click()
@@ -308,18 +308,22 @@ class BrowserReview(unittest.TestCase):
     def test_priority_and_frame_text(self):
         p=self.start(1280,800)
         self.data["primary_subtitle_source"]="画面硬字幕优先（AI 软字幕补漏）"
+        self.data["polished_subtitles"]=[]
         for row in self.data["soft_subtitles"]:
             row["source"]="soft_ai"
         for f in self.data["keyframes"]:
             f.update(screen_text="t | 图例 | 1",subtitle_text="有效字幕")
         self.run_job(p)
         self.assertEqual(p.get_attribute("[data-sub-source=hard]","aria-pressed"),"true")
-        p.locator("#frameInfo summary").click()
-        text=p.inner_text("#frameDeck")
-        self.assertEqual(text.count("画面文字"),1)
-        self.assertIn("画面字幕 · 有效字幕",text)
-        self.assertEqual(p.inner_text("#frameScreenText"),"画面文字 · 图例")
-        self.assertIn("帧详情",p.inner_text("#ocrSummary"))
+        self.assertTrue(p.locator("#subVersionCtrl").is_hidden())
+        summary_text=p.inner_text("#frameNoteCard")
+        self.assertEqual(summary_text.count("画面文字"),1)
+        self.assertNotIn("有效字幕",summary_text)
+        self.assertIn("图例",p.inner_text("#frameScreenList"))
+        p.locator("[data-frame-note-tab=meta]").click()
+        meta_text=p.inner_text("#frameMetadata")
+        self.assertIn("变化度",meta_text)
+        self.assertIn("有效字幕",meta_text)
 
     def test_cookie_json_paste(self):
         p=self.start(1280,800)
@@ -365,31 +369,43 @@ class BrowserReview(unittest.TestCase):
             p.locator('[data-cue="43"]').click()
             self.assertEqual(rail.get_attribute("aria-valuenow"),"15")
             self.assertEqual(p.get_attribute("[aria-current=true]","data-cue"),"43")
+            # floorFrameIndex: cue 3 is at 6.0s; frames are at 0.5s (#1) and 6.5s (#2) -> floors to #1
             p.locator('[data-cue="3"]').click()
+            self.assertEqual(rail.get_attribute("aria-valuenow"),"1")
+            self.assertTrue(p.get_attribute("#frameImage","src").endswith("/0.png"))
+            # cue 4 is at 8.0s -> floors to #2 (6.5s)
+            p.locator('[data-cue="4"]').click()
             self.assertEqual(rail.get_attribute("aria-valuenow"),"2")
             self.assertTrue(p.get_attribute("#frameImage","src").endswith("/1.png"))
             p.keyboard.press("ArrowRight")
             self.assertEqual(rail.get_attribute("aria-valuenow"),"3")
             p.keyboard.press("ArrowLeft")
             self.assertEqual(rail.get_attribute("aria-valuenow"),"2")
-            p.locator("#frameInfo summary").click()
             self.assertIn("蓝色柱状图",p.inner_text("#frameDescription"))
-            p.locator("#frameInfo summary").click()
+            p.locator("[data-frame-note-tab=meta]").click()
+            self.assertTrue(p.locator("#frameNoteMeta").is_visible())
+            p.locator("[data-frame-note-tab=summary]").click()
             p.locator("[data-sub-view=paragraph]").click()
             p.locator('[data-cue="15"]').click()
-            self.assertEqual(rail.get_attribute("aria-valuenow"),"6")
+            # cue 15 is at 30.0s; frames at 24.5s (#5) and 30.5s (#6) -> floors to #5
+            self.assertEqual(rail.get_attribute("aria-valuenow"),"5")
             p.locator("[data-sub-source=hard]").click()
             self.assertIn("画面字幕",p.inner_text("#subtitlesBox"))
+            self.assertTrue(p.locator("#subVersionCtrl").is_visible())
             p.locator("[data-sub-version=polished]").click()
             self.assertIn("整理后的字幕",p.inner_text("#subtitlesBox"))
+            p.locator("#subMoreBtn").click()
+            self.assertTrue(p.locator("#subMoreMenu").is_visible())
             self.assertTrue(p.locator("#downloadSubSrtBtn").get_attribute("href").endswith(".srt"))
             p.locator("#reextractSubBtn").click()
             self.assertTrue(p.locator("#reextractSubPanel").is_visible())
+            self.assertTrue(p.locator("#subMoreMenu").is_hidden())
+            p.locator("#subMoreBtn").click()
             p.locator("#polishSubBtn").click()
             self.assertTrue(p.locator("#polishSubPanel").is_visible())
             p.locator("#videoUrlInput").focus()
             p.keyboard.press("ArrowRight")
-            self.assertEqual(rail.get_attribute("aria-valuenow"),"6")
+            self.assertEqual(rail.get_attribute("aria-valuenow"),"5")
             self.assertFalse(self.errors, self.errors)
             p.context.close()
 

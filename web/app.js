@@ -755,6 +755,7 @@
       if (e.key === 'Escape') {
         if (!tip.hidden) hideTip();
         closeQuickPopover();
+        closeSubMoreMenu();
         closeSettingsModal();
       }
     });
@@ -1242,6 +1243,56 @@
       pad(Math.floor(n / 60) % 60) + ':' + pad(n % 60);
   }
 
+  function floorFrameIndex(times, targetSec) {
+    if (!times || !times.length) return -1;
+    const t = Number(targetSec) || 0;
+    if (t < times[0]) return 0;
+    let lo = 0, hi = times.length - 1, ans = 0;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      if (times[mid] <= t) {
+        ans = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    return ans;
+  }
+
+  function closeSubMoreMenu() {
+    const menu = $('subMoreMenu');
+    const btn = $('subMoreBtn');
+    if (menu) menu.hidden = true;
+    if (btn) btn.setAttribute('aria-expanded', 'false');
+  }
+
+  function switchFrameNoteTab(tabName) {
+    const next = tabName === 'meta' ? 'meta' : 'summary';
+    document.querySelectorAll('[data-frame-note-tab]').forEach((b) => {
+      setChoice(b, b.dataset.frameNoteTab === next);
+    });
+    if ($('frameNoteSummary')) $('frameNoteSummary').hidden = next !== 'summary';
+    if ($('frameNoteMeta')) $('frameNoteMeta').hidden = next !== 'meta';
+  }
+
+  function updateFrameNoteExpandState() {
+    const content = $('frameNoteContent');
+    const btn = $('frameNoteExpandBtn');
+    if (!content || !btn) return;
+    const expanded = content.classList.contains('is-expanded');
+    if (expanded) {
+      btn.hidden = false;
+      btn.textContent = '收起';
+      btn.setAttribute('aria-expanded', 'true');
+      return;
+    }
+    const overflow = content.scrollHeight > content.clientHeight + 4;
+    btn.hidden = !overflow;
+    btn.textContent = '展开全部';
+    btn.setAttribute('aria-expanded', 'false');
+  }
+
   function nearestIndex(times, time, intervals) {
     if (!times.length) return -1;
     let lo = 0, hi = times.length;
@@ -1308,25 +1359,61 @@
       // 拆分结果为空时不能回退至含水印和碎片的原始 OCR。
       const subtitle = (frame.subtitle_text || '').trim();
       const raw = frame.screen_text ?? (subtitle ? '' : frame.ocr_text || '');
-      const screen = raw.split(/[|\n]/u).map(t => t.trim())
-        .filter(t => t && t !== subtitle && !/^[a-z0-9\p{P}\p{S}]$/iu.test(t)).join(' · ');
+      const screenItems = raw.split(/[|\n]/u).map(t => t.trim())
+        .filter(t => t && t !== subtitle && !/^[a-z0-9\p{P}\p{S}]$/iu.test(t));
       const desc = (frame.visual_desc || '').trim();
-      for (const [id, label, value] of [
-        ['frameDescription', '视觉描述', desc],
-        ['frameSubtitle', '画面字幕', subtitle],
-        ['frameScreenText', '画面文字', screen],
-      ]) {
-        const row = $(id);
-        row.hidden = !value;
-        row.textContent = value ? label + ' · ' + value : '';
-        row.scrollTop = 0;
+
+      const visualBlock = $('frameVisualBlock');
+      const descEl = $('frameDescription');
+      if (visualBlock && descEl) {
+        visualBlock.hidden = !desc;
+        descEl.textContent = desc;
       }
-      $('ocrSummary').textContent = '帧详情 · 变化 ' + Number(frame.diff_score || 0).toFixed(2)
-        + ' · 清晰度 ' + Number(frame.blur_score || 0).toFixed(1) + ' · OCR ' + (frame.ocr_boxes || 0) + ' 段';
-      $('frameMetadata').textContent = '命中帧 #' + (frame.index ?? i + 1)
-        + ' · 时间 ' + Number(frame.timestamp_sec).toFixed(2) + ' 秒'
-        + ' · ' + (desc ? '已识图' : '无视觉描述');
-      $('frameMetadata').scrollTop = 0;
+
+      const screenBlock = $('frameScreenBlock');
+      const screenList = $('frameScreenList');
+      if (screenBlock && screenList) {
+        screenBlock.hidden = !screenItems.length;
+        const frag = document.createDocumentFragment();
+        for (const line of screenItems) {
+          const li = document.createElement('li');
+          li.textContent = line;
+          frag.append(li);
+        }
+        screenList.replaceChildren(frag);
+      }
+
+      const noteEmpty = $('frameNoteEmpty');
+      if (noteEmpty) noteEmpty.hidden = Boolean(desc || screenItems.length);
+
+      const content = $('frameNoteContent');
+      if (content) {
+        content.classList.remove('is-expanded');
+        content.scrollTop = 0;
+      }
+      requestAnimationFrame(updateFrameNoteExpandState);
+
+      const metaRows = [
+        ['帧序号', '#' + (frame.index ?? i + 1)],
+        ['时间戳', Number(frame.timestamp_sec).toFixed(2) + ' 秒'],
+        ['变化度', Number(frame.diff_score || 0).toFixed(2)],
+        ['清晰度', Number(frame.blur_score || 0).toFixed(1)],
+        ['OCR 段数', (frame.ocr_boxes || 0) + ' 段'],
+        ['识图状态', desc ? '已识图' : '无视觉描述'],
+      ];
+      if (subtitle) metaRows.push(['原始硬字幕', subtitle]);
+      const metaEl = $('frameMetadata');
+      if (metaEl) {
+        const mFrag = document.createDocumentFragment();
+        for (const [k, v] of metaRows) {
+          const dt = document.createElement('dt');
+          dt.textContent = k;
+          const dd = document.createElement('dd');
+          dd.textContent = v;
+          mFrag.append(dt, dd);
+        }
+        metaEl.replaceChildren(mFrag);
+      }
     }
     highlightCaption(caption ?? nearestCaptionWithin(starts, times[i], captions, 4.0), caption === null);
   }
@@ -1346,7 +1433,7 @@
     if (!frames.length) {
       $('frameImage').removeAttribute('src');
       $('frameImage').hidden = true;
-      $('frameInfo').open = false;
+      switchFrameNoteTab('summary');
       $('framesEmpty').textContent = '未命中画面帧，可调低抽帧阈值后重试。';
       return;
     }
@@ -1376,6 +1463,17 @@
     for (const b of document.querySelectorAll('[data-sub-view],[data-sub-source],[data-sub-version]')) {
       b.setAttribute('aria-pressed',String(b.classList.contains('is-active')));
     }
+    const polished = Array.isArray(state.currentResult?.polished_subtitles)
+      ? state.currentResult.polished_subtitles
+      : [];
+    const hasPolished = polished.length > 0;
+    const versionCtrl = $('subVersionCtrl');
+    if (versionCtrl) versionCtrl.hidden = !hasPolished;
+    if (!hasPolished && state.subVersion === 'polished') {
+      state.subVersion = 'raw';
+      document.querySelectorAll('[data-sub-version]').forEach((b) => setChoice(b, b.dataset.subVersion === 'raw'));
+    }
+
     const list = getActiveSubtitles().slice().sort((a,b) => a.start_sec - b.start_sec);
     const box = $('subtitlesBox');
     review.active = null;
@@ -1393,10 +1491,14 @@
       const row = document.createElement(para ? 'span' : 'button');
       row.className = 'vie-sub-line';
       row.dataset.cue = String(i);
+      const matched = floorFrameIndex(review.times, review.starts[i]);
+      const frameHint = matched >= 0
+        ? `定位到 #${matched + 1} · ${clockLabel(review.times[matched])}`
+        : clockLabel(review.starts[i]);
+      row.title = frameHint;
       if (para) {
         row.tabIndex = 0;
         row.setAttribute('role','button');
-        row.title = clockLabel(review.starts[i]);
       } else {
         row.type = 'button';
         const ts = document.createElement('span');
@@ -1457,7 +1559,7 @@
       const row = e.target.closest('[data-cue]');
       if (!row) return;
       const i = Number(row.dataset.cue);
-      if (review.frames.length) showFrame(nearestIndex(review.times, review.starts[i]), i);
+      if (review.frames.length) showFrame(floorFrameIndex(review.times, review.starts[i]), i);
       else highlightCaption(i, false);
     });
     box.addEventListener('keydown', e => {
@@ -1939,7 +2041,7 @@
         mode,
         cookies_file: $('cookiesFileInput').value.trim(),
         browser_cookies: $('cookieToggle').checked ? state.browser : 'none',
-        sub_y_min: Number($('subYMinInput').value || 74) / 100,
+        sub_y_min: Number($('subYMinInput').value || 82) / 100,
         sub_y_max: Number($('subYMaxInput').value || 98) / 100,
         source: state.subSource,
         use_ai_polish: $('useAiPolishToggle').checked,
@@ -2339,11 +2441,42 @@
         renderSubtitles();
       });
     });
+    document.querySelectorAll('[data-frame-note-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => switchFrameNoteTab(btn.dataset.frameNoteTab));
+    });
+    $('frameNoteExpandBtn')?.addEventListener('click', () => {
+      const content = $('frameNoteContent');
+      if (!content) return;
+      content.classList.toggle('is-expanded');
+      updateFrameNoteExpandState();
+    });
+
+    $('subMoreBtn')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const menu = $('subMoreMenu');
+      const btn = $('subMoreBtn');
+      if (!menu || !btn) return;
+      const willOpen = menu.hidden;
+      menu.hidden = !willOpen;
+      btn.setAttribute('aria-expanded', String(willOpen));
+    });
+    document.addEventListener('click', (e) => {
+      const menu = $('subMoreMenu');
+      const wrap = document.querySelector('.vie-sub-more-wrap');
+      if (menu && !menu.hidden && wrap && !wrap.contains(e.target)) {
+        closeSubMoreMenu();
+      }
+    });
+    $('downloadSubTxtBtn')?.addEventListener('click', () => closeSubMoreMenu());
+    $('downloadSubSrtBtn')?.addEventListener('click', () => closeSubMoreMenu());
+
     $('reextractSubBtn').addEventListener('click', () => {
+      closeSubMoreMenu();
       $('reextractSubPanel').hidden = !$('reextractSubPanel').hidden;
       $('polishSubPanel').hidden = true;
     });
     $('polishSubBtn').addEventListener('click', () => {
+      closeSubMoreMenu();
       $('polishSubPanel').hidden = !$('polishSubPanel').hidden;
       $('reextractSubPanel').hidden = true;
     });

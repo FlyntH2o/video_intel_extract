@@ -54,7 +54,7 @@ class Preview(unittest.TestCase):
                 self.assertIn("manifest+json", headers["Content-Type"])
                 self.assertEqual(json.loads(data)["share_target"]["method"],"GET")
             if path.endswith("health"):
-                self.assertEqual(json.loads(data)["version"], "0.1.0-alpha.15")
+                self.assertEqual(json.loads(data)["version"], "0.1.0-alpha.16")
         self.assertEqual(self.request("/server.py")[0], 404)
 
     def test_remote(self):
@@ -191,12 +191,37 @@ class Preview(unittest.TestCase):
                     video.describe_with_vlm(frames,pool_client=client,cancel_event=event)
 
     def test_ocr_low_resolution(self):
-        b=dict(source_height=480, x_min=.35,x_max=.65,y_min=.70,y_max=.75,score=.67)
+        b=dict(source_height=480, x_min=.35,x_max=.65,y_min=.78,y_max=.83,score=.67)
         f=dict(ocr_boxes_detail=[dict(b,text=t) for t in ["t","1","—","I","这是画面字幕","山"]])
         self.assertTrue(video.split_ocr_subtitle_and_screen([f]))
         self.assertEqual(f["subtitle_text"],"这是画面字幕")
         self.assertEqual(f["screen_text"],"山")
         self.assertEqual(video._clean_screen("t | R2 | A股 | 1 | —"),"R2 | A股")
+
+    def test_sub_band_tightened_and_pos_msec(self):
+        # yc=0.76 (between 0.74 and 0.82) must stay in screen_text under default (0.82, 0.98)
+        f_slide=dict(ocr_boxes_detail=[
+            dict(source_height=1080,x_min=.25,x_max=.75,y_min=.74,y_max=.78,score=.95,text="幻灯片底部正文"),
+            dict(source_height=1080,x_min=.30,x_max=.70,y_min=.86,y_max=.92,score=.95,text="真正的底部硬字幕"),
+        ])
+        self.assertTrue(video.split_ocr_subtitle_and_screen([f_slide]))
+        self.assertEqual(f_slide["subtitle_text"],"真正的底部硬字幕")
+        self.assertIn("幻灯片底部正文",f_slide["screen_text"])
+
+        class FakeCap:
+            def __init__(self, ms):
+                self._ms = ms
+            def get(self, prop):
+                return self._ms
+        self.assertAlmostEqual(video._resolve_frame_ts_sec(FakeCap(12345.0), 30, 25.0, 10.0), 12.345)
+        # Non-monotonic timestamp falls back to frame_idx / fps
+        self.assertAlmostEqual(video._resolve_frame_ts_sec(FakeCap(5000.0), 300, 25.0, 10.0), 12.0)
+        # Invalid/zero non-first frame falls back
+        self.assertAlmostEqual(video._resolve_frame_ts_sec(FakeCap(0.0), 50, 25.0, 1.0), 2.0)
+        self.assertAlmostEqual(video._resolve_frame_ts_sec(FakeCap(float("nan")), 50, 25.0, 1.0), 2.0)
+        # First frame with reasonable near-zero msec accepted, huge junk rejected
+        self.assertAlmostEqual(video._resolve_frame_ts_sec(FakeCap(40.0), 0, 25.0, None), 0.04)
+        self.assertAlmostEqual(video._resolve_frame_ts_sec(FakeCap(5000.0), 0, 25.0, None), 0.0)
 
     def test_cooldown(self):
         cd=pool._cooldown_duration_for_status

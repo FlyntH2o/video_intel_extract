@@ -1215,95 +1215,285 @@ html[data-page-scheme="dark"] .vie-review { --marker:rgb(var(--vie-glow-rim-rgb)
 #frameSegments.is-packed > span:nth-child(5n+1) {background:var(--marker);}
 #frameSegments.is-dense > span:nth-child(5n+1) {height:72%;}
 #frameSegments.is-dense > span.is-selected {height:100%;}
-#frameDescription {font-size:13px;line-height:1.55;padding:7px 4px 0;max-height:6.8em;overflow:auto;overflow-wrap:anywhere;white-space:pre-wrap;}
-#frameSubtitle, #frameScreenText {font-size:12.5px;line-height:1.5;padding:6px 8px;margin-top:4px;border-radius:8px;background:var(--vie-fill-1);color:var(--vie-muted);max-height:96px;overflow:auto;overflow-wrap:anywhere;white-space:pre-wrap;}
-#frameInfo {font-size:12px;line-height:1.55;}
-#frameInfo summary {
-  display:flex;gap:8px;align-items:center;min-height:36px;cursor:pointer;
-  padding:4px;color:var(--vie-muted);border-radius:8px;
+/* 左栏：唯一紧凑卡片「当前帧笔记」（内容要点 / 帧参数双切） */
+.vie-frame-note {
+  margin-top: 10px;
+  border-radius: 12px;
+  border: 1px solid var(--vie-border-soft);
+  background: var(--vie-fill-1);
+  padding: 8px 11px 10px;
 }
-#frameInfo summary::-webkit-details-marker {display:none;}
-#frameInfo summary span {overflow:hidden;white-space:nowrap;text-overflow:ellipsis;}
-#frameInfo summary::after {
-  content:"";width:6px;height:6px;flex:none;margin:0 6px 3px auto;
-  border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:rotate(45deg);
+.vie-frame-note-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
 }
-#frameInfo[open] summary::after {transform:rotate(225deg);}
-#frameMetadata {
-  white-space:pre-wrap;overflow-wrap:anywhere;max-height:150px;overflow:auto;
-  padding:10px;border-radius:10px;background:var(--vie-fill-1);
+.vie-frame-note-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--vie-base-text);
+  white-space: nowrap;
 }
-.vie-transcript {display:flex;flex-direction:column;container-type:inline-size;}
-.vie-transcript .vie-sub-toolbar {display:grid;gap:8px;justify-content:stretch;}
-.vie-transcript .vie-sub-toolbar-group {min-width:0;}
-.vie-transcript .vie-seg-ctrl {flex:1;display:flex;justify-content:center;min-width:0;}
-.vie-transcript .vie-seg-ctrl button {flex:1;min-width:0;padding:5px 3px;}
-.vie-transcript .vie-soft-btn {padding:6px 10px;}
-.vie-short {display:none;}
-#copySubBtn.is-copied span {display:none;}
-#copySubBtn.is-copied::before {content:"已复制";}
-@container (max-width:530px) {
-  .vie-transcript .vie-wide {display:none;}
-  .vie-transcript .vie-short {display:inline;}
-  .vie-transcript .vie-sub-toolbar-group {gap:4px;}
-  .vie-transcript .vie-soft-btn {flex:1;padding:5px 4px;justify-content:center;}
-  .vie-transcript .vie-seg-ctrl {padding:2px;}
+.vie-frame-note-tabs {
+  flex: none;
 }
-@container (max-width:370px) {
-  .vie-source-controls .vie-seg-ctrl button {font-size:11px;padding-inline:0;}
-  .vie-source-controls .vie-seg-ctrl:nth-child(2) {flex:.82;}
+.vie-frame-note-tabs button {
+  padding: 3px 9px;
+  font-size: 11.5px;
+}
+.vie-frame-note-body {
+  min-width: 0;
+}
+.vie-frame-note-content {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 112px;
+  overflow: hidden;
+}
+.vie-frame-note-content.is-expanded {
+  max-height: none;
+}
+.vie-frame-note-block {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.vie-frame-note-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--vie-muted);
+}
+.vie-frame-desc {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--vie-ink);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.vie-screen-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.vie-screen-list li {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--vie-ink);
+  padding-left: 10px;
+  position: relative;
+  overflow-wrap: anywhere;
+}
+.vie-screen-list li::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0.62em;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: rgba(var(--vie-glow-rgb), 0.72);
+}
+.vie-frame-note-empty {
+  font-size: 12px;
+  color: var(--vie-muted);
+  padding: 4px 0;
+}
+.vie-frame-note-expand {
+  margin-top: 6px;
+  padding: 2px 0;
+  border: none;
+  background: transparent;
+  color: var(--marker);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.vie-frame-note-expand:hover {
+  text-decoration: underline;
+}
+.vie-meta-grid {
+  margin: 0;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 4px 12px;
+  font-size: 12px;
+  line-height: 1.45;
+  max-height: 150px;
+  overflow-y: auto;
+}
+.vie-meta-grid dt {
+  color: var(--vie-muted);
+  white-space: nowrap;
+}
+.vie-meta-grid dd {
+  margin: 0;
+  color: var(--vie-ink);
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 右栏：极简单排顶栏 + 更多弹出菜单 */
+.vie-transcript { display: flex; flex-direction: column; min-width: 0; container-type: inline-size; }
+.vie-transcript .vie-sub-toolbar-single {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: nowrap;
+  margin-bottom: 8px;
+  min-width: 0;
+}
+.vie-sub-toolbar-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex: 0 1 auto;
+}
+.vie-sub-toolbar-left .vie-seg-ctrl {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+.vie-sub-toolbar-left .vie-seg-ctrl button {
+  padding: 4px 8px;
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+.vie-sub-toolbar-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
+  flex: none;
+}
+.vie-sub-toolbar-right .vie-soft-btn {
+  padding: 4px 9px;
+  font-size: 11.5px;
+}
+.vie-sub-more-wrap {
+  position: relative;
+  display: inline-flex;
+}
+.vie-sub-more-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 30;
+  min-width: 152px;
+  padding: 5px;
+  border-radius: 12px;
+  border: 1px solid var(--vie-border);
+  background: var(--vie-tooltip-bg);
+  box-shadow: var(--vie-shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.vie-menu-item {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  padding: 7px 10px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--vie-ink);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  text-decoration: none;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.vie-menu-item:hover:not(:disabled):not(.is-disabled) {
+  background: var(--vie-hover);
+}
+.vie-menu-item:disabled, .vie-menu-item.is-disabled {
+  color: var(--vie-muted);
+  opacity: 0.55;
+  pointer-events: none;
+}
+.vie-menu-sep {
+  height: 1px;
+  background: var(--vie-border-soft);
+  margin: 3px 4px;
+}
+#copySubBtn.is-copied span { display: none; }
+#copySubBtn.is-copied::before { content: "已复制"; }
+@container (max-width: 440px) {
+  .vie-sub-toolbar-left { gap: 3px; }
+  .vie-sub-toolbar-left .vie-seg-ctrl button { padding: 4px 5px; font-size: 11px; }
+  .vie-sub-toolbar-right { gap: 3px; }
+  .vie-sub-toolbar-right .vie-soft-btn { padding: 4px 7px; font-size: 11px; }
+  #subMoreBtn span { display: none; }
 }
 .vie-subtitles-box {
-  flex:1 1 auto;
-  height:0;
-  min-height:180px;
-  overflow-y:auto;
-  overscroll-behavior:contain;
-  scrollbar-gutter:stable;
-  background:var(--vie-fill-1);
-  border-radius:12px;
-  padding:5px;
-  font-size:13px;
-  line-height:1.65;
+  flex: 1 1 auto;
+  height: 0;
+  min-height: 210px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  background: var(--vie-fill-1);
+  border-radius: 12px;
+  padding: 6px;
+  font-size: 13px;
+  line-height: 1.65;
 }
 .vie-sub-line {
-  width:100%;
-  padding:8px;
-  display:flex;
-  align-items:baseline;
-  gap:12px;
-  text-align:left;
-  border:1px solid transparent;
-  border-radius:9px;
-  color:var(--vie-ink);
-  background:transparent;
-  font:inherit;
-  cursor:pointer;
-  overflow-wrap:anywhere;
+  width: 100%;
+  padding: 7px 9px;
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  text-align: left;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  color: var(--vie-ink);
+  background: transparent;
+  font: inherit;
+  cursor: pointer;
+  overflow-wrap: anywhere;
 }
-.vie-sub-line:hover {background:var(--vie-hover);}
+.vie-sub-line:hover { background: var(--vie-hover); }
 .vie-sub-line[aria-current] {
-  border-color:rgba(var(--vie-glow-rgb),.72);
-  background-color:rgba(var(--vie-glow-rgb),.15);
-  box-shadow:inset 3px 0 var(--marker);
+  border-color: rgba(var(--vie-glow-rgb), 0.36);
+  background-color: rgba(var(--vie-glow-rgb), 0.11);
+  box-shadow: inset 3px 0 var(--marker);
 }
-.vie-sub-ts {font-size:12px;flex:none;font-variant-numeric:tabular-nums;color:var(--vie-muted);}
-.vie-sub-line[aria-current] .vie-sub-ts {color:var(--marker);font-weight:600;}
-.vie-subtitles-box.is-paragraph {padding:12px;line-height:2.05;}
+.vie-sub-ts {
+  min-width: 44px;
+  font-size: 11.5px;
+  flex: none;
+  font-variant-numeric: tabular-nums;
+  color: var(--vie-muted);
+}
+.vie-sub-line[aria-current] .vie-sub-ts { color: var(--marker); font-weight: 600; }
+.vie-subtitles-box.is-paragraph { padding: 12px; line-height: 2.0; }
 .is-paragraph .vie-sub-line {
-  display:inline;padding:2px 3px;border-radius:4px;
-  box-decoration-break:clone;box-shadow:none;
+  display: inline;
+  padding: 2px 3px;
+  border-radius: 4px;
+  box-decoration-break: clone;
+  box-shadow: none;
 }
-@media (max-width:940px) {
-  .vie-review {grid-template-columns:minmax(0,1fr);gap:8px;}
-  .vie-player {position:sticky;top:env(safe-area-inset-top,0px);z-index:2;background:var(--vie-surface);border-radius:12px;}
-  .vie-player:has(#frameDeck[hidden]) {position:static;}
-  .vie-screen {max-height:36dvh;}
-  .vie-subtitles-box {height:clamp(210px,42dvh,410px);}
-  #frameMetadata {max-height:14dvh;}
-  .vie-transport {gap:6px;font-size:11px;}
+@media (max-width: 940px) {
+  .vie-review { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  .vie-player { position: static; background: transparent; }
+  .vie-screen { max-height: 36dvh; }
+  .vie-subtitles-box { height: clamp(220px, 42dvh, 410px); }
+  .vie-transport { gap: 6px; font-size: 11px; }
 }
-@media (max-height:540px) {.vie-player {position:static;}}
+@media (max-height: 540px) { .vie-player { position: static; } }
 
 /* 树状多级热评 */
 .vie-comment-list { display: flex; flex-direction: column; gap: 10px; max-height: 680px; overflow-y: auto; padding-right: 4px; }
