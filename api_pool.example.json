@@ -1,0 +1,89 @@
+{
+  "global_thinking_mode": "off",
+  "nodes": [
+    {
+      "id": "zhipu-vision",
+      "name": "智谱视觉（glm-4.6v-flash）",
+      "provider": "zhipu",
+      "base_url": "https://open.bigmodel.cn/api/paas/v4",
+      "api_key": "",
+      "model": "glm-4.6v-flash",
+      "capabilities": ["text", "vision"],
+      "thinking_mode": "off",
+      "enabled": false,
+      "priority": 10
+    },
+    {
+      "id": "zhipu-text",
+      "name": "智谱纯文本（glm-4.7-flash）",
+      "provider": "zhipu",
+      "base_url": "https://open.bigmodel.cn/api/paas/v4",
+      "api_key": "",
+      "model": "glm-4.7-flash",
+      "capabilities": ["text"],
+      "thinking_mode": "off",
+      "enabled": false,
+      "priority": 20
+    },
+    {
+      "id": "google-ai-studio",
+      "name": "Google AI Studio（gemini-3.5-flash-lite）",
+      "provider": "google",
+      "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
+      "api_key": "",
+      "model": "gemini-3.5-flash-lite",
+      "capabilities": ["text", "vision"],
+      "thinking_mode": "off",
+      "enabled": false,
+      "priority": 30
+    },
+    {
+      "id": "openrouter-free",
+      "name": "OpenRouter 免费路由",
+      "provider": "openrouter",
+      "base_url": "https://openrouter.ai/api/v1",
+      "api_key": "",
+      "model": "openrouter/free",
+      "capabilities": ["text", "vision"],
+      "thinking_mode": "off",
+      "enabled": false,
+      "priority": 40
+    },
+    {
+      "id": "groq-qwen",
+      "name": "Groq（qwen3.8-27b）",
+      "provider": "groq",
+      "base_url": "https://api.groq.com/openai/v1",
+      "api_key": "",
+      "model": "qwen/qwen3.8-27b",
+      "capabilities": ["text"],
+      "thinking_mode": "off",
+      "enabled": false,
+      "priority": 50
+    },
+    {
+      "id": "nvidia-nim",
+      "name": "NVIDIA NIM",
+      "provider": "nvidia",
+      "base_url": "https://integrate.api.nvidia.com/v1",
+      "api_key": "",
+      "model": "meta/llama-3.3-70b-instruct",
+      "capabilities": ["text"],
+      "thinking_mode": "off",
+      "enabled": false,
+      "priority": 60
+    },
+    {
+      "id": "local-lm-studio",
+      "name": "本地 LM Studio / Ollama",
+      "provider": "local",
+      "base_url": "http://127.0.0.1:1234/v1",
+      "api_key": "",
+      "model": "qwen3.5-9b",
+      "capabilities": ["text", "vision"],
+      "thinking_mode": "off",
+      "enabled": false,
+      "priority": 90
+    }
+  ]
+}

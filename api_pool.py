@@ -1,0 +1,542 @@
+#!/usr/bin/env python3
+"""
+多免费 OpenAI 兼容 API 轮换池与故障切换引擎（0.1.0-alpha.9）
+- 私有密钥仅保存在本机 api_pool.local.json（已在 .gitignore 中排除，严禁上云）
+- 对外查询一律强制脱敏为 has_key + masked_key，绝不回传或打印明文 API Key
+- 自动处理 HTTP 429/402/401/403/5xx 与连接超时冷却并无缝切换下一节点
+- 统一适配智谱/DeepSeek 与 Qwen/vLLM 思考模式开关，遇 400/422 不支持参数自动剥离重试一次
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Callable
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlparse
+from urllib.request import Request, urlopen
+
+ProgressCallback = Callable[[dict[str, Any]], None]
+
+FREE_API_PRESETS: list[dict[str, Any]] = [
+    {
+        "id": "zhipu-vision",
+        "name": "智谱视觉（glm-4.6v-flash）",
+        "provider": "zhipu",
+        "base_url": "https://open.bigmodel.cn/api/paas/v4",
+        "model": "glm-4.6v-flash",
+        "capabilities": ["text", "vision"],
+        "thinking_mode": "off",
+        "enabled": False,
+        "priority": 10,
+    },
+    {
+        "id": "zhipu-text",
+        "name": "智谱纯文本（glm-4.7-flash）",
+        "provider": "zhipu",
+        "base_url": "https://open.bigmodel.cn/api/paas/v4",
+        "model": "glm-4.7-flash",
+        "capabilities": ["text"],
+        "thinking_mode": "off",
+        "enabled": False,
+        "priority": 20,
+    },
+    {
+        "id": "google-ai-studio",
+        "name": "Google AI Studio（gemini-3.5-flash-lite）",
+        "provider": "google",
+        "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
+        "model": "gemini-3.5-flash-lite",
+        "capabilities": ["text", "vision"],
+        "thinking_mode": "off",
+        "enabled": False,
+        "priority": 30,
+    },
+    {
+        "id": "openrouter-free",
+        "name": "OpenRouter 免费路由",
+        "provider": "openrouter",
+        "base_url": "https://openrouter.ai/api/v1",
+        "model": "openrouter/free",
+        "capabilities": ["text", "vision"],
+        "thinking_mode": "off",
+        "enabled": False,
+        "priority": 40,
+    },
+    {
+        "id": "groq-qwen",
+        "name": "Groq（qwen3.8-27b）",
+        "provider": "groq",
+        "base_url": "https://api.groq.com/openai/v1",
+        "model": "qwen/qwen3.8-27b",
+        "alt_models": ["openai/gpt-oss-120b"],
+        "capabilities": ["text"],
+        "thinking_mode": "off",
+        "enabled": False,
+        "priority": 50,
+    },
+    {
+        "id": "nvidia-nim",
+        "name": "NVIDIA NIM",
+        "provider": "nvidia",
+        "base_url": "https://integrate.api.nvidia.com/v1",
+        "model": "meta/llama-3.3-70b-instruct",
+        "capabilities": ["text"],
+        "thinking_mode": "off",
+        "enabled": False,
+        "priority": 60,
+    },
+    {
+        "id": "local-lm-studio",
+        "name": "本地 LM Studio / Ollama",
+        "provider": "local",
+        "base_url": "http://127.0.0.1:1234/v1",
+        "model": "qwen3.5-9b",
+        "capabilities": ["text", "vision"],
+        "thinking_mode": "off",
+        "enabled": False,
+        "priority": 90,
+    },
+]
+
+_VALID_THINKING_MODES = {"off", "on", "auto"}
+_VALID_CAPS = {"text", "vision"}
+
+
+def mask_api_key(key: str) -> str:
+    raw = str(key or "").strip()
+    if not raw:
+        return ""
+    if len(raw) <= 6:
+        return "***"
+    prefix = raw[:3]
+    suffix = raw[-4:]
+    return f"{prefix}***{suffix}"
+
+
+def _normalize_node(raw: dict[str, Any], fallback_priority: int = 50) -> dict[str, Any]:
+    nid = str(raw.get("id") or f"node-{uuid.uuid4().hex[:8]}").strip()[:64]
+    caps_raw = raw.get("capabilities")
+    if isinstance(caps_raw, list):
+        caps = [c for c in caps_raw if c in _VALID_CAPS] or ["text"]
+    else:
+        caps = ["text"]
+    tmode = str(raw.get("thinking_mode") or "off").strip().lower()
+    if tmode not in _VALID_THINKING_MODES:
+        tmode = "off"
+    try:
+        prio = int(raw.get("priority", fallback_priority))
+    except (TypeError, ValueError):
+        prio = fallback_priority
+    return {
+        "id": nid,
+        "name": str(raw.get("name") or nid).strip()[:80],
+        "provider": str(raw.get("provider") or "custom").strip().lower()[:32],
+        "base_url": str(raw.get("base_url") or "").strip()[:300],
+        "api_key": str(raw.get("api_key") or "").strip(),
+        "model": str(raw.get("model") or "").strip()[:120],
+        "capabilities": caps,
+        "thinking_mode": tmode,
+        "enabled": bool(raw.get("enabled", False)),
+        "priority": max(1, min(999, prio)),
+    }
+
+
+def load_pool_config(path: Path) -> dict[str, Any]:
+    default_cfg: dict[str, Any] = {
+        "global_thinking_mode": "off",
+        "nodes": [_normalize_node(p, p["priority"]) for p in FREE_API_PRESETS],
+    }
+    if not path.is_file():
+        return default_cfg
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return default_cfg
+        gmode = str(raw.get("global_thinking_mode") or "off").strip().lower()
+        if gmode not in _VALID_THINKING_MODES:
+            gmode = "off"
+        nodes_raw = raw.get("nodes")
+        if not isinstance(nodes_raw, list):
+            return default_cfg
+        nodes = [_normalize_node(n, (idx + 1) * 10) for idx, n in enumerate(nodes_raw) if isinstance(n, dict)]
+        nodes.sort(key=lambda x: x["priority"])
+        return {"global_thinking_mode": gmode, "nodes": nodes}
+    except (OSError, json.JSONDecodeError):
+        return default_cfg
+
+
+def _norm_base_url(url: str) -> str:
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    parsed = urlparse(raw)
+    if parsed.scheme and parsed.netloc:
+        path = parsed.path.rstrip("/")
+        return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}{path}"
+    return raw.rstrip("/").lower()
+
+
+def _is_same_platform(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    prov_a = str(a.get("provider") or "").strip().lower()
+    prov_b = str(b.get("provider") or "").strip().lower()
+    if prov_a and prov_a not in ("custom", "local") and prov_a == prov_b:
+        return True
+    url_a = _norm_base_url(str(a.get("base_url") or ""))
+    url_b = _norm_base_url(str(b.get("base_url") or ""))
+    return bool(url_a and url_a == url_b)
+
+
+def save_pool_config(path: Path, incoming: dict[str, Any]) -> dict[str, Any]:
+    """保留未提交新密钥节点的既有 api_key，支持同平台 inherit_key_from 安全继承，原子写入 api_pool.local.json。"""
+    existing = load_pool_config(path)
+    existing_by_id = {n["id"]: n for n in existing.get("nodes", [])}
+
+    gmode = str(incoming.get("global_thinking_mode") or existing.get("global_thinking_mode") or "off").strip().lower()
+    if gmode not in _VALID_THINKING_MODES:
+        gmode = "off"
+
+    nodes_in = incoming.get("nodes")
+    if not isinstance(nodes_in, list):
+        nodes_in = existing.get("nodes", [])
+
+    cleaned_nodes: list[dict[str, Any]] = []
+    inherit_map: dict[str, str] = {}
+    clear_ids: set[str] = set()
+    for idx, raw in enumerate(nodes_in):
+        if not isinstance(raw, dict):
+            continue
+        norm = _normalize_node(raw, (idx + 1) * 10)
+        clear_key = bool(raw.get("clear_key", False))
+        if clear_key:
+            norm["api_key"] = ""
+            clear_ids.add(norm["id"])
+        elif not norm["api_key"] and norm["id"] in existing_by_id:
+            norm["api_key"] = existing_by_id[norm["id"]].get("api_key", "")
+        donor_id = str(raw.get("inherit_key_from") or "").strip()
+        if donor_id:
+            inherit_map[norm["id"]] = donor_id
+        cleaned_nodes.append(norm)
+
+    # 供体池：合并已有已存节点与本轮提交节点（本轮带新 key 者优先）
+    donor_pool: dict[str, dict[str, Any]] = dict(existing_by_id)
+    for norm in cleaned_nodes:
+        if norm["api_key"] or norm["id"] not in donor_pool:
+            donor_pool[norm["id"]] = norm
+
+    for norm in cleaned_nodes:
+        if norm["id"] in clear_ids or norm["api_key"]:
+            continue
+        donor_id = inherit_map.get(norm["id"], "")
+        if not donor_id or donor_id not in donor_pool:
+            continue
+        donor = donor_pool[donor_id]
+        if donor.get("api_key") and _is_same_platform(norm, donor):
+            norm["api_key"] = donor["api_key"]
+
+    cleaned_nodes.sort(key=lambda x: x["priority"])
+    out = {"global_thinking_mode": gmode, "nodes": cleaned_nodes}
+    tmp = path.with_suffix(".tmp.local")
+    tmp.write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+    return out
+
+
+def sanitize_pool_for_api(cfg: dict[str, Any], cooldown_map: dict[str, float] | None = None) -> dict[str, Any]:
+    """强制脱敏：绝不向前端或日志返回明文 API Key。"""
+    now = time.time()
+    cmap = cooldown_map or {}
+    safe_nodes: list[dict[str, Any]] = []
+    for n in cfg.get("nodes", []):
+        raw_key = str(n.get("api_key") or "")
+        until = float(cmap.get(n["id"], 0.0) or 0.0)
+        cooldown_left = max(0, int(round(until - now))) if until > now else 0
+        safe_nodes.append(
+            {
+                "id": n["id"],
+                "name": n["name"],
+                "provider": n["provider"],
+                "base_url": n["base_url"],
+                "model": n["model"],
+                "capabilities": list(n.get("capabilities") or ["text"]),
+                "thinking_mode": n.get("thinking_mode", "off"),
+                "enabled": bool(n.get("enabled", False)),
+                "priority": int(n.get("priority", 50)),
+                "has_key": bool(raw_key),
+                "masked_key": mask_api_key(raw_key),
+                "cooldown_sec": cooldown_left,
+            }
+        )
+    return {
+        "global_thinking_mode": cfg.get("global_thinking_mode", "off"),
+        "nodes": safe_nodes,
+        "enabled_count": sum(1 for x in safe_nodes if x["enabled"] and (x["has_key"] or x["provider"] == "local")),
+        "vision_enabled_count": sum(
+            1
+            for x in safe_nodes
+            if x["enabled"] and "vision" in (x.get("capabilities") or []) and (x["has_key"] or x["provider"] == "local")
+        ),
+        "presets": FREE_API_PRESETS,
+    }
+
+
+def build_thinking_extra_body(provider: str, mode: str) -> dict[str, Any] | None:
+    """按供应商适配思考模式开关参数。"""
+    m = str(mode or "off").strip().lower()
+    if m == "auto":
+        return None
+    enabled = (m == "on")
+    prov = str(provider or "").strip().lower()
+    if prov in ("zhipu", "deepseek"):
+        return {"thinking": {"type": "enabled" if enabled else "disabled"}}
+    return {"chat_template_kwargs": {"enable_thinking": enabled}}
+
+
+def _cooldown_duration_for_status(status_code: int | None) -> int:
+    if status_code == 402:
+        return 900  # 15 分钟
+    if status_code in (401, 403):
+        return 300  # 5 分钟
+    if status_code == 429:
+        return 60
+    return 60
+
+
+class ApiPoolClient:
+    """线程安全的免费 API 轮换与故障转移客户端。"""
+
+    def __init__(self, config_path: Path | None = None, config_data: dict[str, Any] | None = None) -> None:
+        self.config_path = config_path
+        self._config_data = config_data
+        self._lock = threading.Lock()
+        self._cooldowns: dict[str, float] = {}
+        self._no_extra_body: set[str] = set()
+
+    def get_config(self) -> dict[str, Any]:
+        if self._config_data is not None:
+            return self._config_data
+        if self.config_path is not None:
+            return load_pool_config(self.config_path)
+        return {"global_thinking_mode": "off", "nodes": []}
+
+    def get_cooldowns_snapshot(self) -> dict[str, float]:
+        with self._lock:
+            return dict(self._cooldowns)
+
+    def _effective_thinking(self, cfg: dict[str, Any], node: dict[str, Any], override: str | None) -> str:
+        if override in ("off", "on"):
+            return override
+        gmode = str(cfg.get("global_thinking_mode") or "auto").lower()
+        if gmode in ("off", "on"):
+            return gmode
+        nmode = str(node.get("thinking_mode") or "off").lower()
+        return nmode if nmode in _VALID_THINKING_MODES else "off"
+
+    def _mark_cooldown(self, node_id: str, seconds: int) -> None:
+        with self._lock:
+            self._cooldowns[node_id] = time.time() + max(1, seconds)
+
+    def _is_cooling(self, node_id: str) -> bool:
+        with self._lock:
+            until = self._cooldowns.get(node_id, 0.0)
+            return until > time.time()
+
+    def _http_post_json(
+        self,
+        url: str,
+        api_key: str,
+        payload: dict[str, Any],
+        timeout: float = 35.0,
+    ) -> dict[str, Any]:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        req = Request(url, data=body, headers=headers, method="POST")
+        with urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="ignore")
+            return json.loads(raw) if raw.strip() else {}
+
+    def _call_single_node(
+        self,
+        node: dict[str, Any],
+        messages: list[dict[str, Any]],
+        thinking_mode: str,
+        temperature: float = 0.2,
+        max_tokens: int | None = None,
+        timeout: float = 35.0,
+    ) -> str:
+        base_url = str(node.get("base_url") or "").rstrip("/")
+        if not base_url:
+            raise RuntimeError("节点缺少 base_url")
+        endpoint = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
+        api_key = str(node.get("api_key") or "").strip()
+        if not api_key and node.get("provider") != "local":
+            raise RuntimeError("节点未配置 API Key")
+
+        payload: dict[str, Any] = {
+            "model": node.get("model") or "",
+            "messages": messages,
+            "temperature": temperature,
+        }
+        if max_tokens is not None:
+            payload["max_tokens"] = int(max_tokens)
+
+        node_id = node["id"]
+        with self._lock:
+            skip_extra = node_id in self._no_extra_body
+        extra = None if skip_extra else build_thinking_extra_body(node.get("provider", ""), thinking_mode)
+        if extra:
+            payload.update(extra)
+
+        try:
+            data = self._http_post_json(endpoint, api_key, payload, timeout=timeout)
+        except HTTPError as exc:
+            err_body = ""
+            try:
+                err_body = exc.read().decode("utf-8", errors="ignore").lower()
+            except Exception:
+                pass
+            if exc.code in (400, 422) and extra:
+                # 自动剥离不被支持的思考模式参数并记住该节点
+                with self._lock:
+                    self._no_extra_body.add(node_id)
+                clean_payload = {k: v for k, v in payload.items() if k not in extra}
+                data = self._http_post_json(endpoint, api_key, clean_payload, timeout=timeout)
+            else:
+                setattr(exc, "_vie_err_body", err_body[:200])
+                raise
+
+        choices = data.get("choices") or []
+        if not choices or not isinstance(choices[0], dict):
+            raise RuntimeError("接口未返回有效 choices")
+        msg = choices[0].get("message") or {}
+        content = msg.get("content")
+        return str(content or "").strip()
+
+    def available_nodes(self, capability: str = "text") -> list[dict[str, Any]]:
+        cfg = self.get_config()
+        cands = [
+            n
+            for n in cfg.get("nodes", [])
+            if n.get("enabled")
+            and capability in (n.get("capabilities") or ["text"])
+            and (n.get("api_key") or n.get("provider") == "local")
+            and n.get("base_url")
+            and n.get("model")
+        ]
+        cands.sort(key=lambda x: int(x.get("priority", 50)))
+        return cands
+
+    def chat_completion(
+        self,
+        messages: list[dict[str, Any]],
+        capability: str = "text",
+        thinking_override: str | None = None,
+        temperature: float = 0.2,
+        max_tokens: int | None = None,
+        timeout: float = 35.0,
+        log_fn: Callable[[str], None] | None = None,
+    ) -> tuple[str | None, str]:
+        """按优先级轮换调用免费 API 池；全部失败返回 (None, 脱敏原因)，不阻断主流程。"""
+        cfg = self.get_config()
+        cands = self.available_nodes(capability=capability)
+        if not cands:
+            return None, f"未启用具备 {capability} 能力的可用 API 节点"
+
+        errors: list[str] = []
+        for node in cands:
+            nid = node["id"]
+            if self._is_cooling(nid):
+                errors.append(f"{node['name']}(冷却中)")
+                continue
+            tmode = self._effective_thinking(cfg, node, thinking_override)
+            try:
+                content = self._call_single_node(
+                    node,
+                    messages,
+                    thinking_mode=tmode,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    timeout=timeout,
+                )
+                return content, f"命中节点：{node['name']}（思考：{tmode}）"
+            except HTTPError as exc:
+                cd = _cooldown_duration_for_status(exc.code)
+                self._mark_cooldown(nid, cd)
+                note = f"{node['name']}: HTTP {exc.code}，已冷却 {cd}s"
+                errors.append(note)
+                if log_fn:
+                    log_fn(f"API 节点切换：{note}")
+            except (URLError, TimeoutError, OSError) as exc:
+                self._mark_cooldown(nid, 60)
+                note = f"{node['name']}: 连接超时/异常（{type(exc).__name__}），已冷却 60s"
+                errors.append(note)
+                if log_fn:
+                    log_fn(f"API 节点切换：{note}")
+            except Exception as exc:
+                self._mark_cooldown(nid, 60)
+                note = f"{node['name']}: 调用异常（{type(exc).__name__}）"
+                errors.append(note)
+                if log_fn:
+                    log_fn(f"API 节点切换：{note}")
+
+        return None, "；".join(errors) or "API 轮换池全部节点不可用"
+
+    def test_node(self, node_cfg: dict[str, Any], thinking_override: str | None = None) -> dict[str, Any]:
+        """对指定节点做最小连通性探测（零明文密钥回显）。"""
+        cfg = self.get_config()
+        norm = _normalize_node(node_cfg)
+        if not norm["api_key"] and norm["id"]:
+            for ex in cfg.get("nodes", []):
+                if ex["id"] == norm["id"] and ex.get("api_key"):
+                    norm["api_key"] = ex["api_key"]
+                    break
+        if not norm["api_key"]:
+            donor_id = str(node_cfg.get("inherit_key_from") or "").strip()
+            if donor_id:
+                for ex in cfg.get("nodes", []):
+                    if ex["id"] == donor_id and ex.get("api_key") and _is_same_platform(norm, ex):
+                        norm["api_key"] = ex["api_key"]
+                        break
+        tmode = self._effective_thinking(cfg, norm, thinking_override)
+        t0 = time.perf_counter()
+        try:
+            reply = self._call_single_node(
+                norm,
+                [{"role": "user", "content": "请回复OK"}],
+                thinking_mode=tmode,
+                temperature=0.0,
+                max_tokens=8,
+                timeout=15.0,
+            )
+            ms = int(round((time.perf_counter() - t0) * 1000))
+            return {
+                "ok": True,
+                "latency_ms": ms,
+                "model": norm["model"],
+                "thinking_mode": tmode,
+                "message": f"连通正常（{ms} ms，思考：{tmode}，响应：{(reply or '空')[:20]}）",
+            }
+        except HTTPError as exc:
+            ms = int(round((time.perf_counter() - t0) * 1000))
+            return {
+                "ok": False,
+                "latency_ms": ms,
+                "model": norm["model"],
+                "message": f"HTTP {exc.code}（{ms} ms）",
+            }
+        except Exception as exc:
+            ms = int(round((time.perf_counter() - t0) * 1000))
+            return {
+                "ok": False,
+                "latency_ms": ms,
+                "model": norm["model"],
+                "message": f"连接失败（{type(exc).__name__}，{ms} ms）",
+            }

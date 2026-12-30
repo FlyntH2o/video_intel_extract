@@ -1,0 +1,3084 @@
+#!/usr/bin/env python3
+"""
+视频内容多模态提取工具（本地优先、省词元原型 0.1.0-alpha.9）
+管线流程：
+1. 低帧率扫描 + 像素差值/感知哈希去重 + 大跳变区间二分补帧 + 稳定性/清晰度过滤
+2. 本地离线 RapidOCR 提取画面文字，按文本相似度去重
+3. 拼图（Contact Sheet）打包关键帧，可选调用本地 LM Studio 或 OpenAI 兼容视觉接口
+4. 解析 SRT/VTT/B站 JSON 字幕，按统一时间戳主轴合并输出 Markdown + JSON
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import json
+import math
+import os
+import re
+import shutil
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import asdict, dataclass, field
+from difflib import SequenceMatcher
+from http.cookiejar import MozillaCookieJar
+from io import BytesIO
+from pathlib import Path
+from typing import Any, Callable
+from urllib.parse import urlencode, urlparse, urlunparse
+from urllib.request import Request, urlopen
+
+import cv2
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+
+APP_VERSION = "0.1.0-alpha.9"
+
+
+class JobCancelledError(Exception):
+    """用户主动中止任务时抛出的受控取消异常。"""
+
+
+def _check_cancel(cancel_event: threading.Event | None) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise JobCancelledError("任务已被用户中止")
+
+OCR_BACKEND = "none"
+RapidOCR: Any = None
+try:
+    from rapidocr import RapidOCR as _ModernRapidOCR
+
+    RapidOCR = _ModernRapidOCR
+    OCR_BACKEND = "rapidocr"
+except ImportError:
+    try:
+        from rapidocr_onnxruntime import RapidOCR as _LegacyRapidOCR
+
+        RapidOCR = _LegacyRapidOCR
+        OCR_BACKEND = "rapidocr_onnxruntime"
+    except ImportError:
+        RapidOCR = None
+        OCR_BACKEND = "none"
+
+try:
+    from openai import OpenAI
+except ImportError:
+    OpenAI = None
+
+try:
+    import yt_dlp
+except ImportError:
+    yt_dlp = None
+
+YTDLP_AVAILABLE = yt_dlp is not None
+_BV_RE = re.compile(r"^[Bb][Vv][0-9A-Za-z]{10}$")
+_BARE_HOSTS = (
+    "b23.tv/",
+    "bilibili.com/",
+    "www.bilibili.com/",
+    "youtu.be/",
+    "youtube.com/",
+    "www.youtube.com/",
+)
+_QUALITY_FORMATS = {
+    "480p": "bestvideo[height<=480][ext=mp4]/best[height<=480][ext=mp4]/bestvideo[height<=480]/best[height<=480]/best",
+    "720p": "bestvideo[height<=720][ext=mp4]/best[height<=720][ext=mp4]/bestvideo[height<=720]/best[height<=720]/best",
+    "1080p": "bestvideo[height<=1080][ext=mp4]/best[height<=1080][ext=mp4]/bestvideo[height<=1080]/best[height<=1080]/best",
+    "best": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best",
+}
+_SUPPORTED_BROWSERS = ("chrome", "edge", "firefox", "opera", "brave")
+_SUB_LANG_PRIORITY = ("ai-zh", "zh-hans", "zh-cn", "zh", "en")
+
+ProgressCallback = Callable[[dict[str, Any]], None]
+
+
+@dataclass
+class KeyframeItem:
+    index: int
+    timestamp_sec: float
+    timestamp_str: str
+    frame_path: str
+    diff_score: float
+    blur_score: float
+    ocr_text: str = ""
+    ocr_boxes: int = 0
+    ocr_boxes_detail: list[dict[str, Any]] = field(default_factory=list)
+    subtitle_text: str = ""
+    screen_text: str = ""
+    visual_desc: str = ""
+
+
+@dataclass
+class SubtitleItem:
+    start_sec: float
+    end_sec: float
+    text: str
+
+
+@dataclass
+class CommentItem:
+    rpid: str
+    author: str
+    likes: int
+    content: str
+    ctime: int = 0
+    rcount: int = 0
+    location: str = ""
+    is_top: bool = False
+    is_up: bool = False
+    is_featured_thread: bool = False
+    fetched_replies: int = 0
+    ai_keep: bool = True
+    ai_tags: list[str] = field(default_factory=list)
+    ai_reason: str = ""
+    replies: list[dict[str, Any]] = field(default_factory=list)
+    reply_tree: list[dict[str, Any]] = field(default_factory=list)
+
+
+def _emit(
+    progress_cb: ProgressCallback | None,
+    stage: int,
+    percent: int,
+    message: str,
+) -> None:
+    if progress_cb is not None:
+        progress_cb(
+            {
+                "stage": stage,
+                "total_stages": 4,
+                "percent": max(0, min(100, int(percent))),
+                "message": message,
+            }
+        )
+
+
+def fmt_ts(sec: float) -> str:
+    sec = max(0.0, sec)
+    h = int(sec // 3600)
+    m = int((sec % 3600) // 60)
+    s = int(sec % 60)
+    return f"{h:02d}:{m:02d}:{s:02d}" if h > 0 else f"{m:02d}:{s:02d}"
+
+
+def compute_dhash(gray: np.ndarray, hash_size: int = 8) -> np.ndarray:
+    resized = cv2.resize(gray, (hash_size + 1, hash_size), interpolation=cv2.INTER_AREA)
+    return resized[:, 1:] > resized[:, :-1]
+
+
+def hamming_ratio(h1: np.ndarray, h2: np.ndarray) -> float:
+    return float(np.count_nonzero(h1 != h2)) / float(h1.size)
+
+
+def frame_diff_score(gray_a: np.ndarray, gray_b: np.ndarray) -> float:
+    small_a = cv2.resize(gray_a, (160, 90), interpolation=cv2.INTER_AREA)
+    small_b = cv2.resize(gray_b, (160, 90), interpolation=cv2.INTER_AREA)
+    diff = cv2.absdiff(small_a, small_b)
+    mean_delta = float(np.mean(diff)) / 255.0
+    changed_ratio = float(np.mean(diff > 22))
+    return round(mean_delta * 0.45 + changed_ratio * 0.55, 4)
+
+
+def laplacian_blur_score(gray: np.ndarray) -> float:
+    small = cv2.resize(gray, (480, 270), interpolation=cv2.INTER_AREA)
+    return float(cv2.Laplacian(small, cv2.CV_64F).var())
+
+
+def save_jpeg_safe(path: Path, bgr: np.ndarray, quality: int = 88) -> None:
+    """使用 imencode + write_bytes 规避 Windows 中文路径下 cv2.imwrite 静默失败。"""
+    ok, encoded = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
+    if not ok:
+        raise RuntimeError(f"JPEG 编码失败: {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(encoded.tobytes())
+
+
+def load_image_for_ocr(path: Path) -> np.ndarray:
+    """使用 fromfile + imdecode 规避 Windows 中文路径读取失败。"""
+    raw = np.fromfile(str(path), dtype=np.uint8)
+    img = cv2.imdecode(raw, cv2.IMREAD_COLOR)
+    if img is None:
+        raise RuntimeError(f"无法读取关键帧图像: {path}")
+    return img
+
+
+def read_frame_at(cap: cv2.VideoCapture, frame_idx: int) -> np.ndarray | None:
+    cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
+    ok, frame = cap.read()
+    return frame if ok else None
+
+
+def extract_keyframes(
+    video_path: Path,
+    out_dir: Path,
+    sample_fps: float = 1.0,
+    diff_threshold: float = 0.12,
+    big_jump_threshold: float = 0.35,
+    dhash_threshold: float = 0.12,
+    min_blur: float = 35.0,
+    min_gap_sec: float = 0.6,
+    max_bisect_depth: int = 2,
+    cancel_event: threading.Event | None = None,
+    progress_cb: ProgressCallback | None = None,
+) -> list[KeyframeItem]:
+    frames_dir = out_dir / "frames"
+    frames_dir.mkdir(parents=True, exist_ok=True)
+
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        raise RuntimeError(f"无法打开视频文件: {video_path}")
+
+    fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    step = max(1, int(round(fps / max(sample_fps, 0.2))))
+
+    candidate_indices: list[int] = list(range(0, max(total_frames, 1), step))
+    if total_frames > 1 and candidate_indices[-1] != total_frames - 1:
+        candidate_indices.append(total_frames - 1)
+    target_set = set(candidate_indices)
+
+    kept_raw: list[tuple[int, float, float, np.ndarray]] = []
+    prev_small: np.ndarray | None = None
+    prev_hash: np.ndarray | None = None
+    prev_idx = -1
+
+    def to_small_gray(bgr: np.ndarray) -> np.ndarray:
+        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+        return cv2.resize(gray, (160, 90), interpolation=cv2.INTER_AREA)
+
+    def fast_diff(small_a: np.ndarray, small_b: np.ndarray) -> float:
+        diff = cv2.absdiff(small_a, small_b)
+        mean_delta = float(np.mean(diff)) / 255.0
+        changed_ratio = float(np.mean(diff > 22))
+        return round(mean_delta * 0.45 + changed_ratio * 0.55, 4)
+
+    def inspect_and_add(
+        idx_a: int,
+        small_a: np.ndarray | None,
+        idx_b: int,
+        frame_b: np.ndarray,
+        depth: int = 0,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        nonlocal prev_small, prev_hash, prev_idx
+        small_b = to_small_gray(frame_b)
+        hash_b = compute_dhash(small_b)
+
+        if small_a is None:
+            blur_b = laplacian_blur_score(cv2.cvtColor(frame_b, cv2.COLOR_BGR2GRAY))
+            kept_raw.append((idx_b, 1.0, blur_b, frame_b))
+            return small_b, hash_b
+
+        diff = fast_diff(small_a, small_b)
+        h_dist = hamming_ratio(prev_hash, hash_b) if prev_hash is not None else 1.0
+
+        if (
+            diff >= big_jump_threshold
+            and depth < max_bisect_depth
+            and (idx_b - idx_a) >= max(2, int(fps * min_gap_sec))
+        ):
+            mid_idx = (idx_a + idx_b) // 2
+            mid_frame = read_frame_at(cap, mid_idx)
+            if mid_frame is not None:
+                prev_small, prev_hash = inspect_and_add(idx_a, small_a, mid_idx, mid_frame, depth + 1)
+                prev_idx = mid_idx
+                small_a = prev_small
+                diff = fast_diff(small_a, small_b)
+                h_dist = hamming_ratio(prev_hash, hash_b)
+
+        if diff >= diff_threshold or h_dist >= dhash_threshold:
+            blur_b = laplacian_blur_score(cv2.cvtColor(frame_b, cv2.COLOR_BGR2GRAY))
+            best_frame, best_idx, best_blur = frame_b, idx_b, blur_b
+            if blur_b < min_blur and idx_b + 2 < total_frames:
+                probe = read_frame_at(cap, idx_b + 2)
+                if probe is not None:
+                    probe_gray = cv2.cvtColor(probe, cv2.COLOR_BGR2GRAY)
+                    probe_blur = laplacian_blur_score(probe_gray)
+                    if probe_blur > best_blur:
+                        best_frame, best_idx, best_blur = probe, idx_b + 2, probe_blur
+                        small_b = cv2.resize(probe_gray, (160, 90), interpolation=cv2.INTER_AREA)
+                        hash_b = compute_dhash(small_b)
+
+            if not kept_raw or (best_idx - kept_raw[-1][0]) >= int(fps * min_gap_sec):
+                kept_raw.append((best_idx, diff, best_blur, best_frame))
+                return small_b, hash_b
+
+        return small_a, (prev_hash if prev_hash is not None else hash_b)
+
+    total_cands = max(len(candidate_indices), 1)
+    max_target = candidate_indices[-1]
+    sampled_pos = 0
+    # 顺序 grab() 跳过非采样帧，仅在目标位置 retrieve() 解码；遇到二分补检时同步回流指针。
+    cur_idx = 0
+    while cur_idx <= max_target:
+        _check_cancel(cancel_event)
+        if not cap.grab():
+            break
+        if cur_idx in target_set:
+            ok, frame = cap.retrieve()
+            if ok and frame is not None:
+                sampled_pos += 1
+                prev_small, prev_hash = inspect_and_add(prev_idx, prev_small, cur_idx, frame, 0)
+                prev_idx = cur_idx
+                # 二分补检或顺延清晰度探测可能移动了 cap 内部位置，恢复到 cur_idx + 1。
+                pos_now = int(cap.get(cv2.CAP_PROP_POS_FRAMES) or 0)
+                if pos_now != cur_idx + 1:
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, cur_idx + 1)
+                if sampled_pos == 1 or sampled_pos == total_cands or sampled_pos % max(1, total_cands // 6) == 0:
+                    pct = 5 + int((sampled_pos / total_cands) * 20)
+                    _emit(progress_cb, 1, pct, f"扫描候选帧 {sampled_pos}/{total_cands}，已初筛 {len(kept_raw)} 张")
+        cur_idx += 1
+
+    cap.release()
+
+    items: list[KeyframeItem] = []
+    for n, (f_idx, diff, blur, bgr) in enumerate(kept_raw, start=1):
+        ts_sec = f_idx / fps
+        ts_str = fmt_ts(ts_sec)
+        safe_ts = ts_str.replace(":", "-")
+        img_path = frames_dir / f"kf_{n:04d}_{safe_ts}.jpg"
+        save_jpeg_safe(img_path, bgr, quality=88)
+        items.append(
+            KeyframeItem(
+                index=n,
+                timestamp_sec=round(ts_sec, 2),
+                timestamp_str=ts_str,
+                frame_path=str(img_path),
+                diff_score=diff,
+                blur_score=round(blur, 1),
+            )
+        )
+    return items
+
+
+def _parse_ocr_entries(raw_result: Any) -> list[tuple[Any, str, float]]:
+    """兼容 rapidocr v3 RapidOCROutput 与旧版 rapidocr_onnxruntime 元组返回格式。"""
+    if raw_result is None:
+        return []
+    # Modern rapidocr v3+ returns RapidOCROutput with .boxes / .txts / .scores
+    if hasattr(raw_result, "txts") and hasattr(raw_result, "boxes"):
+        txts = raw_result.txts or ()
+        boxes = raw_result.boxes if raw_result.boxes is not None else ()
+        scores = raw_result.scores or ()
+        entries: list[tuple[Any, str, float]] = []
+        for idx, text in enumerate(txts):
+            box = boxes[idx] if idx < len(boxes) else [[0, 0]]
+            score = float(scores[idx]) if idx < len(scores) else 0.0
+            entries.append((box, str(text), score))
+        return entries
+
+    # Legacy rapidocr_onnxruntime returns (list_of_rows, elapse)
+    rows = raw_result[0] if isinstance(raw_result, tuple) else raw_result
+    if not rows:
+        return []
+    entries = []
+    for row in rows:
+        if isinstance(row, (list, tuple)) and len(row) >= 3:
+            entries.append((row[0], str(row[1]), float(row[2])))
+    return entries
+
+
+def _create_rapidocr_engine(ocr_threads: int = 4) -> Any:
+    """创建受线程上限约束的 RapidOCR 引擎，防止 ONNX Runtime 吃满全部 CPU 核。"""
+    threads = int(ocr_threads or 0)
+    if threads > 0:
+        cpu_max = os.cpu_count() or threads
+        threads = max(1, min(cpu_max, threads))
+        for env_key in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
+            os.environ[env_key] = str(threads)
+
+    if OCR_BACKEND == "rapidocr":
+        if threads > 0:
+            return RapidOCR(
+                params={
+                    "EngineConfig.onnxruntime.intra_op_num_threads": threads,
+                    "EngineConfig.onnxruntime.inter_op_num_threads": 1,
+                }
+            )
+        return RapidOCR()
+
+    if threads > 0:
+        try:
+            return RapidOCR(intra_op_num_threads=threads, inter_op_num_threads=1)
+        except TypeError:
+            return RapidOCR()
+    return RapidOCR()
+
+
+def _normalize_ocr_box(box: Any, img_w: int, img_h: int) -> tuple[float, float, float, float]:
+    """将 OCR 四角点像素坐标归一化至 [0.0, 1.0]。"""
+    xs: list[float] = []
+    ys: list[float] = []
+    if box is not None:
+        try:
+            for pt in box:
+                if len(pt) >= 2:
+                    xs.append(float(pt[0]))
+                    ys.append(float(pt[1]))
+        except (TypeError, ValueError):
+            pass
+    if not xs or not ys or img_w <= 0 or img_h <= 0:
+        return (0.0, 0.0, 0.0, 0.0)
+    x_min = max(0.0, min(1.0, min(xs) / float(img_w)))
+    x_max = max(0.0, min(1.0, max(xs) / float(img_w)))
+    y_min = max(0.0, min(1.0, min(ys) / float(img_h)))
+    y_max = max(0.0, min(1.0, max(ys) / float(img_h)))
+    return (round(x_min, 4), round(y_min, 4), round(x_max, 4), round(y_max, 4))
+
+
+_PLATFORM_WM_RE = re.compile(
+    r"(bilibili|biltibili|bitibili|bilbili|lilibili|bililili|dilibili|bi1ibili|bilibi1i|哔哩哔哩|\bb站\b)",
+    re.IGNORECASE,
+)
+_CORNER_ICON_DIGITS_RE = re.compile(r"^(?:1919|11919|41919|919)$")
+_SEP_SPLIT_RE = re.compile(r"[\s|｜\-—·•/:：]+")
+
+
+def _norm_wm_text(text: str) -> str:
+    return re.sub(r"[\s|｜\-—·•/:：_.,，。!！?？]+", "", str(text or "")).lower()
+
+
+def _matches_platform_watermark(text: str, author_name: str = "") -> bool:
+    raw = str(text or "").strip()
+    if not raw:
+        return False
+    if _PLATFORM_WM_RE.search(raw):
+        return True
+    parts = [p for p in _SEP_SPLIT_RE.split(raw) if p]
+    if any(_CORNER_ICON_DIGITS_RE.match(p) for p in parts):
+        if len(parts) == 1 or len(raw) <= 24:
+            return True
+    clean_author = _norm_wm_text(author_name)
+    norm_raw = _norm_wm_text(raw)
+    if len(clean_author) >= 2 and norm_raw and (clean_author == norm_raw or (clean_author in norm_raw and len(raw) <= len(author_name) + 12)):
+        return True
+    return False
+
+
+def is_ai_subtitle_path(sub_path: Path | None) -> bool:
+    if not sub_path:
+        return False
+    low = sub_path.name.lower()
+    return any(tok in low for tok in (".ai-", "_ai-", "ai-zh", "ai-en", ".ai_", "ai-"))
+
+
+def _dedup_hard_subtitles(entries: list[dict[str, Any]], max_gap_sec: float = 8.0) -> list[dict[str, Any]]:
+    """合并连续停驻多帧的重复硬字幕与逐字展开/前缀包含关系的滚动硬字幕。"""
+    if not entries:
+        return []
+    merged: list[dict[str, Any]] = []
+    for cur in entries:
+        txt = re.sub(r"\s+", " ", str(cur.get("text") or "")).strip()
+        if not txt:
+            continue
+        ts_start = float(cur.get("start_sec", 0.0) or 0.0)
+        ts_end = float(cur.get("end_sec", ts_start + 1.5) or (ts_start + 1.5))
+        norm_cur = _norm_wm_text(txt)
+        if merged:
+            prev = merged[-1]
+            prev_end = float(prev.get("end_sec", prev["start_sec"]) or 0.0)
+            gap = ts_start - prev_end
+            if gap <= max_gap_sec:
+                norm_prev = _norm_wm_text(prev["text"])
+                sim = SequenceMatcher(None, norm_prev, norm_cur).ratio() if (norm_prev and norm_cur) else 0.0
+                shorter_len = min(len(norm_prev), len(norm_cur))
+                is_contained = shorter_len >= 3 and (norm_prev in norm_cur or norm_cur in norm_prev)
+                if sim >= 0.82 or is_contained:
+                    prev["end_sec"] = round(max(prev_end, ts_end), 2)
+                    prev["end_str"] = fmt_ts(prev["end_sec"])
+                    if len(txt) > len(prev["text"]):
+                        prev["text"] = txt
+                    continue
+        merged.append(
+            {
+                "start_sec": round(ts_start, 2),
+                "end_sec": round(ts_end, 2),
+                "start_str": fmt_ts(ts_start),
+                "end_str": fmt_ts(ts_end),
+                "text": txt,
+                "source": str(cur.get("source") or "ocr_hard"),
+            }
+        )
+    return merged
+
+
+def merge_authoritative_subtitles(
+    soft_dicts: list[dict[str, Any]],
+    hard_subs: list[dict[str, Any]],
+    soft_is_ai: bool = False,
+    subtitle_priority: str = "hard_first",
+) -> tuple[list[dict[str, Any]], str]:
+    """根据字幕源类型与用户偏好选出唯一权威字幕；AI 软字幕与画面硬字幕并存时支持互补去重。"""
+    if soft_dicts and not soft_is_ai:
+        return list(soft_dicts), "官方人工软字幕"
+    if soft_dicts and hard_subs:
+        if subtitle_priority == "soft_first":
+            return list(soft_dicts), "官方 AI 软字幕优先"
+        combined = [dict(h) for h in hard_subs]
+        for s in soft_dicts:
+            st = float(s.get("start_sec", 0.0) or 0.0)
+            en = float(s.get("end_sec", st + 1.0) or (st + 1.0))
+            overlaps = any(
+                not (en < float(h["start_sec"]) - 1.5 or st > float(h["end_sec"]) + 1.5)
+                for h in hard_subs
+            )
+            if not overlaps:
+                fill_item = dict(s)
+                fill_item["source"] = "soft_ai_fill"
+                combined.append(fill_item)
+        combined.sort(key=lambda x: float(x.get("start_sec", 0.0) or 0.0))
+        return combined, "画面硬字幕优先（AI 软字幕补漏）"
+    if hard_subs:
+        src_lbl = "视觉 API 提取硬字幕" if str(hard_subs[0].get("source") or "") == "vlm_vision" else "画面硬字幕 OCR 拆分"
+        return list(hard_subs), src_lbl
+    if soft_dicts:
+        return list(soft_dicts), ("官方 AI 软字幕" if soft_is_ai else "官方/外挂软字幕")
+    return [], "暂无字幕"
+
+
+def split_ocr_subtitle_and_screen(
+    frames: list[Any],
+    sub_band: tuple[float, float] = (0.74, 0.98),
+    author_name: str = "",
+    remove_watermarks: bool = True,
+    dedup_rolling_subs: bool = True,
+    stats_out: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """纯函数：按归一化坐标拆离底部硬字幕与画面文字，并三重过滤四角落水印（严禁误删中部正文）。"""
+    y_lo = max(0.0, min(0.99, float(sub_band[0])))
+    y_hi = max(y_lo + 0.01, min(1.0, float(sub_band[1])))
+
+    def _get(obj: Any, key: str, default: Any = None) -> Any:
+        return obj.get(key, default) if isinstance(obj, dict) else getattr(obj, key, default)
+
+    def _set(obj: Any, key: str, val: Any) -> None:
+        if isinstance(obj, dict):
+            obj[key] = val
+        else:
+            setattr(obj, key, val)
+
+    def _is_corner_box(b: dict[str, Any]) -> bool:
+        x0 = float(b.get("x_min", 0.0))
+        y0 = float(b.get("y_min", 0.0))
+        x1 = float(b.get("x_max", 0.0))
+        y1 = float(b.get("y_max", 0.0))
+        xc = (x0 + x1) / 2.0
+        yc = (y0 + y1) / 2.0
+        w = max(0.0, x1 - x0)
+        h = max(0.0, y1 - y0)
+        if (xc < 0.25 or xc > 0.75) and (yc < 0.15 or yc > 0.85):
+            return True
+        return w <= 0.42 and h <= 0.16 and (x0 < 0.25 or x1 > 0.75) and (y0 < 0.15 or y1 > 0.85)
+
+    corner_norm_hits: dict[str, set[int]] = {}
+    total_frames = len(frames)
+    if remove_watermarks:
+        for fi, fr in enumerate(frames):
+            boxes = _get(fr, "ocr_boxes_detail", []) or []
+            for b in boxes:
+                txt = str(b.get("text") or "").strip()
+                if txt and len(txt) <= 28 and _is_corner_box(b):
+                    nt = _norm_wm_text(txt)
+                    if nt:
+                        corner_norm_hits.setdefault(nt, set()).add(fi)
+
+    watermark_norms: set[str] = set()
+    if remove_watermarks and total_frames >= 3:
+        for nt, hit_set in corner_norm_hits.items():
+            if len(hit_set) / float(total_frames) >= 0.20:
+                watermark_norms.add(nt)
+
+    removed_count = 0
+    removed_samples: dict[str, int] = {}
+    raw_hard_subs: list[dict[str, Any]] = []
+    for fr in frames:
+        boxes = list(_get(fr, "ocr_boxes_detail", []) or [])
+        sub_boxes: list[dict[str, Any]] = []
+        scr_boxes: list[dict[str, Any]] = []
+
+        for b in boxes:
+            txt = str(b.get("text") or "").strip()
+            if not txt:
+                continue
+            yc = (float(b.get("y_min", 0.0)) + float(b.get("y_max", 0.0))) / 2.0
+            in_corner = _is_corner_box(b)
+            is_wm = False
+            if remove_watermarks and in_corner:
+                nt = _norm_wm_text(txt)
+                if _matches_platform_watermark(txt, author_name=author_name):
+                    is_wm = True
+                elif nt in watermark_norms:
+                    is_wm = True
+                elif any(
+                    len(nt) >= 3 and len(wn) >= 3 and SequenceMatcher(None, nt, wn).ratio() >= 0.82
+                    for wn in watermark_norms
+                ):
+                    is_wm = True
+            if is_wm:
+                removed_count += 1
+                removed_samples[txt] = removed_samples.get(txt, 0) + 1
+                continue
+            if y_lo <= yc <= y_hi:
+                sub_boxes.append(b)
+            else:
+                scr_boxes.append(b)
+
+        sub_boxes.sort(key=lambda b: (round(float(b.get("y_min", 0.0)) / 0.04), float(b.get("x_min", 0.0))))
+        scr_boxes.sort(key=lambda b: (round(float(b.get("y_min", 0.0)) / 0.04), float(b.get("x_min", 0.0))))
+
+        sub_text = " ".join(str(b.get("text") or "").strip() for b in sub_boxes).strip()
+        scr_text = " | ".join(str(b.get("text") or "").strip() for b in scr_boxes).strip()
+        _set(fr, "subtitle_text", sub_text)
+        _set(fr, "screen_text", scr_text)
+
+        if sub_text:
+            ts_sec = float(_get(fr, "timestamp_sec", 0.0) or 0.0)
+            raw_hard_subs.append(
+                {
+                    "start_sec": round(ts_sec, 2),
+                    "end_sec": round(ts_sec + 1.5, 2),
+                    "start_str": fmt_ts(ts_sec),
+                    "end_str": fmt_ts(ts_sec + 1.5),
+                    "text": sub_text,
+                    "source": "ocr_hard",
+                }
+            )
+
+    if stats_out is not None:
+        top_samples = sorted(removed_samples.items(), key=lambda kv: kv[1], reverse=True)[:8]
+        stats_out["removed_count"] = removed_count
+        stats_out["samples"] = [k for k, _ in top_samples]
+
+    return _dedup_hard_subtitles(raw_hard_subs) if dedup_rolling_subs else raw_hard_subs
+
+
+def clean_subtitles_locally(subs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """确定性本地字幕清洗：合并相邻重复/重叠断句、滤除孤立符号。"""
+    cleaned: list[dict[str, Any]] = []
+    for raw in subs or []:
+        txt = re.sub(r"\s+", " ", str(raw.get("text") or "")).strip()
+        # 去掉纯标点/孤立噪声字符
+        if not txt or re.fullmatch(r"[\W_]+", txt):
+            continue
+        start_sec = float(raw.get("start_sec", 0.0) or 0.0)
+        end_sec = float(raw.get("end_sec", start_sec + 1.0) or (start_sec + 1.0))
+        src = str(raw.get("source") or "soft")
+        if cleaned:
+            prev = cleaned[-1]
+            if SequenceMatcher(None, prev["text"], txt).ratio() >= 0.86:
+                prev["end_sec"] = round(max(prev["end_sec"], end_sec), 2)
+                prev["end_str"] = fmt_ts(prev["end_sec"])
+                if len(txt) > len(prev["text"]):
+                    prev["text"] = txt
+                continue
+        cleaned.append(
+            {
+                "start_sec": round(start_sec, 2),
+                "end_sec": round(max(start_sec, end_sec), 2),
+                "start_str": fmt_ts(start_sec),
+                "end_str": fmt_ts(max(start_sec, end_sec)),
+                "text": txt,
+                "source": src,
+            }
+        )
+    return cleaned
+
+
+def polish_subtitles_with_ai(
+    subs: list[dict[str, Any]],
+    pool_client: Any = None,
+    thinking_mode: str = "off",
+    batch_size: int = 25,
+    log_fn: Callable[[str], None] | None = None,
+) -> tuple[list[dict[str, Any]], str]:
+    """先本地清洗，再可选调用免费 API 轮换池整理（严格忠实原意，严禁总结或删减）。"""
+    base = clean_subtitles_locally(subs)
+    if not base:
+        return [], "无有效字幕可供整理"
+    if pool_client is None:
+        return base, f"已完成本地清洗去重（共 {len(base)} 条）"
+
+    polished: list[dict[str, Any]] = []
+    used_notes: list[str] = []
+    ai_ok_any = False
+
+    sys_prompt = (
+        "你是逐字稿字幕校对员。请严格按以下规则整理给定 JSON 字幕列表：\n"
+        "1. 仅做相邻去重、修正明显 OCR 错别字、补全标点与合理分段；\n"
+        "2. 必须 100% 忠实保留原话意思与时间顺序；\n"
+        "3. 严禁总结、严禁缩写、严禁删减任何观点或细节；\n"
+        "4. 仅输出 JSON 对象 {\"items\": [{\"i\": 原序号整数, \"text\": \"校对后文本\"}]}。"
+    )
+
+    for start in range(0, len(base), batch_size):
+        chunk = base[start : start + batch_size]
+        in_items = [{"i": idx, "t": row["start_str"], "text": row["text"]} for idx, row in enumerate(chunk)]
+        user_prompt = json.dumps({"items": in_items}, ensure_ascii=False)
+        content, note = pool_client.chat_completion(
+            messages=[
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            capability="text",
+            thinking_override=thinking_mode if thinking_mode in ("off", "on") else None,
+            temperature=0.1,
+            log_fn=log_fn,
+        )
+        if not content:
+            polished.extend(chunk)
+            used_notes.append(f"批次 {start // batch_size + 1} 回退本地清洗（{note}）")
+            continue
+
+        m = re.search(r"\{[\s\S]*\}", content)
+        mapping: dict[int, str] = {}
+        if m:
+            try:
+                parsed = json.loads(m.group(0))
+                for it in parsed.get("items") or []:
+                    if isinstance(it, dict) and isinstance(it.get("i"), int) and isinstance(it.get("text"), str):
+                        val = it["text"].strip()
+                        if val:
+                            mapping[it["i"]] = val
+            except json.JSONDecodeError:
+                pass
+        if mapping:
+            ai_ok_any = True
+            used_notes.append(note)
+        else:
+            used_notes.append("模型未返回合法 JSON，回退本地清洗")
+
+        for idx, row in enumerate(chunk):
+            new_row = dict(row)
+            if idx in mapping:
+                new_row["text"] = mapping[idx]
+            polished.append(new_row)
+
+    summary = (
+        f"已完成 AI 忠实校对整理（{len(polished)} 条｜{used_notes[0] if used_notes else ''}）"
+        if ai_ok_any
+        else f"已完成本地清洗（{len(polished)} 条｜AI 未执行：{used_notes[0] if used_notes else '无可用节点'}）"
+    )
+    return polished, summary
+
+
+def filter_comments_with_ai(
+    comments: list[CommentItem],
+    pool_client: Any = None,
+    thinking_mode: str = "off",
+    batch_size: int = 20,
+    log_fn: Callable[[str], None] | None = None,
+) -> tuple[list[CommentItem], str]:
+    """AI 高价值评论筛选：保留事实核查、经验补充与有实质信息增量的争吵/硬核杠精，剔除灌水复读。"""
+    if not comments:
+        return comments, "无评论可筛选"
+    if pool_client is None:
+        return comments, "未提供 API 轮换池，保留全部原始评论"
+
+    sys_prompt = (
+        "你是高信息密度评论区策展编辑。请评估每条评论（含前排高赞楼中楼）并严格按 JSON 输出筛选结果：\n"
+        "【保留 keep=true】：\n"
+        "- 事实核查、数据、出处、一线经验补充；\n"
+        "- 有实质信息增量的争吵与硬核杠精（挑逻辑漏洞、戳双标、提反例、抠前提与现实成本边界，火药味再浓也必须保留！）。\n"
+        "【剔除 keep=false】：\n"
+        "- 纯玩梗复读、前排灌水、无脑夸夸、无信息量人身攻击或车轱辘互喷。\n"
+        "tags 可选示例：[\"事实补充\", \"逻辑挑刺\", \"实质辩论\", \"一线经验\", \"反例提醒\"]。\n"
+        "仅输出 JSON 对象 {\"items\": [{\"rpid\": \"...\", \"keep\": true, \"tags\": [\"...\"], \"reason\": \"不超过24字的一句话理由\"}]}。"
+    )
+
+    ok_batches = 0
+    last_note = ""
+    for start in range(0, len(comments), batch_size):
+        chunk = comments[start : start + batch_size]
+        in_rows = []
+        for c in chunk:
+            sub_preview = " / ".join(str(r.get("content") or "")[:60] for r in (c.replies or [])[:3])
+            in_rows.append(
+                {
+                    "rpid": c.rpid,
+                    "likes": c.likes,
+                    "rcount": c.rcount,
+                    "content": c.content[:260],
+                    "sub_preview": sub_preview,
+                }
+            )
+        content, note = pool_client.chat_completion(
+            messages=[
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": json.dumps({"items": in_rows}, ensure_ascii=False)},
+            ],
+            capability="text",
+            thinking_override=thinking_mode if thinking_mode in ("off", "on") else None,
+            temperature=0.1,
+            log_fn=log_fn,
+        )
+        last_note = note
+        if not content:
+            continue
+        m = re.search(r"\{[\s\S]*\}", content)
+        if not m:
+            continue
+        try:
+            parsed = json.loads(m.group(0))
+            by_id = {str(x.get("rpid")): x for x in (parsed.get("items") or []) if isinstance(x, dict)}
+            if by_id:
+                ok_batches += 1
+                for c in chunk:
+                    verdict = by_id.get(c.rpid)
+                    if verdict is not None:
+                        c.ai_keep = bool(verdict.get("keep", True))
+                        raw_tags = verdict.get("tags")
+                        c.ai_tags = [str(t).strip()[:12] for t in raw_tags[:3]] if isinstance(raw_tags, list) else []
+                        c.ai_reason = str(verdict.get("reason") or "").strip()[:48]
+        except json.JSONDecodeError:
+            continue
+
+    if ok_batches == 0:
+        return comments, f"AI 筛评未执行（保留全部 {len(comments)} 条原评论｜{last_note}）"
+    kept = sum(1 for c in comments if c.ai_keep)
+    return comments, f"AI 筛评完成：保留 {kept}/{len(comments)} 条高价值评论（{last_note}）"
+
+
+def _fmt_srt_ts(sec: float) -> str:
+    ms_total = max(0, int(round(sec * 1000)))
+    h, rem = divmod(ms_total, 3600000)
+    m, rem = divmod(rem, 60000)
+    s, ms = divmod(rem, 1000)
+    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+
+def format_subtitles_srt(subs: list[dict[str, Any]]) -> str:
+    lines: list[str] = []
+    for idx, s in enumerate(subs or [], start=1):
+        st = float(s.get("start_sec", 0.0) or 0.0)
+        ed = max(st + 0.5, float(s.get("end_sec", st + 1.5) or (st + 1.5)))
+        lines.extend([str(idx), f"{_fmt_srt_ts(st)} --> {_fmt_srt_ts(ed)}", str(s.get("text") or "").strip(), ""])
+    return "\n".join(lines).strip() + ("\n" if lines else "")
+
+
+def format_subtitles_txt(subs: list[dict[str, Any]]) -> str:
+    return "\n".join(f"[{s.get('start_str') or fmt_ts(float(s.get('start_sec', 0.0) or 0.0))}] {str(s.get('text') or '').strip()}" for s in (subs or []))
+
+
+def fetch_soft_subtitles_only(
+    url: str,
+    out_dir: Path,
+    browser_cookies: str = "none",
+    cookies_file: str = "",
+    progress_cb: ProgressCallback | None = None,
+) -> tuple[list[dict[str, Any]], str]:
+    """仅轻量调用 yt-dlp --skip-download 重拉官方软字幕（零视频流下载）。"""
+    if yt_dlp is None:
+        return [], "未安装 yt-dlp，无法重拉官方软字幕"
+    clean_url = normalize_video_url(url)
+    dl_dir = out_dir / "_sub_tmp"
+    shutil.rmtree(dl_dir, ignore_errors=True)
+    dl_dir.mkdir(parents=True, exist_ok=True)
+    cookie_file_clean = str(cookies_file or "").strip()
+    has_cookie_file = bool(cookie_file_clean and Path(cookie_file_clean).expanduser().is_file())
+    has_browser_cookie = browser_cookies in _SUPPORTED_BROWSERS and not has_cookie_file
+
+    def _build_opts(use_auth: bool) -> dict[str, Any]:
+        opts: dict[str, Any] = {
+            "skip_download": True,
+            "writesubtitles": True,
+            "writeautomaticsub": True,
+            "subtitleslangs": ["ai-zh", "zh-Hans", "zh-CN", "zh", "en.*", "en"],
+            "subtitlesformat": "srt/vtt/best",
+            "outtmpl": str(dl_dir / "source.%(ext)s"),
+            "noplaylist": True,
+            "quiet": True,
+            "no_warnings": True,
+            "noprogress": True,
+        }
+        if use_auth:
+            if has_cookie_file:
+                opts["cookiefile"] = str(Path(cookie_file_clean).expanduser())
+            elif browser_cookies in _SUPPORTED_BROWSERS:
+                opts["cookiesfrombrowser"] = (browser_cookies,)
+        return opts
+
+    try:
+        try:
+            with yt_dlp.YoutubeDL(_build_opts(use_auth=has_cookie_file or has_browser_cookie)) as ydl:
+                ydl.extract_info(clean_url, download=True)
+        except Exception as exc:
+            if has_browser_cookie and _is_cookie_db_error(exc):
+                _emit(progress_cb, 0, 50, "浏览器 Cookie 库被锁定，已切换游客态重拉软字幕...")
+                with yt_dlp.YoutubeDL(_build_opts(use_auth=False)) as ydl:
+                    ydl.extract_info(clean_url, download=True)
+            else:
+                raise
+        sub_path = _pick_best_subtitle(dl_dir)
+        if sub_path is None:
+            return [], "该视频当前登录态下未返回可用官方软字幕"
+        subs = load_subtitles(sub_path)
+        dicts = [
+            {
+                "start_sec": round(s.start_sec, 2),
+                "end_sec": round(s.end_sec, 2),
+                "start_str": fmt_ts(s.start_sec),
+                "end_str": fmt_ts(s.end_sec),
+                "text": s.text,
+                "source": "soft_official",
+            }
+            for s in subs
+        ]
+        return dicts, f"已重拉官方软字幕 {len(dicts)} 条（{sub_path.name}）"
+    except Exception as exc:
+        return [], f"重拉官方软字幕失败（{type(exc).__name__}）"
+    finally:
+        shutil.rmtree(dl_dir, ignore_errors=True)
+
+
+def run_local_ocr(
+    items: list[KeyframeItem],
+    text_dedup_ratio: float = 0.88,
+    ocr_threads: int = 4,
+    ocr_max_width: int = 1280,
+    sub_band: tuple[float, float] = (0.74, 0.98),
+    author_name: str = "",
+    remove_watermarks: bool = True,
+    dedup_rolling_subs: bool = True,
+    cancel_event: threading.Event | None = None,
+    progress_cb: ProgressCallback | None = None,
+) -> list[KeyframeItem]:
+    if RapidOCR is None:
+        _emit(progress_cb, 2, 55, "未安装 RapidOCR，跳过本地 OCR 步骤。")
+        return items
+
+    max_w = max(640, int(ocr_max_width or 1280))
+    engine = _create_rapidocr_engine(ocr_threads=ocr_threads)
+    cleaned: list[KeyframeItem] = []
+    last_text = ""
+    total = max(len(items), 1)
+
+    for pos, item in enumerate(items, start=1):
+        _check_cancel(cancel_event)
+        img_bgr = load_image_for_ocr(Path(item.frame_path))
+        # 仅对超宽画面等比缩小（不放大低清帧），控制 OCR 单帧耗时且不损伤字幕可读性
+        h_orig, w_orig = img_bgr.shape[:2]
+        if w_orig > max_w:
+            scale = float(max_w) / float(w_orig)
+            img_bgr = cv2.resize(img_bgr, (max_w, max(1, int(round(h_orig * scale)))), interpolation=cv2.INTER_AREA)
+        h_cur, w_cur = img_bgr.shape[:2]
+        raw_out = engine(img_bgr)
+        entries = _parse_ocr_entries(raw_out)
+        lines: list[str] = []
+        boxes_detail: list[dict[str, Any]] = []
+        if entries:
+            ordered = sorted(entries, key=lambda r: (round(float(r[0][0][1]) / 18), float(r[0][0][0])))
+            for box, text, score in ordered:
+                clean_t = text.strip()
+                if score >= 0.55 and clean_t:
+                    lines.append(clean_t)
+                    xmin, ymin, xmax, ymax = _normalize_ocr_box(box, w_cur, h_cur)
+                    boxes_detail.append(
+                        {
+                            "text": clean_t,
+                            "score": round(float(score), 3),
+                            "x_min": xmin,
+                            "y_min": ymin,
+                            "x_max": xmax,
+                            "y_max": ymax,
+                        }
+                    )
+        merged_text = " | ".join(lines)
+        item.ocr_text = merged_text
+        item.ocr_boxes = len(lines)
+        item.ocr_boxes_detail = boxes_detail
+
+        pct = 30 + int((pos / total) * 28)
+        _emit(progress_cb, 2, pct, f"OCR 识别第 {pos}/{total} 张 [{item.timestamp_str}]（命中 {len(lines)} 段）")
+
+        if merged_text and last_text:
+            sim = SequenceMatcher(None, last_text, merged_text).ratio()
+            if sim >= text_dedup_ratio and item.diff_score < 0.22:
+                continue
+
+        if merged_text:
+            last_text = merged_text
+        cleaned.append(item)
+
+    for idx, it in enumerate(cleaned, start=1):
+        it.index = idx
+    split_ocr_subtitle_and_screen(
+        cleaned,
+        sub_band=sub_band,
+        author_name=author_name,
+        remove_watermarks=remove_watermarks,
+        dedup_rolling_subs=dedup_rolling_subs,
+    )
+    return cleaned
+
+
+def _load_badge_font(size: int = 18) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    candidates = [
+        Path(r"C:\Windows\Fonts\msyh.ttc"),
+        Path(r"C:\Windows\Fonts\segoeui.ttf"),
+        Path(r"C:\Windows\Fonts\arial.ttf"),
+    ]
+    for font_path in candidates:
+        if font_path.exists():
+            try:
+                return ImageFont.truetype(str(font_path), size=size)
+            except OSError:
+                continue
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def build_contact_sheet(batch: list[KeyframeItem], cols: int = 2, tile_w: int = 640) -> bytes:
+    cols = max(1, int(cols))
+    # 严格限制拼图总宽 <= 1280px，显著缩短本地 9B 视觉模型单批推理耗时
+    tile_w = min(int(tile_w), max(320, 1280 // cols))
+    font = _load_badge_font(size=20)
+    tiles: list[Image.Image] = []
+    tile_h = 360
+    for item in batch:
+        im = Image.open(item.frame_path).convert("RGB")
+        ratio = tile_w / im.width
+        h = int(im.height * ratio)
+        tile_h = max(tile_h, h)
+        im = im.resize((tile_w, h), Image.Resampling.LANCZOS)
+        draw = ImageDraw.Draw(im)
+        badge = f"#{item.index} [{item.timestamp_str}]"
+        bbox = draw.textbbox((0, 0), badge, font=font)
+        tw = bbox[2] - bbox[0]
+        th = bbox[3] - bbox[1]
+        pad_x, pad_y = 10, 6
+        x0, y0 = 8, 8
+        draw.rounded_rectangle(
+            [(x0, y0), (x0 + tw + pad_x * 2, y0 + th + pad_y * 2)],
+            radius=8,
+            fill=(15, 18, 24),
+        )
+        draw.text((x0 + pad_x - bbox[0], y0 + pad_y - bbox[1]), badge, fill=(255, 235, 120), font=font)
+        tiles.append(im)
+
+    rows = math.ceil(len(tiles) / cols)
+    canvas = Image.new("RGB", (cols * tile_w, rows * tile_h), (24, 24, 28))
+    for i, tile in enumerate(tiles):
+        r, c = divmod(i, cols)
+        canvas.paste(tile, (c * tile_w, r * tile_h))
+
+    buf = BytesIO()
+    canvas.save(buf, format="JPEG", quality=82)
+    return buf.getvalue()
+
+
+def build_vlm_request_payload(
+    batch: list[KeyframeItem],
+    b64: str,
+    model: str,
+    prompt_mode: str = "standard",
+    no_think: bool = True,
+    extract_text_and_subs: bool = False,
+) -> dict[str, Any]:
+    """构造视觉模型请求载荷；支持标准摘要、无障碍客观口述及关闭离线 OCR 时的结构化文字/硬字幕提取。"""
+    ids_hint = ", ".join(f"#{x.index}({x.timestamp_str})" for x in batch)
+    ocr_context = "\n".join(
+        f"#{x.index} [{x.timestamp_str}] OCR参考: {x.ocr_text[:200] or '无明显文字'}"
+        for x in batch
+    )
+    if prompt_mode == "accessible_ad":
+        desc_style = (
+            "以盲人口述影像（无障碍客观口述）风格客观描述画面主体、人物动作、"
+            "空间位置变化、场景切换与关键屏幕文字（50到110字），严禁主观脑补、评价或废话寒暄"
+        )
+    else:
+        desc_style = (
+            "简洁中文画面描述（40到90字），重点说明画面主体、颜色氛围、界面或物件、人物表情动作及视觉反差"
+        )
+
+    think_prefix = "/no_think\n请直接输出最终 JSON，不要输出思考过程。\n" if no_think else ""
+    if extract_text_and_subs:
+        prompt = (
+            f"{think_prefix}这是一张按编号拼接的视频关键帧网格图，包含格子: {ids_hint}。\n"
+            "当前已关闭本地 OCR，请同时识别画面描述、画面正文文字与画面底部硬字幕。\n"
+            "请严格输出 JSON 对象，键为格子编号数字字符串（如 \"1\"），值为对象：\n"
+            "{\"visual_desc\": \"...\", \"screen_text\": \"画面正文/标题/PPT文字（无则空串）\", \"subtitle_text\": \"画面底部硬字幕/对话字幕（无则空串）\"}\n"
+            f"其中 visual_desc 要求：{desc_style}。"
+        )
+    else:
+        prompt = (
+            f"{think_prefix}这是一张按编号拼接的视频关键帧网格图，包含格子: {ids_hint}。\n"
+            "请严格输出 JSON 对象，键为格子编号数字字符串（如 \"1\"），"
+            f"值为{desc_style}；不要重复照抄已有 OCR 文字，仅纠正明显漏字或误读。\n"
+            f"已有本地 OCR 参考:\n{ocr_context}"
+        )
+
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                ],
+            }
+        ],
+        "temperature": 0.2,
+    }
+    if no_think:
+        payload["extra_body"] = {
+            "enable_thinking": False,
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
+    return payload
+
+
+def _apply_vlm_parsed_batch(batch: list[KeyframeItem], raw: str) -> None:
+    """解析 VLM 返回的 JSON，兼容结构化 dict 与纯字符串两种格式。"""
+    m = re.search(r"\{[\s\S]*\}", str(raw or ""))
+    if not m:
+        return
+    try:
+        parsed: dict[str, Any] = json.loads(m.group(0))
+    except json.JSONDecodeError:
+        return
+    if not isinstance(parsed, dict):
+        return
+    for item in batch:
+        val = parsed.get(str(item.index))
+        if val is None:
+            val = parsed.get(f"#{item.index}")
+        if isinstance(val, dict):
+            desc = str(val.get("visual_desc") or val.get("desc") or "").strip()
+            screen = str(val.get("screen_text") or "").strip()
+            sub = str(val.get("subtitle_text") or "").strip()
+            if desc:
+                item.visual_desc = desc
+            if screen:
+                item.screen_text = screen
+            if sub:
+                item.subtitle_text = sub
+            if not item.ocr_text and (screen or sub):
+                item.ocr_text = " | ".join(p for p in (screen, sub) if p)
+        elif isinstance(val, str) and val.strip():
+            item.visual_desc = val.strip()
+
+
+def extract_vlm_hard_subtitles(items: list[KeyframeItem]) -> list[dict[str, Any]]:
+    """当关闭离线 OCR 时，将视觉模型识别出的 subtitle_text 按相邻相似度去重汇总为 hard_subtitles。"""
+    subs: list[dict[str, Any]] = []
+    for item in items:
+        text = str(item.subtitle_text or "").strip()
+        if not text:
+            continue
+        if subs and SequenceMatcher(None, subs[-1]["text"], text).ratio() >= 0.85:
+            subs[-1]["end_sec"] = round(float(item.timestamp_sec), 2)
+            subs[-1]["end_str"] = fmt_ts(float(item.timestamp_sec))
+            continue
+        ts = round(float(item.timestamp_sec), 2)
+        ts_str = fmt_ts(ts)
+        subs.append(
+            {
+                "start_sec": ts,
+                "end_sec": ts,
+                "start_str": ts_str,
+                "end_str": ts_str,
+                "text": text,
+                "source": "vlm_vision",
+            }
+        )
+    return subs
+
+
+def describe_with_vlm(
+    items: list[KeyframeItem],
+    base_url: str = "",
+    api_key: str = "",
+    model: str = "",
+    batch_size: int = 4,
+    prompt_mode: str = "standard",
+    no_think: bool = True,
+    pool_client: Any = None,
+    extract_text_and_subs: bool = False,
+    cancel_event: threading.Event | None = None,
+    progress_cb: ProgressCallback | None = None,
+) -> None:
+    if pool_client is None and OpenAI is None:
+        _emit(progress_cb, 3, 82, "未安装 openai SDK，跳过视觉模型描述。")
+        return
+    if not items:
+        return
+
+    batch_size = max(1, min(9, int(batch_size)))
+    client = OpenAI(base_url=base_url, api_key=api_key) if pool_client is None else None
+    total_batches = math.ceil(len(items) / batch_size)
+    mode_tag = "无障碍口述" if prompt_mode == "accessible_ad" else "标准摘要"
+    if extract_text_and_subs:
+        mode_tag = f"{mode_tag}+文字/硬字幕"
+    for b_idx, start in enumerate(range(0, len(items), batch_size), start=1):
+        _check_cancel(cancel_event)
+        batch = items[start : start + batch_size]
+        _emit(progress_cb, 3, 62 + int((b_idx / total_batches) * 20), f"拼图视觉分析批次 {b_idx}/{total_batches}（{mode_tag}）...")
+        sheet_bytes = build_contact_sheet(batch, cols=2)
+        b64 = base64.b64encode(sheet_bytes).decode("ascii")
+        payload = build_vlm_request_payload(
+            batch,
+            b64,
+            model or "vision",
+            prompt_mode=prompt_mode,
+            no_think=no_think,
+            extract_text_and_subs=extract_text_and_subs,
+        )
+
+        if pool_client is not None:
+            raw, note = pool_client.chat_completion(
+                messages=payload["messages"],
+                capability="vision",
+                thinking_override=("off" if no_think else "on"),
+                temperature=0.2,
+                timeout=45.0,
+                log_fn=lambda m: _emit(progress_cb, 3, 62 + int((b_idx / total_batches) * 20), m),
+            )
+            if not raw:
+                _emit(progress_cb, 3, 62 + int((b_idx / total_batches) * 20), f"API 轮换池批次 {b_idx} 未返回内容：{note}")
+                continue
+            if b_idx == 1 and note:
+                _emit(progress_cb, 3, 62 + int((b_idx / total_batches) * 20), f"视觉池：{note}")
+            _apply_vlm_parsed_batch(batch, raw)
+            continue
+
+        assert client is not None
+        try:
+            resp = client.chat.completions.create(**payload)
+        except Exception as exc:
+            err_msg = str(exc).lower()
+            if "extra_body" in payload and any(k in err_msg for k in ("extra_body", "enable_thinking", "chat_template_kwargs", "unknown", "unrecognized", "400", "422")):
+                fallback_payload = {k: v for k, v in payload.items() if k != "extra_body"}
+                resp = client.chat.completions.create(**fallback_payload)
+            else:
+                raise
+        raw = (resp.choices[0].message.content or "").strip()
+        _apply_vlm_parsed_batch(batch, raw)
+
+
+def normalize_video_url(raw: str) -> str:
+    """标准化 B 站 BV 号、短链或常见视频链接，并仅放行 http/https 公开地址。"""
+    text = str(raw or "").strip()
+    if not text:
+        raise ValueError("视频链接不能为空")
+    if _BV_RE.match(text):
+        return f"https://www.bilibili.com/video/{text}"
+    if "://" not in text and any(text.lower().startswith(h) for h in _BARE_HOSTS):
+        text = "https://" + text
+    parsed = urlparse(text)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"不支持的视频链接格式: {raw}")
+    return text
+
+
+def _pick_best_subtitle(dl_dir: Path) -> Path | None:
+    candidates = [p for p in dl_dir.iterdir() if p.is_file() and p.suffix.lower() in (".srt", ".vtt")]
+    if not candidates:
+        return None
+
+    def rank(p: Path) -> tuple[int, int, int]:
+        low = p.name.lower()
+        is_ai = 1 if is_ai_subtitle_path(p) else 0
+        for idx, tag in enumerate(_SUB_LANG_PRIORITY):
+            if f".{tag}." in low or f".{tag}-" in low or f".{tag}_" in low:
+                return (is_ai, idx, 0 if p.suffix.lower() == ".srt" else 1)
+        return (is_ai, len(_SUB_LANG_PRIORITY), 0 if p.suffix.lower() == ".srt" else 1)
+
+    candidates.sort(key=rank)
+    return candidates[0]
+
+
+def _pick_downloaded_video(dl_dir: Path) -> Path | None:
+    exts = (".mp4", ".mkv", ".webm", ".mov", ".flv")
+    candidates = [p for p in dl_dir.iterdir() if p.is_file() and p.suffix.lower() in exts]
+    if not candidates:
+        return None
+    candidates.sort(key=lambda p: p.stat().st_size, reverse=True)
+    return candidates[0]
+
+
+def _is_cookie_db_error(exc: Exception) -> bool:
+    """识别 Windows Chrome/Edge Cookie 数据库锁占、无法复制或 DPAPI/App-Bound 解密失败。"""
+    msg = str(exc).lower()
+    markers = (
+        "could not copy",
+        "cookie database",
+        "cookiesfrombrowser",
+        "dpapi",
+        "app-bound",
+        "failed to decrypt",
+        "decrypt chrome",
+        "decrypt edge",
+    )
+    if any(m in msg for m in markers):
+        return True
+    return "cookie" in msg and ("locked" in msg or "permission denied" in msg or "being used" in msg)
+
+
+# B 站多 CDN 换源与多线程 Range 下载策略借鉴 MIT 开源项目 MrTangLuyao/Bilibili-thread-ripper。
+BILI_CDN_POOLS: dict[str, list[str]] = {
+    "overseas": [
+        "upos-sz-mirrorcosov.bilivideo.com",
+        "upos-sz-mirroraliov.bilivideo.com",
+        "cn-hk-eq-01-01.bilivideo.com",
+        "cn-hk-eq-01-03.bilivideo.com",
+    ],
+    "cn": [
+        "upos-sz-mirrorali.bilivideo.com",
+        "upos-sz-mirrorhw.bilivideo.com",
+        "upos-sz-mirrorbos.bilivideo.com",
+        "upos-sz-mirrorcos.bilivideo.com",
+        "upos-sz-mirror08c.bilivideo.com",
+        "upos-sz-mirrorbd.bilivideo.com",
+    ],
+}
+_BILI_SLOW_HOSTS = ("mcdn.", "szbdyd.com", "mountaintoys.cn")
+_DESKTOP_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+
+def is_bilibili_url(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return host.endswith("bilibili.com") or host.endswith("b23.tv") or host.endswith("bilivideo.com")
+
+
+def is_slow_mcdn_url(url: str) -> bool:
+    """过滤 MCDN / P2P 慢节点。"""
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    path = (parsed.path or "").lower()
+    query = (parsed.query or "").lower()
+    if any(m in host for m in _BILI_SLOW_HOSTS):
+        return True
+    if "/v1/resource/" in path or "os=mcdn" in query:
+        return True
+    return False
+
+
+def build_bili_cdn_candidates(raw_urls: list[str], cdn_mode: str = "overseas") -> list[str]:
+    """剔除慢节点并将普通直链换源至选定 CDN 池，保留原链/akamaized 兜底。"""
+    clean_raw = [u for u in raw_urls if u and not is_slow_mcdn_url(u)]
+    pool = BILI_CDN_POOLS.get(cdn_mode, BILI_CDN_POOLS["overseas"])
+    seen: set[str] = set()
+    ordered: list[str] = []
+
+    def _push(u: str) -> None:
+        if u and u not in seen:
+            seen.add(u)
+            ordered.append(u)
+
+    for src in clean_raw:
+        parsed = urlparse(src)
+        host = (parsed.hostname or "").lower()
+        if "akamaized" not in host and host.endswith("bilivideo.com"):
+            for mirror_host in pool:
+                _push(urlunparse(parsed._replace(netloc=mirror_host)))
+    for src in clean_raw:
+        _push(src)
+    # 若全部被判定为慢节点，仍保留原地址做最后兜底
+    if not ordered:
+        for src in raw_urls:
+            _push(src)
+    return ordered
+
+
+def _parse_content_range_total(header_val: str | None) -> int | None:
+    if not header_val:
+        return None
+    m = re.search(r"bytes\s+\d+-\d+/(\d+)", header_val, re.I)
+    return int(m.group(1)) if m else None
+
+
+def download_range_multithreaded(
+    candidate_urls: list[str],
+    dst_path: Path,
+    threads: int = 8,
+    chunk_size: int = 1024 * 1024,
+    headers: dict[str, str] | None = None,
+    progress_cb: ProgressCallback | None = None,
+    timeout: float = 12.0,
+) -> dict[str, Any]:
+    """纯标准库 HTTP Byte Range 多线程并发下载；连续 2 次 0 字节失败自动拉黑节点。"""
+    if not candidate_urls:
+        raise RuntimeError("无可用直链候选节点")
+    threads = max(1, min(16, int(threads)))
+    chunk_size = max(256 * 1024, int(chunk_size))
+    req_headers = {"User-Agent": _DESKTOP_UA, "Referer": "https://www.bilibili.com/"}
+    if headers:
+        for k, v in headers.items():
+            # 严禁夹带未授权 Cookie
+            if k.lower() != "cookie":
+                req_headers[k] = v
+
+    t0 = time.perf_counter()
+    fail_lock = threading.Lock()
+    zero_byte_fails: dict[str, int] = {}
+    blacklisted: set[str] = set()
+
+    def _host_key(u: str) -> str:
+        return (urlparse(u).netloc or u).lower()
+
+    def _record_zero_fail(u: str) -> None:
+        hk = _host_key(u)
+        with fail_lock:
+            cnt = zero_byte_fails.get(hk, 0) + 1
+            zero_byte_fails[hk] = cnt
+            if cnt >= 2:
+                blacklisted.add(hk)
+
+    def _healthy_urls() -> list[str]:
+        with fail_lock:
+            return [u for u in candidate_urls if _host_key(u) not in blacklisted]
+
+    # 1. 探测 Range 206 与总长度
+    total_size: int | None = None
+    for cand in candidate_urls:
+        if _host_key(cand) in blacklisted:
+            continue
+        probe_h = {**req_headers, "Range": "bytes=0-0"}
+        try:
+            req = Request(cand, headers=probe_h, method="GET")
+            with urlopen(req, timeout=timeout) as resp:
+                status = getattr(resp, "status", resp.getcode())
+                sample = resp.read(1)
+                if status != 206:
+                    raise RuntimeError(f"节点不支持 HTTP 206（状态码 {status}）")
+                if not sample:
+                    _record_zero_fail(cand)
+                    continue
+                total = _parse_content_range_total(resp.headers.get("Content-Range"))
+                if total and total > 0:
+                    total_size = total
+                    break
+        except Exception as exc:
+            if "不支持 HTTP 206" in str(exc):
+                continue
+            _record_zero_fail(cand)
+            continue
+
+    if not total_size:
+        raise RuntimeError("所有候选节点均不支持 HTTP 206 Range 或返回空数据")
+
+    ranges: list[tuple[int, int, int]] = []
+    pos = 0
+    idx = 0
+    while pos < total_size:
+        end = min(total_size - 1, pos + chunk_size - 1)
+        ranges.append((idx, pos, end))
+        pos = end + 1
+        idx += 1
+
+    done_lock = threading.Lock()
+    done_bytes = {"val": 0}
+    last_emit = {"pct": -1}
+
+    def _fetch_chunk(item: tuple[int, int, int]) -> tuple[int, bytes]:
+        c_idx, start, end = item
+        expected = end - start + 1
+        for round_no in range(2):
+            pool = _healthy_urls()
+            if not pool:
+                raise RuntimeError("全部 CDN 节点均被拉黑，终止分片下载")
+            # 不同分片错峰分配节点实现多节点并发
+            rotated = pool[(c_idx + round_no) % len(pool):] + pool[:(c_idx + round_no) % len(pool)]
+            for cand in rotated:
+                hk = _host_key(cand)
+                with fail_lock:
+                    if hk in blacklisted:
+                        continue
+                try:
+                    req = Request(cand, headers={**req_headers, "Range": f"bytes={start}-{end}"}, method="GET")
+                    with urlopen(req, timeout=timeout) as resp:
+                        status = getattr(resp, "status", resp.getcode())
+                        data = resp.read()
+                        if status != 206:
+                            raise RuntimeError(f"非 206 响应: {status}")
+                        if len(data) == 0:
+                            _record_zero_fail(cand)
+                            continue
+                        if len(data) != expected:
+                            raise RuntimeError(f"分片长度不符: {len(data)} != {expected}")
+                        with fail_lock:
+                            zero_byte_fails[hk] = 0
+                        with done_lock:
+                            done_bytes["val"] += len(data)
+                            pct = int(round((done_bytes["val"] / total_size) * 100))
+                            if progress_cb and pct != last_emit["pct"] and (pct % 10 == 0 or pct in (1, 100)):
+                                last_emit["pct"] = pct
+                                elapsed_now = max(0.05, time.perf_counter() - t0)
+                                mbps = (done_bytes["val"] / 1024 / 1024) / elapsed_now
+                                _emit(
+                                    progress_cb,
+                                    0,
+                                    3 + int((pct / 100.0) * 16),
+                                    f"[0/4] 多线程直下 {pct}%（{mbps:.2f} MB/s，{threads} 线程）",
+                                )
+                        return c_idx, data
+                except Exception:
+                    continue
+        raise RuntimeError(f"分片 #{c_idx} ({start}-{end}) 全部节点重试失败")
+
+    chunks: dict[int, bytes] = {}
+    with ThreadPoolExecutor(max_workers=threads) as pool:
+        futures = [pool.submit(_fetch_chunk, rg) for rg in ranges]
+        for fut in as_completed(futures):
+            c_idx, payload = fut.result()
+            chunks[c_idx] = payload
+
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    with dst_path.open("wb") as fh:
+        for i in range(len(ranges)):
+            fh.write(chunks[i])
+
+    elapsed = max(0.001, time.perf_counter() - t0)
+    speed_mbps = (total_size / 1024 / 1024) / elapsed
+    return {
+        "bytes": total_size,
+        "elapsed_sec": elapsed,
+        "speed_mbps": speed_mbps,
+        "blacklisted_nodes": sorted(blacklisted),
+        "threads": threads,
+    }
+
+
+def _select_bili_video_format(info: dict[str, Any], quality: str) -> dict[str, Any] | None:
+    """从 yt-dlp 元信息挑选纯视频流（免音轨与合流），按清晰度上限就近匹配。"""
+    cap_h = {"480p": 480, "720p": 720, "1080p": 1080}.get(quality, 99999)
+    fmts = info.get("formats") or []
+    video_only = [
+        f for f in fmts
+        if f.get("url") and f.get("vcodec") not in (None, "none") and (f.get("acodec") in (None, "none"))
+    ]
+    pool = video_only or [f for f in fmts if f.get("url") and f.get("vcodec") not in (None, "none")]
+    if not pool:
+        return None
+    within = [f for f in pool if (f.get("height") or 0) <= cap_h]
+    chosen_pool = within or pool
+    chosen_pool.sort(
+        key=lambda f: (
+            int(f.get("height") or 0),
+            1 if (f.get("ext") or "").lower() == "mp4" else 0,
+            float(f.get("tbr") or 0.0),
+        ),
+        reverse=True,
+    )
+    return chosen_pool[0]
+
+
+def download_video_with_ytdlp(
+    url: str,
+    out_dir: Path,
+    quality: str = "720p",
+    browser_cookies: str = "none",
+    cookies_file: str = "",
+    bili_cdn: str = "overseas",
+    bili_threads: int = 8,
+    cancel_event: threading.Event | None = None,
+    progress_cb: ProgressCallback | None = None,
+) -> dict[str, Any]:
+    """拉取公开视频与可选字幕：B 站优先多 CDN 多线程纯视频流直下，其余或异常自动回退原生 yt-dlp。"""
+    if yt_dlp is None:
+        raise RuntimeError("未安装 yt-dlp，请先在独立虚拟环境中安装 yt-dlp")
+    _check_cancel(cancel_event)
+
+    t0 = time.perf_counter()
+    clean_url = normalize_video_url(url)
+    fmt = _QUALITY_FORMATS.get(quality, _QUALITY_FORMATS["720p"])
+    dl_dir = out_dir / "_dl_tmp"
+    dl_dir.mkdir(parents=True, exist_ok=True)
+    ffmpeg_bin = shutil.which("ffmpeg")
+    cookie_file_clean = str(cookies_file or "").strip()
+    has_cookie_file = bool(cookie_file_clean and Path(cookie_file_clean).expanduser().is_file())
+    has_browser_cookie = browser_cookies in _SUPPORTED_BROWSERS and not has_cookie_file
+    has_auth = has_cookie_file or has_browser_cookie
+    last_pct = {"val": -1}
+    downgrade_msg = "浏览器正在运行导致 Cookie 库被锁定，已自动切换为无登录态继续抓取，并按需回落至游客最高可用清晰度"
+
+    def _hook(d: dict[str, Any]) -> None:
+        status = d.get("status")
+        if status == "downloading":
+            total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+            done = d.get("downloaded_bytes") or 0
+            ratio = (done / total) if total > 0 else 0.0
+            dl_pct = int(round(ratio * 100))
+            if dl_pct != last_pct["val"] and (dl_pct % 5 == 0 or dl_pct in (1, 100)):
+                last_pct["val"] = dl_pct
+                speed = d.get("speed")
+                speed_txt = f" {speed / 1024 / 1024:.2f} MB/s" if speed else ""
+                _emit(progress_cb, 0, 2 + int(ratio * 16), f"[0/4] 下载视频 {dl_pct}%{speed_txt}")
+        elif status == "finished":
+            _emit(progress_cb, 0, 19, "[0/4] 媒体流下载完成，正在收尾封装...")
+
+    def _build_opts(with_subs: bool, use_auth: bool, skip_download: bool = False) -> dict[str, Any]:
+        opts: dict[str, Any] = {
+            "format": fmt,
+            "outtmpl": str(dl_dir / "source.%(ext)s"),
+            "noplaylist": True,
+            "quiet": True,
+            "no_warnings": True,
+            "noprogress": True,
+            "progress_hooks": [_hook],
+            "merge_output_format": "mp4",
+            "ignoreerrors": False,
+            "skip_download": skip_download,
+        }
+        if ffmpeg_bin:
+            opts["ffmpeg_location"] = str(Path(ffmpeg_bin).parent)
+        if with_subs:
+            opts.update(
+                {
+                    "writesubtitles": True,
+                    "writeautomaticsub": True,
+                    "subtitleslangs": ["ai-zh", "zh-Hans", "zh-CN", "zh", "en.*", "en"],
+                    "subtitlesformat": "srt/vtt/best",
+                }
+            )
+        if use_auth:
+            if has_cookie_file:
+                opts["cookiefile"] = str(Path(cookie_file_clean).expanduser())
+            elif browser_cookies in _SUPPORTED_BROWSERS:
+                opts["cookiesfrombrowser"] = (browser_cookies,)
+        return opts
+
+    def _extract_once(with_subs: bool, use_auth: bool, skip_download: bool = False) -> dict[str, Any] | None:
+        with yt_dlp.YoutubeDL(_build_opts(with_subs=with_subs, use_auth=use_auth, skip_download=skip_download)) as ydl:
+            return ydl.extract_info(clean_url, download=not skip_download)
+
+    info: dict[str, Any] | None = None
+    video_path: Path | None = None
+    fast_label = ""
+    effective_auth = has_auth
+
+    # B 站优先走多 CDN 换源 + 多线程纯视频流直下（免音轨下载与 FFmpeg 合流）
+    if is_bilibili_url(clean_url) and bili_cdn in ("overseas", "cn"):
+        mode_name = "海外" if bili_cdn == "overseas" else "大陆"
+        _emit(progress_cb, 0, 2, f"[0/4] 正在解析 B 站纯视频流直链（{mode_name}节点 / {quality}）...")
+        try:
+            try:
+                info = _extract_once(with_subs=False, use_auth=effective_auth, skip_download=True)
+            except Exception as exc:
+                if has_browser_cookie and _is_cookie_db_error(exc):
+                    _emit(progress_cb, 0, 3, f"[0/4] {downgrade_msg}")
+                    effective_auth = False
+                    info = _extract_once(with_subs=False, use_auth=False, skip_download=True)
+                else:
+                    raise
+
+            chosen = _select_bili_video_format(info or {}, quality) if info else None
+            if not chosen:
+                raise RuntimeError("未找到可用的纯视频流地址")
+            raw_urls = [str(chosen["url"])]
+            for extra in chosen.get("backup_url") or []:
+                if isinstance(extra, str):
+                    raw_urls.append(extra)
+            cands = build_bili_cdn_candidates(raw_urls, cdn_mode=bili_cdn)
+            dst_ext = chosen.get("ext") or "mp4"
+            dst_video = dl_dir / f"source.{dst_ext}"
+            dl_stat = download_range_multithreaded(
+                cands,
+                dst_video,
+                threads=bili_threads,
+                headers={"Referer": "https://www.bilibili.com/"},
+                progress_cb=progress_cb,
+            )
+            video_path = dst_video
+            fast_label = f"B 站{mode_name} {dl_stat['threads']} 线程，约 {dl_stat['speed_mbps']:.1f} MB/s"
+            # 轻量独立拉取字幕（失败不阻断）
+            try:
+                with yt_dlp.YoutubeDL(_build_opts(with_subs=True, use_auth=effective_auth, skip_download=True)) as ydl:
+                    ydl.extract_info(clean_url, download=True)
+            except Exception:
+                pass
+        except Exception as fast_exc:
+            _emit(progress_cb, 0, 4, f"[0/4] B 站多线程加速未命中（{type(fast_exc).__name__}），无缝回退原生 yt-dlp...")
+            video_path = None
+
+    # 原生 yt-dlp 兜底路径（非 B 站、选原生或快速路径回退）
+    if video_path is None:
+        _emit(progress_cb, 0, 2, f"[0/4] 正在通过原生 yt-dlp 解析链接（清晰度 {quality}）...")
+        try:
+            info = _extract_once(with_subs=True, use_auth=effective_auth)
+        except Exception as exc:
+            if has_browser_cookie and effective_auth and _is_cookie_db_error(exc):
+                _emit(progress_cb, 0, 4, f"[0/4] {downgrade_msg}")
+                effective_auth = False
+                try:
+                    info = _extract_once(with_subs=True, use_auth=False)
+                except Exception:
+                    if _pick_downloaded_video(dl_dir) is None:
+                        _emit(progress_cb, 0, 5, "[0/4] 无登录态字幕拉取失败，继续仅下载游客视频流...")
+                        info = _extract_once(with_subs=False, use_auth=False)
+            elif _pick_downloaded_video(dl_dir) is None:
+                _emit(progress_cb, 0, 4, "[0/4] 字幕拉取失败，回退为仅下载视频流...")
+                try:
+                    info = _extract_once(with_subs=False, use_auth=effective_auth)
+                except Exception as exc2:
+                    if has_browser_cookie and effective_auth and _is_cookie_db_error(exc2):
+                        _emit(progress_cb, 0, 5, f"[0/4] {downgrade_msg}")
+                        info = _extract_once(with_subs=False, use_auth=False)
+                    else:
+                        raise
+        video_path = _pick_downloaded_video(dl_dir)
+        if video_path is None:
+            raise RuntimeError("yt-dlp 未产出可用视频文件")
+        fast_label = "原生 yt-dlp"
+
+    sub_path = _pick_best_subtitle(dl_dir)
+    stage0_sec = round(time.perf_counter() - t0, 2)
+    sub_hint = f"命中字幕 {sub_path.name}" if sub_path is not None else "无公开字幕，已平滑跳过"
+    _emit(progress_cb, 0, 20, f"[0/4] 完成，耗时 {stage0_sec:.1f}s（{fast_label}｜{sub_hint}）")
+
+    title = str((info or {}).get("title") or video_path.stem).strip()
+    duration_sec = (info or {}).get("duration")
+    width = (info or {}).get("width")
+    height = (info or {}).get("height")
+    resolution = f"{width}x{height}" if width and height else str((info or {}).get("resolution") or quality)
+
+    raw_aid = (info or {}).get("aid") or (info or {}).get("id")
+    aid_val = int(raw_aid) if isinstance(raw_aid, int) or (isinstance(raw_aid, str) and raw_aid.isdigit()) else None
+
+    return {
+        "video_path": video_path,
+        "sub_path": sub_path,
+        "dl_dir": dl_dir,
+        "stage0_sec": stage0_sec,
+        "aid": aid_val,
+        "source_meta": {
+            "title": title,
+            "url": clean_url,
+            "duration_sec": float(duration_sec) if duration_sec else None,
+            "resolution": resolution,
+        },
+    }
+
+
+_MIXIN_KEY_ENC_TAB = [
+    46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35,
+    27, 43, 5, 49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13,
+    37, 48, 7, 16, 24, 55, 40, 61, 26, 17, 0, 1, 60, 51, 30, 4,
+    22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52,
+]
+_BILI_RISK_CODES = {
+    -401: "需要登录态认证（-401）",
+    -412: "触发请求前置拦截（-412）",
+    -352: "触发风控校验（-352）",
+    12002: "评论区已关闭（12002）",
+}
+
+
+def _extract_bvid(url: str) -> str:
+    m = re.search(r"(BV[0-9A-Za-z]{10})", url, re.I)
+    return m.group(1) if m else ""
+
+
+MAX_COOKIE_FILE_BYTES = 5 * 1024 * 1024  # 5 MiB
+_COOKIE_SCAN_SKIP_DIRS = {".venv", ".git", ".secrets", "runs", "__pycache__", "node_modules"}
+
+
+def chrome_cookies_to_netscape(cookies: list[dict[str, Any]]) -> str:
+    """将 Chrome MV3 chrome.cookies.getAll() JSON 数组转为标准 Netscape cookies.txt 文本（严禁打印原文）。"""
+    if not isinstance(cookies, list) or not cookies:
+        raise ValueError("cookies 必须为非空数组")
+    lines = ["# Netscape HTTP Cookie File", ""]
+    count = 0
+    for raw in cookies:
+        if not isinstance(raw, dict):
+            continue
+        domain = re.sub(r"[\r\n\t]+", "", str(raw.get("domain") or "")).strip()
+        name = re.sub(r"[\r\n\t]+", "", str(raw.get("name") or "")).strip()
+        value = re.sub(r"[\r\n\t]+", "", str(raw.get("value") or ""))
+        if not domain or not name:
+            continue
+        path = re.sub(r"[\r\n\t]+", "", str(raw.get("path") or "/")).strip() or "/"
+        include_sub = "FALSE" if raw.get("hostOnly") is True else ("TRUE" if domain.startswith(".") else "FALSE")
+        secure = "TRUE" if raw.get("secure") else "FALSE"
+        exp_raw = raw.get("expirationDate")
+        try:
+            expires = max(0, int(round(float(exp_raw)))) if exp_raw is not None else 0
+        except (TypeError, ValueError):
+            expires = 0
+        lines.append(f"{domain}\t{include_sub}\t{path}\t{secure}\t{expires}\t{name}\t{value}")
+        count += 1
+    if count == 0:
+        raise ValueError("cookies 数组中未包含有效条目")
+    return "\n".join(lines) + "\n"
+
+
+def inspect_netscape_cookie_file(path: Path) -> dict[str, Any]:
+    """校验合法 Netscape cookies.txt 并返回脱敏状态（严禁返回或打印 Cookie 明文值）。"""
+    result: dict[str, Any] = {
+        "valid_netscape": False,
+        "has_bilibili": False,
+        "has_sessdata": False,
+        "sessdata_valid": False,
+        "size": 0,
+        "error": "",
+    }
+    try:
+        st = path.stat()
+    except OSError:
+        result["error"] = "文件不可读"
+        return result
+    if not path.is_file() or st.st_size <= 0 or st.st_size > MAX_COOKIE_FILE_BYTES:
+        result["error"] = "文件为空或超过 5 MB 限制"
+        return result
+    result["size"] = int(st.st_size)
+
+    try:
+        jar = MozillaCookieJar(str(path))
+        jar.load(ignore_discard=True, ignore_expires=True)
+    except Exception:
+        result["error"] = "非有效 Netscape cookies.txt 格式"
+        return result
+
+    now_ts = time.time()
+    cookies_list = list(jar)
+    if not cookies_list:
+        result["error"] = "文件中未包含有效 Cookie 条目"
+        return result
+
+    result["valid_netscape"] = True
+    for c in cookies_list:
+        domain = (c.domain or "").lower()
+        if "bilibili.com" in domain:
+            result["has_bilibili"] = True
+            if c.name == "SESSDATA" and bool(c.value):
+                result["has_sessdata"] = True
+                if c.expires is None or c.expires == 0 or c.expires > now_ts:
+                    result["sessdata_valid"] = True
+    return result
+
+
+def scan_local_cookie_files(
+    project_dir: Path,
+    roots: list[tuple[str, Path]] | None = None,
+) -> list[dict[str, Any]]:
+    """仅扫描 4 个透明白名单目录（当前层 + 1 层），按有效 SESSDATA 优先及修改时间降序返回脱敏摘要。"""
+    if roots is None:
+        home = Path.home()
+        roots = [
+            ("项目目录", project_dir),
+            ("下载目录", home / "Downloads"),
+            ("桌面", home / "Desktop"),
+            ("文档", home / "Documents"),
+        ]
+
+    seen: set[str] = set()
+    found: list[dict[str, Any]] = []
+
+    def _check_file(fp: Path, dir_label: str) -> None:
+        try:
+            if fp.is_symlink() or not fp.is_file():
+                return
+            name_low = fp.name.lower()
+            if "cookie" not in name_low or fp.suffix.lower() != ".txt":
+                return
+            resolved = str(fp.resolve())
+            if resolved in seen:
+                return
+            seen.add(resolved)
+            st = fp.stat()
+            if st.st_size <= 0 or st.st_size > MAX_COOKIE_FILE_BYTES:
+                return
+            info = inspect_netscape_cookie_file(fp)
+            if not info["valid_netscape"]:
+                return
+            found.append(
+                {
+                    "filename": fp.name,
+                    "path": resolved,
+                    "dir_label": dir_label,
+                    "mtime": float(st.st_mtime),
+                    "mtime_str": time.strftime("%Y-%m-%d %H:%M", time.localtime(st.st_mtime)),
+                    "size": int(st.st_size),
+                    "has_bilibili": bool(info["has_bilibili"]),
+                    "has_sessdata": bool(info["has_sessdata"]),
+                    "sessdata_valid": bool(info["sessdata_valid"]),
+                }
+            )
+        except OSError:
+            return
+
+    for label, root in roots:
+        if not root or not root.exists() or not root.is_dir():
+            continue
+        try:
+            entries = list(root.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                if entry.is_symlink():
+                    continue
+                if entry.is_file():
+                    _check_file(entry, label)
+                elif entry.is_dir() and entry.name.lower() not in _COOKIE_SCAN_SKIP_DIRS:
+                    sub_label = f"{label}/{entry.name}"
+                    try:
+                        for sub_entry in entry.iterdir():
+                            if not sub_entry.is_symlink() and sub_entry.is_file():
+                                _check_file(sub_entry, sub_label)
+                    except OSError:
+                        continue
+            except OSError:
+                continue
+
+    found.sort(
+        key=lambda x: (
+            1 if x["sessdata_valid"] else 0,
+            1 if x["has_sessdata"] else 0,
+            1 if x["has_bilibili"] else 0,
+            float(x["mtime"]),
+        ),
+        reverse=True,
+    )
+    return found
+
+
+def _load_netscape_cookie_header(cookies_file: str) -> tuple[str, bool]:
+    """仅在用户显式提供 Netscape cookies.txt 时读取 bilibili 域 Cookie，严禁打印原文。"""
+    raw_path = str(cookies_file or "").strip()
+    if not raw_path:
+        return "", False
+    p = Path(raw_path).expanduser()
+    if not p.is_file():
+        return "", False
+    try:
+        jar = MozillaCookieJar(str(p))
+        jar.load(ignore_discard=True, ignore_expires=True)
+        pairs: list[str] = []
+        has_sessdata = False
+        for c in jar:
+            if "bilibili.com" in (c.domain or ""):
+                pairs.append(f"{c.name}={c.value}")
+                if c.name == "SESSDATA" and bool(c.value):
+                    has_sessdata = True
+        return "; ".join(pairs), has_sessdata
+    except Exception:
+        return "", False
+
+
+def _load_browser_cookie_header(browser_cookies: str) -> tuple[str, bool, str]:
+    """按需调用 yt_dlp 在内存中提取指定浏览器 bilibili.com 域 Cookie（不落盘、不打印原文）。"""
+    bname = str(browser_cookies or "none").strip().lower()
+    if bname not in _SUPPORTED_BROWSERS or yt_dlp is None:
+        return "", False, ""
+    try:
+        from yt_dlp.cookies import extract_cookies_from_browser
+
+        jar = extract_cookies_from_browser(bname)
+        pairs: list[str] = []
+        has_sessdata = False
+        for c in jar:
+            if "bilibili.com" in (getattr(c, "domain", "") or ""):
+                pairs.append(f"{c.name}={c.value}")
+                if c.name == "SESSDATA" and bool(c.value):
+                    has_sessdata = True
+        if not pairs:
+            return "", False, f"未在 {bname} 中找到 bilibili.com 登录 Cookie，评论已使用游客态"
+        return "; ".join(pairs), has_sessdata, ""
+    except Exception as exc:
+        if _is_cookie_db_error(exc):
+            return "", False, f"{bname} Cookie 库被锁定，评论已自动降级为游客态"
+        return "", False, f"读取 {bname} 登录态失败，评论已降级为游客态"
+
+
+_BUVID_CACHE: dict[str, str] = {"cookie": ""}
+_BUVID_LOCK = threading.Lock()
+
+
+def _bili_json_get(url: str, headers: dict[str, str], timeout: float = 8.0) -> dict[str, Any]:
+    req = Request(url, headers=headers, method="GET")
+    try:
+        with urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="ignore"))
+    except Exception as exc:
+        status = getattr(exc, "code", None)
+        if status is not None:
+            raise RuntimeError(f"HTTP {status}（{urlparse(url).path}）") from exc
+        raise
+
+
+def _sign_bili_wbi_params(params: dict[str, Any], img_key: str, sub_key: str) -> dict[str, str]:
+    raw_key = img_key + sub_key
+    mixin_key = "".join(raw_key[i] for i in _MIXIN_KEY_ENC_TAB if i < len(raw_key))[:32]
+    signed: dict[str, str] = {}
+    for k, v in params.items():
+        clean_v = re.sub(r"[!'()*]", "", str(v))
+        signed[str(k)] = clean_v
+    signed["wts"] = str(int(time.time()))
+    ordered = sorted(signed.items())
+    query = urlencode(ordered)
+    signed["w_rid"] = hashlib.md5((query + mixin_key).encode("utf-8")).hexdigest()
+    return signed
+
+
+def _fetch_bili_wbi_keys(headers: dict[str, str], timeout: float = 8.0) -> tuple[str, str] | None:
+    try:
+        nav = _bili_json_get("https://api.bilibili.com/x/web-interface/nav", headers=headers, timeout=timeout)
+        wbi = ((nav.get("data") or {}).get("wbi_img") or {})
+        img_url = str(wbi.get("img_url") or "")
+        sub_url = str(wbi.get("sub_url") or "")
+        if not img_url or not sub_url:
+            return None
+        img_key = Path(urlparse(img_url).path).stem
+        sub_key = Path(urlparse(sub_url).path).stem
+        if img_key and sub_key:
+            return img_key, sub_key
+    except Exception:
+        return None
+    return None
+
+
+def _fetch_bili_buvid_cookie(headers: dict[str, str], timeout: float = 8.0) -> str:
+    """调用 B 站公开 finger/spi 接口获取并缓存游客 buvid3/buvid4（避免 HTTP 412 拦截）。"""
+    with _BUVID_LOCK:
+        cached = _BUVID_CACHE.get("cookie") or ""
+    if cached:
+        return cached
+    try:
+        data = _bili_json_get("https://api.bilibili.com/x/frontend/finger/spi", headers=headers, timeout=timeout)
+        inner = data.get("data") or {}
+        parts = []
+        if inner.get("b_3"):
+            parts.append(f"buvid3={inner['b_3']}")
+        if inner.get("b_4"):
+            parts.append(f"buvid4={inner['b_4']}")
+        val = "; ".join(parts)
+        if val:
+            with _BUVID_LOCK:
+                _BUVID_CACHE["cookie"] = val
+        return val
+    except Exception:
+        return ""
+
+
+def _merge_cookie_headers(base_cookie: str, extra_cookie: str) -> str:
+    kv: dict[str, str] = {}
+    for blob in (extra_cookie, base_cookie):
+        for seg in str(blob or "").split(";"):
+            if "=" in seg:
+                k, v = seg.split("=", 1)
+                k = k.strip()
+                if k:
+                    kv[k] = v.strip()
+    return "; ".join(f"{k}={v}" for k, v in kv.items())
+
+
+def _clean_location(row: dict[str, Any]) -> str:
+    ctrl = row.get("reply_control") or {}
+    loc = str(ctrl.get("location") or "").strip()
+    return loc.replace("IP属地：", "").strip()
+
+
+def _parse_sub_reply_node(row: dict[str, Any], upper_mid: int | None, root_mid: int | None) -> dict[str, Any]:
+    member = row.get("member") or {}
+    content = row.get("content") or {}
+    mid_raw = member.get("mid")
+    mid_val = int(mid_raw) if str(mid_raw or "").isdigit() else None
+    msg = str(content.get("message") or "").strip()
+    reply_to_name = ""
+    m_to = re.match(r"^回复\s*@([^:\s：]+)\s*[:：]\s*", msg)
+    if m_to:
+        reply_to_name = m_to.group(1).strip()
+    return {
+        "rpid": str(row.get("rpid") or ""),
+        "parent": str(row.get("parent") or ""),
+        "root": str(row.get("root") or ""),
+        "dialog": str(row.get("dialog") or ""),
+        "author": str(member.get("uname") or "匿名").strip(),
+        "likes": int(row.get("like") or 0),
+        "ctime": int(row.get("ctime") or 0),
+        "content": msg,
+        "is_up": bool(upper_mid and mid_val == upper_mid),
+        "is_louzhu": bool(root_mid and mid_val == root_mid),
+        "location": _clean_location(row),
+        "reply_to_name": reply_to_name,
+        "is_missing": False,
+    }
+
+
+def build_reply_tree(root_rpid: str, flat_replies: list[dict[str, Any]], max_depth: int = 8) -> list[dict[str, Any]]:
+    """纯函数：按 parent 递归重建多级楼内套楼树（含防环、缺失父节点聚合占位与分支热度排序）。"""
+    root_id = str(root_rpid or "")
+    by_id: dict[str, dict[str, Any]] = {}
+    for raw in flat_replies:
+        rid = str(raw.get("rpid") or "")
+        if not rid or rid == root_id:
+            continue
+        node = dict(raw)
+        node["rpid"] = rid
+        node["parent"] = str(node.get("parent") or root_id)
+        node["children"] = []
+        by_id[rid] = node
+
+    # 聚合缺失父节点，避免断裂孤儿评论平铺失真
+    missing_parents: dict[str, dict[str, Any]] = {}
+    for node in list(by_id.values()):
+        pid = node["parent"]
+        if pid and pid != root_id and pid not in by_id and pid not in missing_parents:
+            target_name = node.get("reply_to_name") or ""
+            label = f"@{target_name} · 评论不在本页或已丢失" if target_name else "评论不在本页或已丢失"
+            missing_parents[pid] = {
+                "rpid": pid,
+                "parent": root_id,
+                "root": root_id,
+                "dialog": "",
+                "author": "已丢失/不在本页",
+                "likes": 0,
+                "ctime": max(0, int(node.get("ctime") or 0) - 1),
+                "content": label,
+                "is_up": False,
+                "is_louzhu": False,
+                "location": "",
+                "reply_to_name": "",
+                "is_missing": True,
+                "children": [],
+            }
+    for pid, mnode in missing_parents.items():
+        by_id[pid] = mnode
+
+    children_map: dict[str, list[dict[str, Any]]] = {}
+    for node in by_id.values():
+        pid = node["parent"]
+        if pid == root_id or pid not in by_id or pid == node["rpid"]:
+            pid = root_id
+        children_map.setdefault(pid, []).append(node)
+
+    def _attach(node: dict[str, Any], visited: set[str], depth: int) -> None:
+        if depth >= max_depth:
+            return
+        kids = [k for k in children_map.get(node["rpid"], []) if k["rpid"] not in visited]
+        kids.sort(key=lambda x: (int(x.get("ctime") or 0), str(x.get("rpid") or "")))
+        node["children"] = kids
+        for k in kids:
+            _attach(k, visited | {k["rpid"]}, depth + 1)
+
+    top_nodes = list(children_map.get(root_id, []))
+    for tnode in top_nodes:
+        _attach(tnode, {root_id, tnode["rpid"]}, 1)
+
+    def _branch_heat(node: dict[str, Any]) -> tuple[int, int]:
+        likes_sum = int(node.get("likes") or 0)
+        count = 1
+        for ch in node.get("children") or []:
+            cl, cc = _branch_heat(ch)
+            likes_sum += cl
+            count += cc
+        return likes_sum, count
+
+    top_nodes.sort(
+        key=lambda n: (
+            _branch_heat(n)[0] + _branch_heat(n)[1] * 12,
+            -int(n.get("ctime") or 0),
+        ),
+        reverse=True,
+    )
+    return top_nodes
+
+
+def _parse_bili_reply_node(
+    row: dict[str, Any],
+    upper_mid: int | None,
+    is_top: bool,
+    max_sub: int,
+) -> tuple[CommentItem, int | None]:
+    member = row.get("member") or {}
+    content = row.get("content") or {}
+    mid_raw = member.get("mid")
+    root_mid = int(mid_raw) if str(mid_raw or "").isdigit() else None
+    rcount = int(row.get("rcount") or 0)
+    inline_flat: list[dict[str, Any]] = []
+    for sub in row.get("replies") or []:
+        if isinstance(sub, dict):
+            inline_flat.append(_parse_sub_reply_node(sub, upper_mid, root_mid))
+    if max_sub >= 0 and len(inline_flat) > max_sub:
+        inline_flat = inline_flat[:max_sub]
+    root_rpid = str(row.get("rpid") or "")
+    item = CommentItem(
+        rpid=root_rpid,
+        author=str(member.get("uname") or "匿名").strip(),
+        likes=int(row.get("like") or 0),
+        content=str(content.get("message") or "").strip(),
+        ctime=int(row.get("ctime") or 0),
+        rcount=rcount,
+        location=_clean_location(row),
+        is_top=is_top,
+        is_up=bool(upper_mid and root_mid == upper_mid),
+        is_featured_thread=(rcount >= 5),
+        fetched_replies=len(inline_flat),
+        replies=inline_flat,
+        reply_tree=build_reply_tree(root_rpid, inline_flat) if inline_flat else [],
+    )
+    return item, root_mid
+
+
+def _sort_main_comments(items: list[CommentItem], comment_sort: str) -> list[CommentItem]:
+    if comment_sort == "replies":
+        return sorted(items, key=lambda c: (1 if c.is_top else 0, c.rcount, c.likes), reverse=True)
+    if comment_sort == "likes":
+        return sorted(items, key=lambda c: (1 if c.is_top else 0, c.likes, c.rcount), reverse=True)
+    # 综合热度：置顶优先，5+ 回复精品讨论串额外加权
+    return sorted(
+        items,
+        key=lambda c: (
+            1 if c.is_top else 0,
+            (200 if c.is_featured_thread else 0) + c.likes + c.rcount * 12,
+        ),
+        reverse=True,
+    )
+
+
+def fetch_bilibili_hot_comments(
+    url: str,
+    aid: int | None = None,
+    max_comments: int = 25,
+    max_sub_replies: int = 20,
+    comment_sort: str = "hot",
+    cookies_file: str = "",
+    browser_cookies: str = "none",
+    timeout: float = 8.0,
+    throttle_sec: float = 0.35,
+    cancel_event: threading.Event | None = None,
+    progress_cb: ProgressCallback | None = None,
+) -> tuple[list[CommentItem], float, str]:
+    """抓取 B 站热门主评与多级楼中楼树（Cookie 优先级：cookies_file > browser_cookies > 游客 buvid3/buvid4）。"""
+    if not is_bilibili_url(url):
+        return [], 0.0, "非 B 站链接，跳过热门评论抓取"
+    _check_cancel(cancel_event)
+
+    t0 = time.perf_counter()
+    max_comments = max(1, min(50, int(max_comments)))
+    max_sub_replies = max(0, min(100, int(max_sub_replies)))
+    bvid = _extract_bvid(url)
+    referer = f"https://www.bilibili.com/video/{bvid}/" if bvid else "https://www.bilibili.com/"
+    headers = {
+        "User-Agent": _DESKTOP_UA,
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+        "Referer": referer,
+        "Origin": "https://www.bilibili.com",
+    }
+
+    user_cookie = ""
+    is_logged_in = False
+    auth_label = "游客态(B站通常限首屏约3条)"
+    b_name = str(browser_cookies or "none").strip().lower()
+
+    file_cookie, file_has_sess = _load_netscape_cookie_header(cookies_file)
+    if file_cookie:
+        user_cookie = file_cookie
+        is_logged_in = file_has_sess
+        auth_label = "登录态(cookies.txt)" if file_has_sess else "Cookie文件(无SESSDATA)"
+    elif b_name in _SUPPORTED_BROWSERS:
+        br_cookie, br_has_sess, br_warn = _load_browser_cookie_header(b_name)
+        if br_warn:
+            _emit(progress_cb, 0, 20, br_warn)
+        if br_cookie:
+            user_cookie = br_cookie
+            is_logged_in = br_has_sess
+            auth_label = f"登录态({b_name})" if br_has_sess else f"浏览器Cookie({b_name},无SESSDATA)"
+
+    has_buvid = "buvid3=" in user_cookie.lower()
+    if not has_buvid:
+        guest_buvid = _fetch_bili_buvid_cookie(headers, timeout=timeout)
+        merged = _merge_cookie_headers(user_cookie, guest_buvid)
+        if merged:
+            headers["Cookie"] = merged
+            has_buvid = "buvid3=" in merged.lower()
+    elif user_cookie:
+        headers["Cookie"] = user_cookie
+
+    try:
+        oid = int(aid) if aid else None
+        if not oid:
+            if not bvid:
+                return [], round(time.perf_counter() - t0, 2), "未解析到 BV 号，跳过评论抓取"
+            view_data = _bili_json_get(
+                f"https://api.bilibili.com/x/web-interface/view?bvid={bvid}",
+                headers=headers,
+                timeout=timeout,
+            )
+            if view_data.get("code") != 0:
+                code = view_data.get("code")
+                return [], round(time.perf_counter() - t0, 2), f"视频信息接口返回异常（{code}），跳过评论抓取"
+            oid = int((view_data.get("data") or {}).get("aid") or 0) or None
+            if not oid:
+                return [], round(time.perf_counter() - t0, 2), "未获取到稿件 oid，跳过评论抓取"
+
+        keys = _fetch_bili_wbi_keys(headers, timeout=timeout)
+        time.sleep(throttle_sec)
+
+        # 三级主评接口回退：wbi/main -> main -> reply(sort=2)
+        tier_used = ""
+        payload: dict[str, Any] | None = None
+        last_errs: list[str] = []
+
+        tier_specs: list[tuple[str, str]] = []
+        if keys:
+            signed = _sign_bili_wbi_params(
+                {
+                    "oid": oid,
+                    "type": 1,
+                    "mode": 3,
+                    "pagination_str": json.dumps({"offset": ""}, separators=(",", ":")),
+                    "plat": 1,
+                    "web_location": 1315875,
+                },
+                keys[0],
+                keys[1],
+            )
+            tier_specs.append(("wbi/main", f"https://api.bilibili.com/x/v2/reply/wbi/main?{urlencode(signed)}"))
+        tier_specs.append(("main", f"https://api.bilibili.com/x/v2/reply/main?oid={oid}&type=1&mode=3&next=0"))
+        tier_specs.append(("reply", f"https://api.bilibili.com/x/v2/reply?oid={oid}&type=1&sort=2&pn=1&ps=20"))
+
+        for t_idx, (t_name, t_url) in enumerate(tier_specs):
+            if t_idx > 0:
+                time.sleep(throttle_sec)
+            try:
+                resp = _bili_json_get(t_url, headers=headers, timeout=timeout)
+                code = resp.get("code")
+                if code == 0:
+                    payload = resp
+                    tier_used = t_name
+                    break
+                reason = _BILI_RISK_CODES.get(code, f"code={code}")
+                last_errs.append(f"{t_name}: {reason}")
+            except Exception as exc:
+                last_errs.append(f"{t_name}: {exc}")
+
+        if payload is None:
+            err_summary = "；".join(last_errs) or "未知异常"
+            msg = f"热门评论未抓取（三级均失败｜{err_summary}），已继续主流程"
+            _emit(progress_cb, 0, 20, msg)
+            return [], round(time.perf_counter() - t0, 2), msg
+
+        data = payload.get("data") or {}
+        upper_mid_raw = (data.get("upper") or {}).get("mid")
+        upper_mid = int(upper_mid_raw) if str(upper_mid_raw or "").isdigit() else None
+
+        collected: list[CommentItem] = []
+        root_mid_map: dict[str, int | None] = {}
+        seen_rpids: set[str] = set()
+
+        def _ingest_rows(rows: list[dict[str, Any]], is_top: bool) -> None:
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                if len(collected) >= max_comments and not is_top:
+                    break
+                item, rmid = _parse_bili_reply_node(row, upper_mid, is_top=is_top, max_sub=max_sub_replies)
+                if item.rpid and item.rpid not in seen_rpids and item.content:
+                    seen_rpids.add(item.rpid)
+                    root_mid_map[item.rpid] = rmid
+                    collected.append(item)
+
+        raw_tops: list[dict[str, Any]] = []
+        top_obj = data.get("top") or {}
+        if isinstance(top_obj, dict) and isinstance(top_obj.get("upper"), dict):
+            raw_tops.append(top_obj["upper"])
+        if isinstance(data.get("top_replies"), list):
+            raw_tops.extend(x for x in data["top_replies"] if isinstance(x, dict))
+        _ingest_rows(raw_tops, is_top=True)
+        _ingest_rows(list(data.get("replies") or []), is_top=False)
+
+        # 若首屏未拉满主评上限，按需温和翻页（最多额外翻 4 页）
+        cursor_obj = data.get("cursor") or {}
+        is_end = bool(cursor_obj.get("is_end"))
+        next_offset = str(((cursor_obj.get("pagination_reply") or {}).get("next_offset")) or "")
+        next_cursor = cursor_obj.get("next") or 0
+        for page_no in range(2, 6):
+            if len(collected) >= max_comments or is_end:
+                break
+            time.sleep(throttle_sec)
+            try:
+                if tier_used == "wbi/main" and next_offset and keys:
+                    pg_signed = _sign_bili_wbi_params(
+                        {
+                            "oid": oid,
+                            "type": 1,
+                            "mode": 3,
+                            "pagination_str": json.dumps({"offset": next_offset}, separators=(",", ":")),
+                            "plat": 1,
+                            "web_location": 1315875,
+                        },
+                        keys[0],
+                        keys[1],
+                    )
+                    p_url = f"https://api.bilibili.com/x/v2/reply/wbi/main?{urlencode(pg_signed)}"
+                elif tier_used == "reply":
+                    p_url = f"https://api.bilibili.com/x/v2/reply?oid={oid}&type=1&sort=2&pn={page_no}&ps=20"
+                elif next_cursor:
+                    p_url = f"https://api.bilibili.com/x/v2/reply/main?oid={oid}&type=1&mode=3&next={next_cursor}"
+                else:
+                    break
+                p_resp = _bili_json_get(p_url, headers=headers, timeout=timeout)
+                if p_resp.get("code") != 0:
+                    break
+                p_data = p_resp.get("data") or {}
+                p_rows = list(p_data.get("replies") or [])
+                if not p_rows:
+                    break
+                _ingest_rows(p_rows, is_top=False)
+                p_cursor = p_data.get("cursor") or {}
+                is_end = bool(p_cursor.get("is_end"))
+                next_offset = str(((p_cursor.get("pagination_reply") or {}).get("next_offset")) or "")
+                next_cursor = p_cursor.get("next") or 0
+            except Exception:
+                break
+
+        collected = _sort_main_comments(collected, comment_sort)[:max_comments]
+
+        # 高盖楼 / 精品讨论串（rcount >= 5）多页深挖楼中楼（前 12 条主评，总请求硬预算 30 次）
+        if max_sub_replies > 0:
+            sub_req_budget = 30
+            sub_req_used = 0
+            candidates = sorted(
+                collected,
+                key=lambda c: (1 if c.is_featured_thread else 0, c.rcount, c.likes),
+                reverse=True,
+            )[:12]
+            for item in candidates:
+                if sub_req_used >= sub_req_budget:
+                    break
+                if item.rcount <= len(item.replies) or len(item.replies) >= max_sub_replies:
+                    continue
+                seen_sub: dict[str, dict[str, Any]] = {str(x.get("rpid")): x for x in item.replies if x.get("rpid")}
+                max_pages = min(5, max(1, math.ceil(max_sub_replies / 20)))
+                for pn in range(1, max_pages + 1):
+                    if sub_req_used >= sub_req_budget or len(seen_sub) >= max_sub_replies:
+                        break
+                    sub_req_used += 1
+                    time.sleep(throttle_sec)
+                    try:
+                        sub_url = (
+                            f"https://api.bilibili.com/x/v2/reply/reply"
+                            f"?oid={oid}&type=1&root={item.rpid}&pn={pn}&ps=20"
+                        )
+                        sub_data = _bili_json_get(sub_url, headers=headers, timeout=timeout)
+                        if sub_data.get("code") != 0:
+                            break
+                        subs = list((sub_data.get("data") or {}).get("replies") or [])
+                        if not subs:
+                            break
+                        for s in subs:
+                            if not isinstance(s, dict):
+                                continue
+                            parsed_s = _parse_sub_reply_node(s, upper_mid, root_mid_map.get(item.rpid))
+                            if parsed_s["rpid"] and parsed_s["rpid"] not in seen_sub:
+                                seen_sub[parsed_s["rpid"]] = parsed_s
+                                if len(seen_sub) >= max_sub_replies:
+                                    break
+                        if len(subs) < 20:
+                            break
+                    except Exception:
+                        break
+                flat = sorted(seen_sub.values(), key=lambda x: (int(x.get("ctime") or 0), str(x.get("rpid") or "")))
+                item.replies = flat[:max_sub_replies]
+                item.fetched_replies = len(item.replies)
+                item.reply_tree = build_reply_tree(item.rpid, item.replies)
+
+        featured_cnt = sum(1 for c in collected if c.is_featured_thread)
+        elapsed = round(time.perf_counter() - t0, 2)
+        buvid_tag = "buvid3已注入" if has_buvid else "无buvid3"
+        guest_hint = ""
+        if not is_logged_in and len(collected) <= 5 and len(collected) < max_comments:
+            guest_hint = "｜游客态受首屏条数限制，导入 cookies.txt 或开启浏览器登录态可翻页拉满"
+        note = f"已抓主评 {len(collected)} 条（精品串 {featured_cnt}，{auth_label}，接口 {tier_used}，{buvid_tag}，耗时 {elapsed:.1f}s{guest_hint}）"
+        _emit(progress_cb, 0, 20, note)
+        return collected, elapsed, note
+    except Exception as exc:
+        elapsed = round(time.perf_counter() - t0, 2)
+        note = f"热门评论未抓取（{exc}），已跳过并继续主流程"
+        _emit(progress_cb, 0, 20, note)
+        return [], elapsed, note
+
+
+def parse_srt_time(t: str) -> float:
+    parts = t.strip().split(":")
+    if len(parts) == 3:
+        h, m, rest = parts
+    elif len(parts) == 2:
+        h = "0"
+        m, rest = parts
+    else:
+        raise ValueError(f"无法解析字幕时间戳: {t}")
+    s, ms = re.split(r"[.,]", rest)
+    return int(h) * 3600 + int(m) * 60 + int(s) + int(ms) / 1000.0
+
+
+def load_subtitles(sub_path: Path | None) -> list[SubtitleItem]:
+    if not sub_path or not sub_path.exists():
+        return []
+
+    raw = sub_path.read_text(encoding="utf-8", errors="ignore")
+    if sub_path.suffix.lower() == ".json":
+        data = json.loads(raw)
+        body = data.get("body", data) if isinstance(data, dict) else data
+        subs: list[SubtitleItem] = []
+        for row in body:
+            if isinstance(row, dict) and "content" in row:
+                subs.append(
+                    SubtitleItem(
+                        start_sec=float(row.get("from", 0.0)),
+                        end_sec=float(row.get("to", 0.0)),
+                        text=str(row["content"]).strip(),
+                    )
+                )
+        return subs
+
+    pattern = re.compile(
+        r"((?:\d{1,2}:)?\d{1,2}:\d{2}[.,]\d{3})\s*-->\s*((?:\d{1,2}:)?\d{1,2}:\d{2}[.,]\d{3})[^\n]*\n([\s\S]*?)(?=\n\s*\n|\Z)"
+    )
+    subs = []
+    for start_s, end_s, block in pattern.findall(raw):
+        cleaned_lines = []
+        for x in block.splitlines():
+            line = re.sub(r"<[^>]+>", "", x).strip()
+            if line and not line.isdigit():
+                cleaned_lines.append(line)
+        clean_line = " ".join(cleaned_lines)
+        if clean_line:
+            subs.append(SubtitleItem(parse_srt_time(start_s), parse_srt_time(end_s), clean_line))
+    return subs
+
+
+def merge_timeline_markdown(
+    video_path: Path,
+    keyframes: list[KeyframeItem],
+    subtitles: list[SubtitleItem],
+    out_dir: Path,
+    source_meta: dict[str, Any] | None = None,
+    comments: list[CommentItem] | None = None,
+    hard_subtitles: list[dict[str, Any]] | None = None,
+    polished_subtitles: list[dict[str, Any]] | None = None,
+    subtitle_source_label: str = "",
+    sub_band: tuple[float, float] = (0.74, 0.98),
+    author_name: str = "",
+    soft_is_ai: bool = False,
+    subtitle_priority: str = "hard_first",
+    remove_watermarks: bool = True,
+    dedup_rolling_subs: bool = True,
+    export_mode: str = "compact",
+) -> tuple[Path, Path, str]:
+    comments_list = comments or []
+    soft_dicts = [
+        {
+            "start_sec": round(s.start_sec, 2),
+            "end_sec": round(s.end_sec, 2),
+            "start_str": fmt_ts(s.start_sec),
+            "end_str": fmt_ts(s.end_sec),
+            "text": s.text,
+            "source": "soft_ai" if soft_is_ai else "soft_official",
+        }
+        for s in subtitles
+    ]
+    hard_list = (
+        hard_subtitles
+        if hard_subtitles is not None
+        else split_ocr_subtitle_and_screen(
+            keyframes,
+            sub_band=sub_band,
+            author_name=author_name,
+            remove_watermarks=remove_watermarks,
+            dedup_rolling_subs=dedup_rolling_subs,
+        )
+    )
+    auto_primary, auto_label = merge_authoritative_subtitles(
+        soft_dicts,
+        hard_list,
+        soft_is_ai=soft_is_ai,
+        subtitle_priority=subtitle_priority,
+    )
+    raw_primary = auto_primary
+    primary_source = subtitle_source_label or auto_label
+    display_subs = polished_subtitles if polished_subtitles else raw_primary
+    polish_tag = "（已整理）" if polished_subtitles else ""
+
+    heading = (source_meta or {}).get("title") or video_path.name
+    header_lines = [f"# 视频时间轴提取档案 {heading}", ""]
+    if source_meta:
+        meta_parts = []
+        if source_meta.get("url"):
+            meta_parts.append(f"来源链接 {source_meta['url']}")
+        if source_meta.get("duration_sec"):
+            meta_parts.append(f"时长 {fmt_ts(float(source_meta['duration_sec']))}")
+        if source_meta.get("resolution"):
+            meta_parts.append(f"清晰度 {source_meta['resolution']}")
+        if meta_parts:
+            header_lines.append(" | ".join(meta_parts))
+    header_lines.append(
+        f"关键帧数 {len(keyframes)} 张，软字幕 {len(soft_dicts)} 条，硬字幕 {len(hard_list)} 条，热门评论 {len(comments_list)} 条。"
+    )
+    header_lines.append("")
+    header_lines.extend([f"## 独立字幕文本（来源：{primary_source}{polish_tag}）", ""])
+    if display_subs:
+        for s in display_subs:
+            ts_str = str(s.get("start_str") or fmt_ts(float(s.get("start_sec", 0.0) or 0.0)))
+            header_lines.append(f"[{ts_str}] {str(s.get('text') or '').strip()}")
+    else:
+        header_lines.append("（暂无可用字幕，可在网页端「字幕文本」标签页点击「重新提取字幕」）")
+
+    def _build_comments_md() -> list[str]:
+        out: list[str] = []
+        if not comments_list:
+            return out
+
+        def _render_tree_md(nodes: list[dict[str, Any]], depth: int) -> None:
+            indent = "  " * depth
+            for n in nodes:
+                n_tags = []
+                if n.get("is_up"):
+                    n_tags.append("[UP主]")
+                if n.get("is_louzhu"):
+                    n_tags.append("[楼主]")
+                if n.get("is_missing"):
+                    n_tags.append("[已丢失/不在本页]")
+                tag_str = (" " + " ".join(n_tags)) if n_tags else ""
+                n_body = " ".join(str(n.get("content") or "").splitlines())
+                likes_txt = "" if n.get("is_missing") else f"（赞 {n.get('likes', 0)}）"
+                out.append(f"{indent}- **{n.get('author', '匿名')}**{tag_str}{likes_txt}：{n_body}")
+                kids = n.get("children") or []
+                if kids:
+                    _render_tree_md(kids, depth + 1)
+
+        out.extend(["", "## 热门评论与高赞楼中楼", ""])
+        for idx, c in enumerate(comments_list, start=1):
+            tags = []
+            if c.is_top:
+                tags.append("[置顶]")
+            if c.is_up:
+                tags.append("[UP主]")
+            if c.is_featured_thread:
+                tags.append("[精品讨论]")
+            for at in c.ai_tags or []:
+                tags.append(f"[{at}]")
+            tag_str = (" " + " ".join(tags)) if tags else ""
+            rc_txt = f" · 共 {c.rcount} 条回复（已抓 {c.fetched_replies} 条）" if c.rcount > 0 else ""
+            body_one_line = " ".join(c.content.splitlines())
+            out.append(f"{idx}. **{c.author}**{tag_str}（赞 {c.likes}{rc_txt}）：{body_one_line}")
+            if c.reply_tree:
+                _render_tree_md(c.reply_tree, 1)
+            elif c.replies:
+                _render_tree_md(c.replies, 1)
+        return out
+
+    comments_md = _build_comments_md()
+
+    compact_lines = list(header_lines)
+    compact_lines.extend(["", "## 时间轴增量画面（精简去重）", ""])
+    last_scr_norm = ""
+    kept_inc = 0
+    for kf in keyframes:
+        scr = str(kf.screen_text or "").strip()
+        desc = str(kf.visual_desc or "").strip()
+        scr_norm = _norm_wm_text(scr)
+        if scr_norm and last_scr_norm and SequenceMatcher(None, last_scr_norm, scr_norm).ratio() >= 0.90:
+            scr = ""
+        elif scr_norm:
+            last_scr_norm = scr_norm
+        if not scr and not desc:
+            continue
+        kept_inc += 1
+        compact_lines.append(f"### [{kf.timestamp_str}]")
+        if scr:
+            compact_lines.append(f"画面增量文字 {scr}")
+        if desc:
+            compact_lines.append(f"画面描述 {desc}")
+        compact_lines.append("")
+    if kept_inc == 0:
+        compact_lines.append("（剥离水印与字幕后无额外画面增量文字或视觉描述。）")
+    compact_lines.extend(comments_md)
+    md_compact = "\n".join(compact_lines)
+
+    events: list[dict[str, Any]] = []
+    for sub in display_subs:
+        st_sec = float(sub.get("start_sec", 0.0) or 0.0)
+        events.append({"t": st_sec, "ts": str(sub.get("start_str") or fmt_ts(st_sec)), "kind": "subtitle", "text": str(sub.get("text") or "")})
+    for kf in keyframes:
+        events.append(
+            {
+                "t": kf.timestamp_sec,
+                "ts": kf.timestamp_str,
+                "kind": "frame",
+                "index": kf.index,
+                "frame_path": kf.frame_path,
+                "diff_score": kf.diff_score,
+                "blur_score": kf.blur_score,
+                "ocr_text": kf.ocr_text,
+                "screen_text": kf.screen_text,
+                "subtitle_text": kf.subtitle_text,
+                "visual_desc": kf.visual_desc,
+            }
+        )
+    events.sort(key=lambda e: (e["t"], 0 if e["kind"] == "frame" else 1))
+    full_lines = list(header_lines)
+    full_lines.extend(["", "## 时间轴画面与口播", ""])
+    for ev in events:
+        if ev["kind"] == "frame":
+            full_lines.append(f"### [{ev['ts']}] 关键帧 #{ev['index']}（变化度 {ev['diff_score']} / 清晰度 {ev['blur_score']}）")
+            if ev["screen_text"]:
+                full_lines.append(f"画面文字 {ev['screen_text']}")
+            if ev["subtitle_text"]:
+                full_lines.append(f"画面字幕 {ev['subtitle_text']}")
+            if not ev["screen_text"] and not ev["subtitle_text"] and ev["ocr_text"]:
+                full_lines.append(f"画面文字 {ev['ocr_text']}")
+            if ev["visual_desc"]:
+                full_lines.append(f"画面描述 {ev['visual_desc']}")
+            full_lines.append(f"截图文件 `{Path(ev['frame_path']).name}`")
+            full_lines.append("")
+        else:
+            full_lines.append(f"[{ev['ts']}] 口播 {ev['text']}")
+    full_lines.extend(comments_md)
+    md_full = "\n".join(full_lines)
+
+    md_text = md_full if str(export_mode or "compact").lower() == "full" else md_compact
+    md_path = out_dir / "timeline_report.md"
+    json_path = out_dir / "timeline.json"
+    md_path.write_text(md_text, encoding="utf-8")
+    (out_dir / "timeline_report_compact.md").write_text(md_compact, encoding="utf-8")
+    (out_dir / "timeline_report_full.md").write_text(md_full, encoding="utf-8")
+    json_path.write_text(
+        json.dumps(
+            {
+                "version": APP_VERSION,
+                "ocr_backend": OCR_BACKEND,
+                "source_meta": source_meta,
+                "video": str(video_path),
+                "sub_band": [round(sub_band[0], 3), round(sub_band[1], 3)],
+                "primary_subtitle_source": primary_source,
+                "keyframes": [asdict(k) for k in keyframes],
+                "subtitles": [asdict(s) for s in subtitles],
+                "soft_subtitles": soft_dicts,
+                "hard_subtitles": hard_list,
+                "raw_subtitles": raw_primary,
+                "polished_subtitles": polished_subtitles or [],
+                "comments": [asdict(c) for c in comments_list],
+                "markdown_compact": md_compact,
+                "markdown_full": md_full,
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    return md_path, json_path, md_text
+
+
+def _probe_vlm_endpoint(base_url: str, api_key: str) -> tuple[bool, str]:
+    """轻量探测 OpenAI 兼容视觉接口连通性与已加载模型状态（不上传图片）。"""
+    probe_url = base_url.rstrip("/") + "/models"
+    req = Request(probe_url, method="GET")
+    if api_key:
+        req.add_header("Authorization", f"Bearer {api_key}")
+    try:
+        with urlopen(req, timeout=4) as resp:
+            raw = resp.read().decode("utf-8", errors="ignore")
+            if resp.status >= 400:
+                return False, f"HTTP {resp.status}"
+            data = json.loads(raw) if raw.strip() else {}
+            models = data.get("data") if isinstance(data, dict) else None
+            if isinstance(models, list) and len(models) == 0:
+                return False, "接口已启动但尚未加载任何模型"
+            return True, "接口连通正常"
+    except Exception as exc:
+        return False, f"接口不可达（{type(exc).__name__}）"
+
+
+def run_pipeline(
+    video_path: Path,
+    out_dir: Path,
+    sub_path: Path | None = None,
+    sample_fps: float = 1.0,
+    diff_threshold: float = 0.12,
+    min_blur: float = 35.0,
+    batch_size: int = 4,
+    ocr_enabled: bool = True,
+    ocr_threads: int = 4,
+    ocr_max_width: int = 1280,
+    vlm_url: str = "",
+    vlm_key: str = "lm-studio",
+    vlm_model: str = "qwen3.5-9b",
+    vlm_prompt_mode: str = "standard",
+    vlm_no_think: bool = True,
+    vlm_source: str = "auto",
+    pool_client: Any = None,
+    source_meta: dict[str, Any] | None = None,
+    comments: list[CommentItem] | None = None,
+    stage0_sec: float = 0.0,
+    comment_sec: float = 0.0,
+    subtitle_priority: str = "hard_first",
+    dedup_rolling_subs: bool = True,
+    remove_watermarks: bool = True,
+    export_mode: str = "compact",
+    soft_is_ai: bool | None = None,
+    cancel_event: threading.Event | None = None,
+    progress_cb: ProgressCallback | None = None,
+) -> dict[str, Any]:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    comments_list = comments or []
+    author_name = str((source_meta or {}).get("uploader") or (source_meta or {}).get("author") or "").strip()
+    _check_cancel(cancel_event)
+    t1 = time.perf_counter()
+    _emit(progress_cb, 1, 2, "[1/4] 正在做帧差抽帧与跳帧二分补检...")
+    kfs = extract_keyframes(
+        video_path,
+        out_dir,
+        sample_fps=sample_fps,
+        diff_threshold=diff_threshold,
+        min_blur=min_blur,
+        cancel_event=cancel_event,
+        progress_cb=progress_cb,
+    )
+    stage1_sec = round(time.perf_counter() - t1, 2)
+    _emit(progress_cb, 1, 26, f"[1/4] 完成，耗时 {stage1_sec:.1f}s（初筛保留 {len(kfs)} 张关键帧）")
+
+    _check_cancel(cancel_event)
+    t2 = time.perf_counter()
+    if ocr_enabled:
+        thread_label = f"{ocr_threads} 线程" if ocr_threads > 0 else "自动线程"
+        _emit(progress_cb, 2, 28, f"[2/4] 正在运行本地离线 RapidOCR（{OCR_BACKEND} / {thread_label} / 限宽 {ocr_max_width}px）...")
+        kfs = run_local_ocr(
+            kfs,
+            ocr_threads=ocr_threads,
+            ocr_max_width=ocr_max_width,
+            author_name=author_name,
+            remove_watermarks=remove_watermarks,
+            dedup_rolling_subs=dedup_rolling_subs,
+            cancel_event=cancel_event,
+            progress_cb=progress_cb,
+        )
+        stage2_sec = round(time.perf_counter() - t2, 2)
+        _emit(progress_cb, 2, 60, f"[2/4] 完成，耗时 {stage2_sec:.1f}s（去重后剩 {len(kfs)} 张高信息量关键帧）")
+    else:
+        stage2_sec = 0.0
+        _emit(progress_cb, 2, 60, "[2/4] 已关闭离线 OCR，极速跳过（耗时 0.0s）。")
+
+    t3 = time.perf_counter()
+    vsrc = str(vlm_source or "auto").strip().lower()
+    has_pool_vision = pool_client is not None and bool(pool_client.available_nodes(capability="vision"))
+    extract_text_and_subs = not ocr_enabled
+    mode_tag = "无障碍口述" if vlm_prompt_mode == "accessible_ad" else "标准摘要"
+    if extract_text_and_subs:
+        mode_tag = f"{mode_tag}+文字/硬字幕"
+
+    if vsrc == "off":
+        stage3_sec = 0.0
+        if not ocr_enabled:
+            _emit(progress_cb, 3, 84, "[3/4] 已关闭离线 OCR 且未启用视觉模型，本次仅抽帧与抓官方软字幕/热评（耗时 0.0s）。")
+        else:
+            _emit(progress_cb, 3, 84, "[3/4] 未启用视觉模型，跳过 VLM 描述（耗时 0.0s，零 API 消耗）。")
+    elif vsrc in ("pool", "auto") and has_pool_vision:
+        _emit(progress_cb, 3, 62, f"[3/4] 正在通过免费 API 轮换池调用视觉模型（{mode_tag}，免 /models 探测）...")
+        try:
+            describe_with_vlm(
+                kfs,
+                batch_size=batch_size,
+                prompt_mode=vlm_prompt_mode,
+                no_think=vlm_no_think,
+                pool_client=pool_client,
+                extract_text_and_subs=extract_text_and_subs,
+                cancel_event=cancel_event,
+                progress_cb=progress_cb,
+            )
+            stage3_sec = round(time.perf_counter() - t3, 2)
+            _emit(progress_cb, 3, 84, f"[3/4] 完成，耗时 {stage3_sec:.1f}s（免费 API 轮换池视觉识别完成）")
+        except Exception as exc:
+            stage3_sec = round(time.perf_counter() - t3, 2)
+            _emit(
+                progress_cb,
+                3,
+                84,
+                f"[3/4] 免费 API 轮换池调用失败（耗时 {stage3_sec:.1f}s，{type(exc).__name__}），已保留已有关键帧与文字结果，继续生成时间轴报告。",
+            )
+    elif (vsrc == "manual" or (vsrc in ("pool", "auto") and not has_pool_vision)) and vlm_url.strip():
+        _emit(progress_cb, 3, 61, "[3/4] 正在检测视觉模型接口连通性...")
+        ok, detail = _probe_vlm_endpoint(vlm_url.strip(), vlm_key or "lm-studio")
+        if not ok:
+            stage3_sec = round(time.perf_counter() - t3, 2)
+            _emit(
+                progress_cb,
+                3,
+                84,
+                f"[3/4] 视觉模型未执行（耗时 {stage3_sec:.1f}s）：{detail}。已保留全部关键帧与 OCR 结果，继续生成时间轴报告。",
+            )
+        else:
+            _emit(progress_cb, 3, 62, f"[3/4] 正在通过 2x2 拼图调用视觉模型 ({vlm_model}｜{mode_tag})...")
+            try:
+                describe_with_vlm(
+                    kfs,
+                    base_url=vlm_url.strip(),
+                    api_key=vlm_key or "lm-studio",
+                    model=vlm_model or "qwen3.5-9b",
+                    batch_size=batch_size,
+                    prompt_mode=vlm_prompt_mode,
+                    no_think=vlm_no_think,
+                    extract_text_and_subs=extract_text_and_subs,
+                    progress_cb=progress_cb,
+                )
+                stage3_sec = round(time.perf_counter() - t3, 2)
+                _emit(progress_cb, 3, 84, f"[3/4] 完成，耗时 {stage3_sec:.1f}s（视觉模型描述完成）")
+            except Exception as exc:
+                stage3_sec = round(time.perf_counter() - t3, 2)
+                _emit(
+                    progress_cb,
+                    3,
+                    84,
+                    f"[3/4] 视觉模型调用失败（耗时 {stage3_sec:.1f}s，{type(exc).__name__}），已保留全部关键帧与 OCR 结果，继续生成时间轴报告。",
+                )
+    else:
+        stage3_sec = 0.0
+        if not ocr_enabled:
+            _emit(progress_cb, 3, 84, "[3/4] 已关闭离线 OCR 且未启用视觉模型，本次仅抽帧与抓官方软字幕/热评（耗时 0.0s）。")
+        else:
+            _emit(progress_cb, 3, 84, "[3/4] 未启用视觉模型，跳过 VLM 描述（耗时 0.0s，零 API 消耗）。")
+
+    _check_cancel(cancel_event)
+    t4 = time.perf_counter()
+    _emit(progress_cb, 4, 88, "[4/4] 正在按时间戳合并字幕、去水印与精简档案...")
+    subs = load_subtitles(sub_path)
+    detected_soft_ai = bool(soft_is_ai) if soft_is_ai is not None else is_ai_subtitle_path(sub_path)
+    wm_stats: dict[str, Any] = {"removed_count": 0, "samples": []}
+    if ocr_enabled:
+        hard_subs = split_ocr_subtitle_and_screen(
+            kfs,
+            sub_band=(0.74, 0.98),
+            author_name=author_name,
+            remove_watermarks=remove_watermarks,
+            dedup_rolling_subs=dedup_rolling_subs,
+            stats_out=wm_stats,
+        )
+    else:
+        raw_vlm_subs = extract_vlm_hard_subtitles(kfs)
+        hard_subs = _dedup_hard_subtitles(raw_vlm_subs) if dedup_rolling_subs else raw_vlm_subs
+    soft_dicts = [
+        {
+            "start_sec": round(s.start_sec, 2),
+            "end_sec": round(s.end_sec, 2),
+            "start_str": fmt_ts(s.start_sec),
+            "end_str": fmt_ts(s.end_sec),
+            "text": s.text,
+            "source": "soft_ai" if detected_soft_ai else "soft_official",
+        }
+        for s in subs
+    ]
+    primary_subs, primary_source = merge_authoritative_subtitles(
+        soft_dicts,
+        hard_subs,
+        soft_is_ai=detected_soft_ai,
+        subtitle_priority=subtitle_priority,
+    )
+    md_path, json_path, md_text = merge_timeline_markdown(
+        video_path,
+        kfs,
+        subs,
+        out_dir,
+        source_meta=source_meta,
+        comments=comments_list,
+        hard_subtitles=hard_subs,
+        subtitle_source_label=primary_source,
+        sub_band=(0.74, 0.98),
+        author_name=author_name,
+        soft_is_ai=detected_soft_ai,
+        subtitle_priority=subtitle_priority,
+        remove_watermarks=remove_watermarks,
+        dedup_rolling_subs=dedup_rolling_subs,
+        export_mode=export_mode,
+    )
+    md_compact = (out_dir / "timeline_report_compact.md").read_text(encoding="utf-8")
+    md_full = (out_dir / "timeline_report_full.md").read_text(encoding="utf-8")
+    stage4_sec = round(time.perf_counter() - t4, 2)
+    total_sec = round(stage0_sec + comment_sec + stage1_sec + stage2_sec + stage3_sec + stage4_sec, 2)
+    wm_log = ""
+    if wm_stats.get("removed_count", 0) > 0:
+        sample_str = "、".join(wm_stats["samples"][:4])
+        wm_log = f"｜剔除水印 {wm_stats['removed_count']} 框（{sample_str}）"
+    _emit(
+        progress_cb,
+        4,
+        100,
+        f"[4/4] 完成｜下载 {stage0_sec:.1f}s / 评论 {comment_sec:.1f}s / 抽帧 {stage1_sec:.1f}s / "
+        f"OCR {stage2_sec:.1f}s / 视觉 {stage3_sec:.1f}s / 合稿 {stage4_sec:.1f}s｜总耗时 {total_sec:.1f}s"
+        f"（{len(kfs)} 帧，软字幕 {len(soft_dicts)} / 硬字幕 {len(hard_subs)}，{len(comments_list)} 评论{wm_log}）",
+    )
+
+    return {
+        "version": APP_VERSION,
+        "ocr_backend": OCR_BACKEND,
+        "source_meta": source_meta,
+        "video": str(video_path),
+        "out_dir": str(out_dir),
+        "md_path": str(md_path),
+        "json_path": str(json_path),
+        "markdown": md_text,
+        "markdown_compact": md_compact,
+        "markdown_full": md_full,
+        "watermark_stats": wm_stats,
+        "keyframes": [asdict(k) for k in kfs],
+        "subtitles_count": len(primary_subs),
+        "subtitles": [asdict(s) for s in subs],
+        "soft_subtitles": soft_dicts,
+        "hard_subtitles": hard_subs,
+        "raw_subtitles": primary_subs,
+        "polished_subtitles": [],
+        "primary_subtitle_source": primary_source,
+        "sub_band": [0.74, 0.98],
+        "comments_count": len(comments_list),
+        "comments": [asdict(c) for c in comments_list],
+        "timings": {
+            "stage0_sec": stage0_sec,
+            "comment_sec": comment_sec,
+            "stage1_sec": stage1_sec,
+            "stage2_sec": stage2_sec,
+            "stage3_sec": stage3_sec,
+            "stage4_sec": stage4_sec,
+            "total_sec": total_sec,
+        },
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="视频帧差抽帧 + 本地 OCR + 拼图识图 + 时间戳合稿")
+    parser.add_argument("video", type=Path, help="本地视频路径 (.mp4/.mkv/.webm)")
+    parser.add_argument("--sub", type=Path, default=None, help="可选字幕文件 (.srt/.vtt/B站.json)")
+    parser.add_argument("--out", type=Path, default=Path("./video_extract_out"), help="输出目录")
+    parser.add_argument("--fps", type=float, default=1.0, help="粗扫每秒帧数，默认 1.0")
+    parser.add_argument("--diff", type=float, default=0.12, help="保留帧最小差值阈值，默认 0.12")
+    parser.add_argument("--blur", type=float, default=35.0, help="清晰度检测阈值，默认 35")
+    parser.add_argument("--batch-size", type=int, default=4, help="视觉拼图每批帧数，默认 4")
+    parser.add_argument("--no-ocr", action="store_true", help="关闭离线 OCR（极速纯抽帧＋字幕模式）")
+    parser.add_argument("--ocr-threads", type=int, default=4, help="RapidOCR ONNX 线程上限，默认 4（0 为自动）")
+    parser.add_argument("--ocr-max-width", type=int, default=1280, help="OCR 输入最长边缩放上限，默认 1280")
+    parser.add_argument("--vlm-url", type=str, default="", help="可选视觉模型地址，如 http://127.0.0.1:1234/v1")
+    parser.add_argument("--vlm-key", type=str, default="lm-studio", help="视觉接口密钥")
+    parser.add_argument("--vlm-model", type=str, default="qwen3.5-9b", help="视觉模型名")
+    parser.add_argument("--vlm-mode", choices=("standard", "accessible_ad"), default="standard", help="视觉提示词模式")
+    parser.add_argument("--allow-think", action="store_true", help="允许视觉模型输出思考过程（默认关闭以提速）")
+    args = parser.parse_args()
+
+    def _print_progress(event: dict[str, Any]) -> None:
+        print(f"[{event['percent']:3d}%] {event['message']}", flush=True)
+
+    run_pipeline(
+        video_path=args.video,
+        out_dir=args.out,
+        sub_path=args.sub,
+        sample_fps=args.fps,
+        diff_threshold=args.diff,
+        min_blur=args.blur,
+        batch_size=args.batch_size,
+        ocr_enabled=not args.no_ocr,
+        ocr_threads=args.ocr_threads,
+        ocr_max_width=args.ocr_max_width,
+        vlm_url=args.vlm_url,
+        vlm_key=args.vlm_key,
+        vlm_model=args.vlm_model,
+        vlm_prompt_mode=args.vlm_mode,
+        vlm_no_think=not args.allow_think,
+        progress_cb=_print_progress,
+    )
+
+
+if __name__ == "__main__":
+    main()
