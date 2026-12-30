@@ -1,4 +1,8 @@
 """离线回归。只用环回端口、随机测试值与临时文件。"""
+import io
+import tempfile
+from pathlib import Path
+import api_pool as pool
 import http.client
 import json
 import secrets
@@ -116,5 +120,124 @@ class Preview(unittest.TestCase):
             video._check_cancel(stop)
 
 
+    def test_remote_separation(self):
+        with patch.dict(server._JOBS,{"f"*12:{"status":"running","remote":False}}):
+            for tail in ("","/frames/thumb.png","/download/timeline.json","/cancel","/refetch-comments"):
+                method="POST" if tail.startswith(("/cancel","/refetch")) else "GET"
+                self.assertEqual(self.request("/api/jobs/"+"f"*12+tail,remote=True,auth=True,method=method)[0],404)
+        for key in ["manual"," Manual "]:
+            self.assertEqual(self.request("/api/extract", {"vlm_source":key},True,True)[0],403)
+        with patch.dict(server._UPLOADS,{"local":{"kind":"video","remote":False}}):
+            self.assertEqual(self.request("/api/extract",{"video_upload_id":"local"},True,True)[0],400)
+
+    def test_links(self):
+        self.assertEqual(video.normalize_video_url("分享 bv1JE411F741。"),"https://www.bilibili.com/video/BV1JE411F741")
+        self.assertEqual(video.normalize_video_url("分享 https://b23.tv/abc。"),"https://b23.tv/abc")
+        self.assertEqual(video.normalize_video_url("m.bilibili.com/video/BV1JE411F741?p=2"),
+                         "https://m.bilibili.com/video/BV1JE411F741?p=2")
+        self.assertFalse(video.is_bilibili_url("https://fakebilibili.com/file"))
+        for bad in ["","file:///test","invalid"]:
+            with self.assertRaises(ValueError):
+                video.normalize_video_url(bad)
+
+    def test_cooldown(self):
+        cd=pool._cooldown_duration_for_status
+        self.assertEqual([cd(i) for i in [401,402,403,429]],[300,900,300,60])
+        self.assertEqual(cd(429,"147"),147)
+        self.assertEqual(cd(503,"invalid"),60)
+        self.assertEqual(cd(429,"99999"),3600)
+        client=pool.ApiPoolClient(config_data={})
+        client._mark_cooldown("a",900)
+        until=client.get_cooldowns_snapshot()["a"]
+        client._mark_cooldown("a",4)
+        self.assertEqual(client.get_cooldowns_snapshot()["a"],until)
+
+    def test_endpoint_binding(self):
+        node={"provider":"sample","id":"a","name":"one","model":"tiny","base_url":"https://one.invalid/v1"}
+        self.assertTrue(pool._is_same_platform(node,dict(node,base_url=node["base_url"]+"/")))
+        other=dict(node,base_url="https://two.invalid/v1")
+        self.assertFalse(pool._is_same_platform(node,other))
+        # 仅在内存中模拟已保存的节点。
+        with tempfile.TemporaryDirectory() as d, patch.object(pool,"load_pool_config",
+                return_value={"nodes":[dict(node,api_key=self.access)]}):
+            saved=pool.save_pool_config(Path(d)/"pool.json",{"nodes":[other]})
+            self.assertFalse(saved["nodes"][0]["api_key"])
+
+    def test_ocr_limits(self):
+        with patch.object(video,"OCR_BACKEND","rapidocr"), patch.object(video,"RapidOCR") as init:
+            video._create_rapidocr_engine(1)
+            self.assertEqual(init.call_args.kwargs["params"]["EngineConfig.onnxruntime.intra_op_num_threads"],1)
+
+    def test_download(self):
+        blob=bytes(range(256))*2901
+        cancel=threading.Event()
+        class Response(io.BytesIO):
+            def getcode(self):
+                return 206
+        def respond(req,**kw):
+            low,high=map(int,req.get_header("Range")[6:].split("-"))
+            resp=Response(blob[low:high+1])
+            resp.headers={"Content-Range":f"bytes {low}-{high}/{len(blob)}"}
+            return resp
+        with tempfile.TemporaryDirectory() as d, patch.object(video,"urlopen",side_effect=respond):
+            dst=Path(d)/"source.mp4"
+            def get(cb=None):
+                return video.download_range_multithreaded(
+                    ["https://media.invalid/demo"],dst,threads=2,chunk_size=262144,
+                    cancel_event=cancel,progress_cb=cb)
+            self.assertEqual(get()["bytes"],len(blob))
+            self.assertTrue(dst.read_bytes()==blob)
+            dst.write_bytes(b"old")
+            with self.assertRaises(video.JobCancelledError):
+                get(lambda e:cancel.set())
+            self.assertEqual(dst.read_bytes(),b"old")
+            self.assertFalse(list(Path(d).glob("*.part")))
+
+    def test_cleanup_on_error_or_cancel(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(server,"RUNS_DIR",Path(d)):
+            for exc,status in [(video.JobCancelledError(),"cancelled"),(OSError(self.access),"error")]:
+                uid=secrets.token_hex(6)
+                tmp=Path(d)/uid/"_dl_tmp"
+                tmp.mkdir(parents=True)
+                (tmp/"video.part").write_bytes(b"test")
+                job={"logs":[],"cancel_event":threading.Event(),"percent":0,"status":"running"}
+                with patch.dict(server._JOBS,{uid:job}), patch.object(server,"download_video_with_ytdlp",side_effect=exc):
+                    server._run_job(uid,dict(video_url="BV1JE411F741",quality="720p",browser_cookies="none",auto_cleanup_video=False))
+                    self.assertEqual(job["status"],status)
+                    self.assertFalse(tmp.exists())
+                    self.assertFalse(self.access in str(job))
+
+    def test_subtitles_comments(self):
+        with tempfile.TemporaryDirectory() as d:
+            src=Path(d)/"test.vtt"
+            src.write_text("WEBVTT\n\n00:01.200 --> 00:02.500\n<c>字幕</c>\n",encoding="utf-8")
+            self.assertEqual(video.load_subtitles(src)[0].text,"字幕")
+        tree=video.build_reply_tree("1",[{"rpid":"2","parent":"1"},{"rpid":"3","parent":"2"}])
+        self.assertEqual(tree[0]["children"][0]["rpid"],"3")
+
+    def test_pipeline(self):
+        import cv2
+        import numpy as np
+        with tempfile.TemporaryDirectory() as d:
+            src=Path(d)/"clip.avi"
+            out=Path(d)/"result"
+            sub=Path(d)/"sub.srt"
+            sub.write_text("1\n00:00:00,000 --> 00:00:01,500\nsample video\n",encoding="utf-8")
+            writer=cv2.VideoWriter(str(src),cv2.VideoWriter_fourcc(*"MJPG"),10,(320,180))
+            try:
+                self.assertTrue(writer.isOpened())
+                for i in range(24):
+                    frame=np.full((180,320,3),20 if i<10 else 190,dtype=np.uint8)
+                    cv2.putText(frame,str(i),(35,100),0,2,(0,255,255),3)
+                    writer.write(frame)
+            finally:
+                writer.release()
+            res=video.run_pipeline(src,out,sub,ocr_enabled=False,vlm_source="off",min_blur=0)
+            self.assertTrue(res["keyframes"] and res["soft_subtitles"])
+            self.assertTrue(res["markdown_compact"] and res["markdown_full"])
+            for name in ("timeline_report.md","timeline_report_compact.md","timeline_report_full.md","timeline.json"):
+                self.assertGreater((out/name).stat().st_size,0)
+
 if __name__=="__main__":
     unittest.main()
+

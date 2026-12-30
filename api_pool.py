@@ -18,6 +18,8 @@ from typing import Any, Callable
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
+from email.utils import parsedate_to_datetime
+from math import ceil
 
 ProgressCallback = Callable[[dict[str, Any]], None]
 
@@ -181,10 +183,7 @@ def _norm_base_url(url: str) -> str:
 
 
 def _is_same_platform(a: dict[str, Any], b: dict[str, Any]) -> bool:
-    prov_a = str(a.get("provider") or "").strip().lower()
-    prov_b = str(b.get("provider") or "").strip().lower()
-    if prov_a and prov_a not in ("custom", "local") and prov_a == prov_b:
-        return True
+    # 服务商名称可编辑，复用密钥必须校验完整端点。
     url_a = _norm_base_url(str(a.get("base_url") or ""))
     url_b = _norm_base_url(str(b.get("base_url") or ""))
     return bool(url_a and url_a == url_b)
@@ -214,7 +213,8 @@ def save_pool_config(path: Path, incoming: dict[str, Any]) -> dict[str, Any]:
         if clear_key:
             norm["api_key"] = ""
             clear_ids.add(norm["id"])
-        elif not norm["api_key"] and norm["id"] in existing_by_id:
+        elif (not norm["api_key"] and norm["id"] in existing_by_id
+              and _is_same_platform(norm, existing_by_id[norm["id"]])):
             norm["api_key"] = existing_by_id[norm["id"]].get("api_key", "")
         donor_id = str(raw.get("inherit_key_from") or "").strip()
         if donor_id:
@@ -295,13 +295,18 @@ def build_thinking_extra_body(provider: str, mode: str) -> dict[str, Any] | None
     return {"chat_template_kwargs": {"enable_thinking": enabled}}
 
 
-def _cooldown_duration_for_status(status_code: int | None) -> int:
+def _cooldown_duration_for_status(status_code: int | None, retry_after: str = "") -> int:
     if status_code == 402:
         return 900  # 15 分钟
     if status_code in (401, 403):
         return 300  # 5 分钟
-    if status_code == 429:
-        return 60
+    if status_code in (429, 503) and retry_after:
+        try:
+            delay = (int(retry_after) if retry_after.isdigit()
+                     else ceil(parsedate_to_datetime(retry_after).timestamp() - time.time()))
+            return min(3600, max(1, delay)) if delay > 0 else 60
+        except (ValueError, TypeError, OverflowError, OSError):
+            pass
     return 60
 
 
@@ -337,7 +342,7 @@ class ApiPoolClient:
 
     def _mark_cooldown(self, node_id: str, seconds: int) -> None:
         with self._lock:
-            self._cooldowns[node_id] = time.time() + max(1, seconds)
+            self._cooldowns[node_id] = max(self._cooldowns.get(node_id, 0), time.time() + max(1, seconds))
 
     def _is_cooling(self, node_id: str) -> bool:
         with self._lock:
@@ -356,9 +361,9 @@ class ApiPoolClient:
             "Content-Type": "application/json",
             "Accept": "application/json",
         }
-        if api_key:
-            headers["Authorization"] = f"Bearer {api_key}"
         req = Request(url, data=body, headers=headers, method="POST")
+        if api_key:
+            req.add_unredirected_header("Authorization", f"Bearer {api_key}")
         with urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="ignore")
             return json.loads(raw) if raw.strip() else {}
@@ -468,7 +473,7 @@ class ApiPoolClient:
                 )
                 return content, f"命中节点：{node['name']}（思考：{tmode}）"
             except HTTPError as exc:
-                cd = _cooldown_duration_for_status(exc.code)
+                cd = _cooldown_duration_for_status(exc.code, (exc.headers or {}).get("Retry-After", ""))
                 self._mark_cooldown(nid, cd)
                 note = f"{node['name']}: HTTP {exc.code}，已冷却 {cd}s"
                 errors.append(note)
@@ -495,7 +500,7 @@ class ApiPoolClient:
         norm = _normalize_node(node_cfg)
         if not norm["api_key"] and norm["id"]:
             for ex in cfg.get("nodes", []):
-                if ex["id"] == norm["id"] and ex.get("api_key"):
+                if ex["id"] == norm["id"] and ex.get("api_key") and _is_same_platform(norm, ex):
                     norm["api_key"] = ex["api_key"]
                     break
         if not norm["api_key"]:

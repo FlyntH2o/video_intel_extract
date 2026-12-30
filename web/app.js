@@ -414,6 +414,7 @@
     anchor.setAttribute('aria-expanded', 'true');
   }
 
+  let settingsTrigger;
   function switchSettingsTab(tabName) {
     const target = ['video', 'subtitles', 'comments', 'vision', 'auth'].includes(tabName) ? tabName : 'video';
     document.querySelectorAll('[data-settings-tab]').forEach((b) => {
@@ -424,24 +425,28 @@
     document.querySelectorAll('[data-settings-pane]').forEach((pane) => {
       pane.hidden = pane.dataset.settingsPane !== target;
     });
+    document.querySelector('.vie-settings-body').scrollTop = 0;
+    if (target === 'vision' && !state.remote) renderPoolModal();
   }
 
-  async function openSettingsModal(tabName) {
+  function openSettingsModal(tabName) {
     closeQuickPopover();
     const modal = $('settingsModal');
     if (!modal) return;
+    settingsTrigger = document.activeElement;
+    document.querySelector('.vie-app').inert = true;
     switchSettingsTab(tabName || 'video');
     modal.hidden = false;
     $('openSettingsBtn')?.setAttribute('aria-expanded', 'true');
-    if (tabName === 'vision') {
-      await loadPoolConfig();
-      renderPoolModal();
-    }
+    modal.querySelector('[aria-selected=true]')?.focus();
   }
 
   function closeSettingsModal() {
     const modal = $('settingsModal');
-    if (modal) modal.hidden = true;
+    if (!modal || modal.hidden) return;
+    modal.hidden = true;
+    document.querySelector('.vie-app').inert = false;
+    settingsTrigger?.focus({preventScroll:true});
     $('openSettingsBtn')?.setAttribute('aria-expanded', 'false');
   }
 
@@ -1516,69 +1521,60 @@
   }
 
   function pollJob(jobId) {
-    if (state.pollTimer) {
-      clearInterval(state.pollTimer);
+    clearTimeout(state.pollTimer);
+    let failures = 0;
+    function finish(label, elapsed) {
       state.pollTimer = null;
+      stopElapsedTimer(elapsed);
+      if (label) $('progressElapsed').textContent = label;
+      $('runBtn').disabled = false;
+      $('runBtnLabel').textContent = '开始提取';
+      $('stopBtn').hidden = true;
+      $('stopBtn').disabled = false;
     }
 
-    const tick = async () => {
+    // 每次只保留一个进度请求，断线重查原任务，不重复提交。
+    async function tick() {
+      if (state.currentJobId !== jobId) return;
+      let retry = true;
       try {
-        const resp = await fetch(`/api/jobs/${jobId}`);
+        const resp = await fetch('/api/jobs/' + jobId, {signal: AbortSignal.timeout(12000)});
+        retry = resp.status >= 500 || resp.status === 408;
+        if (!resp.ok) throw new Error('状态查询失败 HTTP ' + resp.status);
         const data = await resp.json();
-        if (!resp.ok || !data.ok) throw new Error(data.error || '查询任务失败');
-        $('progressPct').textContent = `${data.percent}%`;
-        $('progressFill').style.width = `${data.percent}%`;
+        if (state.currentJobId !== jobId) return;
+        if (!data.ok) throw new Error(data.error || '查询任务失败');
+        if (failures) setError('');
+        failures = 0;
+        $('progressPct').textContent = data.percent + '%';
+        $('progressFill').style.width = data.percent + '%';
+        $('progressFill').parentElement.setAttribute('aria-valuenow', String(data.percent));
         updateStagePills(data.stage, data.status, Boolean(data.has_stage0));
         appendLogs(data.logs);
-
         if (data.status === 'done') {
-          clearInterval(state.pollTimer);
-          state.pollTimer = null;
-          const totalSec = data.result && data.result.timings ? Number(data.result.timings.total_sec) : undefined;
-          stopElapsedTimer(totalSec);
-          $('runBtn').disabled = false;
-          $('runBtnLabel').textContent = '开始提取';
-          $('stopBtn').hidden = true;
-          $('stopBtn').disabled = false;
+          finish('', data.result?.timings?.total_sec);
           renderResults(data.result);
-        } else if (data.status === 'cancelled') {
-          clearInterval(state.pollTimer);
-          state.pollTimer = null;
-          stopElapsedTimer();
+        } else if (data.status === 'cancelled' || data.status === 'error') {
+          const stopped = data.status === 'cancelled';
+          finish(stopped ? '已中止' : '失败');
           setLogsExpanded(true);
-          $('progressElapsed').textContent = '已中止';
-          $('runBtn').disabled = false;
-          $('runBtnLabel').textContent = '开始提取';
-          $('stopBtn').hidden = true;
-          $('stopBtn').disabled = false;
-          setError('任务已中止，已清理临时视频文件。');
-        } else if (data.status === 'error') {
-          clearInterval(state.pollTimer);
-          state.pollTimer = null;
-          stopElapsedTimer();
-          setLogsExpanded(true);
-          $('progressElapsed').textContent = '失败';
-          $('runBtn').disabled = false;
-          $('runBtnLabel').textContent = '开始提取';
-          $('stopBtn').hidden = true;
-          $('stopBtn').disabled = false;
-          setError(data.error || '提取失败');
+          setError(stopped ? '任务已中止。' : data.error || '提取失败');
+        } else {
+          state.pollTimer = setTimeout(tick, 650);
         }
       } catch (err) {
-        clearInterval(state.pollTimer);
-        state.pollTimer = null;
-        stopElapsedTimer();
-        $('progressElapsed').textContent = '异常';
-        $('runBtn').disabled = false;
-        $('runBtnLabel').textContent = '开始提取';
-        $('stopBtn').hidden = true;
-        $('stopBtn').disabled = false;
-        setError(err.message);
+        if (state.currentJobId !== jobId) return;
+        if (retry && failures < 4) {
+          const wait = 2 ** failures++;
+          setError('进度连接中断，' + wait + ' 秒后重连（' + failures + '/4）');
+          state.pollTimer = setTimeout(tick, wait * 1000);
+        } else {
+          finish('异常');
+          setError(err.message + '。后台任务可能仍在运行，请勿重复提交。');
+        }
       }
-    };
-
+    }
     tick();
-    state.pollTimer = setInterval(tick, 650);
   }
 
   async function startExtract() {
@@ -1600,6 +1596,7 @@
     const runBtn = $('runBtn');
     runBtn.disabled = true;
     $('runBtnLabel').textContent = '处理中...';
+    $('progressFill').parentElement.setAttribute('aria-valuenow', '0');
     $('progressPct').textContent = '0%';
     $('progressFill').style.width = '0%';
     startElapsedTimer();
@@ -1703,6 +1700,8 @@
           $('cookiesFileInput').value = '';
           $('cookieToggle').checked = false;
           if (state.vlmSource === 'manual') setVlmSourceUI('off');
+          $('autoCleanupToggle').checked = true;
+          $('autoCleanupToggle').disabled = true;
           for (const node of document.querySelectorAll(
             '#openPoolBtn,#pillPool,#pillAuth,[data-settings-tab=auth],.vie-pool-divider,[data-vlm-source=manual]')) {
             node.hidden = true;
@@ -2211,6 +2210,26 @@
   }
 
   function bindDrawerAndPills() {
+    $('themeToggle').addEventListener('click', e => {
+      const btn = e.currentTarget;
+      btn.setAttribute('aria-expanded', String(btn.getAttribute('aria-expanded') !== 'true'));
+    });
+    $('settingsModal').addEventListener('keydown', e => {
+      if (e.key === 'Tab') {
+        const items = [...e.currentTarget.querySelectorAll('button, input, select, textarea, a[href]')]
+          .filter(n => n.getClientRects().length && !n.disabled && n.tabIndex >= 0);
+        const first = items[0], last = items[items.length - 1];
+        if (document.activeElement === (e.shiftKey ? first : last)) {
+          e.preventDefault();
+          (e.shiftKey ? last : first)?.focus();
+        }
+      } else if (e.target.matches('[data-settings-tab]') && ['ArrowLeft','ArrowRight'].includes(e.key)) {
+        const tabs = [...e.currentTarget.querySelectorAll('[data-settings-tab]')].filter(n => !n.hidden);
+        const tab = tabs[(tabs.indexOf(e.target) + (e.key === 'ArrowLeft' ? -1 : 1) + tabs.length) % tabs.length];
+        tab.focus();
+        tab.click();
+      }
+    });
     $('openSettingsBtn').addEventListener('click', () => openSettingsModal('video'));
     $('closeSettingsBtn').addEventListener('click', closeSettingsModal);
     $('settingsModal').addEventListener('click', (e) => {
@@ -2321,7 +2340,7 @@
     });
 
     checkHealth();
-    loadPoolConfig();
+    loadPoolConfig().then(() => { if (!state.remote) renderPoolModal(); });
   }
 
   init();

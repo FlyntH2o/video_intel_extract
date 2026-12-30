@@ -54,3 +54,18 @@ python server.py --port 51620
 ```
 
 浏览器访问 `http://127.0.0.1:51620`。
+
+## 手机访问与分享
+
+默认仅监听本机回环。远程使用独立的 HTTPS 入口，先在本机登录自己的 Tailscale 网络，限制可访问该设备的成员。不要启用 Funnel，也不要向公网转发端口。
+
+1. 确认该端口只用于本项目。运行 `tailscale serve --bg http://127.0.0.1:51621`，记下分配的 HTTPS 来源。若旧服务占用同一端口，请先等任务结束后停止它。
+2. 在项目目录交互式执行 `.\\.venv\\Scripts\\python.exe server.py --port 51621 --remote-auth --allow-origin https://machine.example.ts.net`。将示例来源换成实际地址，不带末尾斜杠。每次重启自动生成新的随机解锁码，控制台仅显示一次。后台启动需通过进程环境 VIE_AUTH_TOKEN 提供高强度随机值，不写入文件或命令行。
+3. 手机接入相同私网，访问上一步的 HTTPS 地址，直接在解锁页输入一次。会话最多持续 12 小时，重启即失效。优先使用解锁页，带令牌的链接可能被浏览历史记录。本机管理密钥和登录态。远程用分享链接或上传文件发起任务，无法扫盘或指定电脑文件路径。仅将服务交给可信设备，访问令牌持有人共享远程任务权限。
+4. 安装到主屏幕后可从支持分享目标的系统接收视频链接，分享仅填入，不自动提交。未显示分享目标时使用「粘贴」。断网仅能打开静态外壳，提取与导出须连接运行中的服务。停止共享可用 `tailscale serve --https=443 off`（仅该映射独占此端口时）。
+
+参考 [Tailscale Serve](https://tailscale.com/docs/features/tailscale-serve) 和 [Web Share Target](https://developer.mozilla.org/en-US/docs/Web/Progressive_web_apps/Manifest/Reference/share_target)。
+
+## 离线核验
+
+在装好 requirements.txt 的隔离环境运行 `python -B -m unittest -v test_preview`。测试使用临时视频、内存模拟节点和随机回环端口，不连接外部视频站，也不使用真实服务密钥。

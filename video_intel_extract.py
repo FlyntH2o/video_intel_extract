@@ -21,6 +21,7 @@ import shutil
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from tempfile import NamedTemporaryFile
 from dataclasses import asdict, dataclass, field
 from difflib import SequenceMatcher
 from http.cookiejar import MozillaCookieJar
@@ -76,6 +77,8 @@ YTDLP_AVAILABLE = yt_dlp is not None
 _BV_RE = re.compile(r"^[Bb][Vv][0-9A-Za-z]{10}$")
 _BARE_HOSTS = (
     "b23.tv/",
+    "m.bilibili.com/",
+    "m.youtube.com/",
     "bilibili.com/",
     "www.bilibili.com/",
     "youtu.be/",
@@ -384,8 +387,7 @@ def _create_rapidocr_engine(ocr_threads: int = 4) -> Any:
     if threads > 0:
         cpu_max = os.cpu_count() or threads
         threads = max(1, min(cpu_max, threads))
-        for env_key in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
-            os.environ[env_key] = str(threads)
+        # 只改本次推理会话，避免并行任务竞争进程级线程变量。
 
     if OCR_BACKEND == "rapidocr":
         if threads > 0:
@@ -1263,13 +1265,22 @@ def normalize_video_url(raw: str) -> str:
     text = str(raw or "").strip()
     if not text:
         raise ValueError("视频链接不能为空")
-    if _BV_RE.match(text):
-        return f"https://www.bilibili.com/video/{text}"
+    if not _BV_RE.fullmatch(text):
+        # 分享文本中的链接优先，保留分 P 等查询参数。
+        link = re.search(r"https?://[^\s<>「」【】]+", text, re.I)
+        if link:
+            text = link[0].rstrip("。，；：！？、.,;!?)）】]\"'")
+        elif match := re.search(r"(?<![A-Za-z0-9])BV[A-Za-z0-9]{10}(?![A-Za-z0-9])", text, re.I):
+            if not any(text.lower().startswith(h) for h in _BARE_HOSTS):
+                text = match[0]
+    if _BV_RE.fullmatch(text):
+        return "https://www.bilibili.com/video/BV" + text[2:]
     if "://" not in text and any(text.lower().startswith(h) for h in _BARE_HOSTS):
         text = "https://" + text
     parsed = urlparse(text)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        raise ValueError(f"不支持的视频链接格式: {raw}")
+    if (parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username is not None
+            or "\\" in parsed.netloc or any(c.isspace() for c in text)):
+        raise ValueError("不支持的视频链接格式")
     return text
 
 
@@ -1340,7 +1351,7 @@ _DESKTOP_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHT
 
 def is_bilibili_url(url: str) -> bool:
     host = (urlparse(url).hostname or "").lower()
-    return host.endswith("bilibili.com") or host.endswith("b23.tv") or host.endswith("bilivideo.com")
+    return any(host == d or host.endswith("." + d) for d in ("bilibili.com", "b23.tv", "bilivideo.com"))
 
 
 def is_slow_mcdn_url(url: str) -> bool:
@@ -1398,6 +1409,7 @@ def download_range_multithreaded(
     headers: dict[str, str] | None = None,
     progress_cb: ProgressCallback | None = None,
     timeout: float = 12.0,
+    cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """纯标准库 HTTP Byte Range 多线程并发下载；连续 2 次 0 字节失败自动拉黑节点。"""
     if not candidate_urls:
@@ -1434,6 +1446,7 @@ def download_range_multithreaded(
     # 1. 探测 Range 206 与总长度
     total_size: int | None = None
     for cand in candidate_urls:
+        _check_cancel(cancel_event)
         if _host_key(cand) in blacklisted:
             continue
         probe_h = {**req_headers, "Range": "bytes=0-0"}
@@ -1457,6 +1470,7 @@ def download_range_multithreaded(
             _record_zero_fail(cand)
             continue
 
+    _check_cancel(cancel_event)
     if not total_size:
         raise RuntimeError("所有候选节点均不支持 HTTP 206 Range 或返回空数据")
 
@@ -1483,6 +1497,7 @@ def download_range_multithreaded(
             # 不同分片错峰分配节点实现多节点并发
             rotated = pool[(c_idx + round_no) % len(pool):] + pool[:(c_idx + round_no) % len(pool)]
             for cand in rotated:
+                _check_cancel(cancel_event)
                 hk = _host_key(cand)
                 with fail_lock:
                     if hk in blacklisted:
@@ -1491,9 +1506,12 @@ def download_range_multithreaded(
                     req = Request(cand, headers={**req_headers, "Range": f"bytes={start}-{end}"}, method="GET")
                     with urlopen(req, timeout=timeout) as resp:
                         status = getattr(resp, "status", resp.getcode())
-                        data = resp.read()
                         if status != 206:
                             raise RuntimeError(f"非 206 响应: {status}")
+                        if resp.headers.get("Content-Range", "").lower() != f"bytes {start}-{end}/{total_size}":
+                            raise RuntimeError("分片区间与请求不匹配")
+                        data = resp.read(expected + 1)
+                        _check_cancel(cancel_event)
                         if len(data) == 0:
                             _record_zero_fail(cand)
                             continue
@@ -1515,21 +1533,35 @@ def download_range_multithreaded(
                                     f"[0/4] 多线程直下 {pct}%（{mbps:.2f} MB/s，{threads} 线程）",
                                 )
                         return c_idx, data
+                except JobCancelledError:
+                    raise
                 except Exception:
                     continue
         raise RuntimeError(f"分片 #{c_idx} ({start}-{end}) 全部节点重试失败")
 
-    chunks: dict[int, bytes] = {}
-    with ThreadPoolExecutor(max_workers=threads) as pool:
-        futures = [pool.submit(_fetch_chunk, rg) for rg in ranges]
-        for fut in as_completed(futures):
-            c_idx, payload = fut.result()
-            chunks[c_idx] = payload
-
+    # 一批至多两倍线程数，按偏移落盘，不在内存里拼整段视频。
     dst_path.parent.mkdir(parents=True, exist_ok=True)
-    with dst_path.open("wb") as fh:
-        for i in range(len(ranges)):
-            fh.write(chunks[i])
+    part = NamedTemporaryFile(dir=dst_path.parent, suffix=".part", delete=False)
+    tmp = Path(part.name)
+    try:
+        with part, ThreadPoolExecutor(max_workers=threads) as pool:
+            step = 2 * threads
+            for first in range(0, len(ranges), step):
+                _check_cancel(cancel_event)
+                futures = [pool.submit(_fetch_chunk, rg) for rg in ranges[first:first + step]]
+                try:
+                    for fut in as_completed(futures):
+                        _check_cancel(cancel_event)
+                        index, payload = fut.result()
+                        part.seek(ranges[index][1])
+                        part.write(payload)
+                finally:
+                    for fut in futures:
+                        fut.cancel()
+        _check_cancel(cancel_event)
+        tmp.replace(dst_path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
     elapsed = max(0.001, time.perf_counter() - t0)
     speed_mbps = (total_size / 1024 / 1024) / elapsed
@@ -1596,6 +1628,7 @@ def download_video_with_ytdlp(
     downgrade_msg = "浏览器正在运行导致 Cookie 库被锁定，已自动切换为无登录态继续抓取，并按需回落至游客最高可用清晰度"
 
     def _hook(d: dict[str, Any]) -> None:
+        _check_cancel(cancel_event)
         status = d.get("status")
         if status == "downloading":
             total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
@@ -1642,8 +1675,11 @@ def download_video_with_ytdlp(
         return opts
 
     def _extract_once(with_subs: bool, use_auth: bool, skip_download: bool = False) -> dict[str, Any] | None:
+        _check_cancel(cancel_event)
         with yt_dlp.YoutubeDL(_build_opts(with_subs=with_subs, use_auth=use_auth, skip_download=skip_download)) as ydl:
-            return ydl.extract_info(clean_url, download=not skip_download)
+            result = ydl.extract_info(clean_url, download=not skip_download)
+            _check_cancel(cancel_event)
+            return result
 
     info: dict[str, Any] | None = None
     video_path: Path | None = None
@@ -1679,6 +1715,7 @@ def download_video_with_ytdlp(
                 cands,
                 dst_video,
                 threads=bili_threads,
+                cancel_event=cancel_event,
                 headers={"Referer": "https://www.bilibili.com/"},
                 progress_cb=progress_cb,
             )
@@ -1691,6 +1728,7 @@ def download_video_with_ytdlp(
             except Exception:
                 pass
         except Exception as fast_exc:
+            _check_cancel(cancel_event)
             _emit(progress_cb, 0, 4, f"[0/4] B 站多线程加速未命中（{type(fast_exc).__name__}），无缝回退原生 yt-dlp...")
             video_path = None
 
@@ -1724,6 +1762,7 @@ def download_video_with_ytdlp(
             raise RuntimeError("yt-dlp 未产出可用视频文件")
         fast_label = "原生 yt-dlp"
 
+    _check_cancel(cancel_event)
     sub_path = _pick_best_subtitle(dl_dir)
     stage0_sec = round(time.perf_counter() - t0, 2)
     sub_hint = f"命中字幕 {sub_path.name}" if sub_path is not None else "无公开字幕，已平滑跳过"

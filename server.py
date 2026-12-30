@@ -20,7 +20,7 @@ import re
 import shutil
 import threading
 import time
-import traceback
+import sys
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -167,6 +167,7 @@ def _run_job(job_id: str, params: dict[str, Any]) -> None:
         comment_sec = 0.0
         if video_url:
             out_dir.mkdir(parents=True, exist_ok=True)
+            dl_dir = out_dir / "_dl_tmp"
             dl = download_video_with_ytdlp(
                 url=video_url,
                 out_dir=out_dir,
@@ -247,6 +248,8 @@ def _run_job(job_id: str, params: dict[str, Any]) -> None:
             )
         with _JOBS_LOCK:
             job = _JOBS[job_id]
+            if cancel_event is not None and cancel_event.is_set():
+                raise JobCancelledError
             job["status"] = "done"
             job["stage"] = 4
             job["percent"] = 100
@@ -295,18 +298,18 @@ def _run_job(job_id: str, params: dict[str, Any]) -> None:
         with _JOBS_LOCK:
             job = _JOBS.get(job_id)
             if job:
-                job["status"] = "error"
-                job["error"] = f"{type(exc).__name__}: {exc}"
-                job["logs"].append(
-                    {
-                        "ts": time.strftime("%H:%M:%S"),
-                        "stage": job.get("stage", 0),
-                        "message": f"错误: {type(exc).__name__}: {exc}",
-                    }
-                )
-        traceback.print_exc()
+                cancelled = bool(cancel_event and cancel_event.is_set())
+                job["status"] = "cancelled" if cancelled else "error"
+                job["finished_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                # 不将上游异常中的签名地址、请求头或私有路径回显到浏览器。
+                job["error"] = "" if cancelled else f"任务未完成（{type(exc).__name__}），请检查来源与网络连接"
+                job["logs"].append({
+                    "ts": job["finished_at"], "stage": job.get("stage", 0),
+                    "message": job["error"] or "已中止任务",
+                })
     finally:
-        if dl_dir is not None and params.get("auto_cleanup_video", True):
+        if dl_dir is not None and (params.get("auto_cleanup_video", True)
+                                   or _JOBS.get(job_id, {}).get("status") != "done"):
             try:
                 if dl_dir.exists():
                     shutil.rmtree(dl_dir, ignore_errors=True)
@@ -322,7 +325,7 @@ def _run_job(job_id: str, params: dict[str, Any]) -> None:
 
 def _active_jobs():
     with _JOBS_LOCK:
-        return sum(job["status"] in ("running", "cancelling") for job in _JOBS.values())
+        return sum(bool(job.get("busy")) or job["status"] in ("running", "cancelling") for job in _JOBS.values())
 
 
 def _enqueue_job(params: dict[str, Any], has_stage0: bool) -> str:
@@ -331,6 +334,7 @@ def _enqueue_job(params: dict[str, Any], has_stage0: bool) -> str:
     with _JOBS_LOCK:
         _JOBS[job_id] = {
             "job_id": job_id,
+            "remote": params.get("remote", False),
             "status": "running",
             "has_stage0": has_stage0,
             "stage": init_stage,
@@ -449,6 +453,7 @@ class AccessGate:
 
 class VideoIntelHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = 60
 
     def log_message(self, format: str, *args: Any) -> None:
         return
@@ -473,6 +478,8 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
         origin = self.headers.get("Origin", "")
         if len(self.headers.get_all("Host", [])) != 1 or len(self.headers.get_all("Origin", [])) > 1:
             return self._deny(400, "请求来源不明确")
+        if self.command == "POST" and self.headers.get("Sec-Fetch-Site") == "cross-site" and not origin:
+            return self._deny(403, "缺少可信来源")
         if not self._origin_allowed(origin):
             return self._deny(403, "来源未授权")
         local_host = bool(_LOCAL_HOST.fullmatch(host))
@@ -482,7 +489,8 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
                         or name.lower() in _PROXY_FIELDS for name in self.headers)
         self.remote = (forwarded or not local_host or origin in gate.origins
                        or not ipaddress.ip_address(self.client_address[0]).is_loopback)
-        if self.headers.get("Transfer-Encoding") or len(self.headers.get_all("Content-Length", [])) > 1:
+        if (self.headers.get("Transfer-Encoding") or len(self.headers.get_all("Content-Length", [])) > 1
+                or not re.fullmatch(r"[0-9]{1,10}", self.headers.get("Content-Length", "0"))):
             return self._deny(400, "请求体格式不支持")
         if not self.remote:
             return True
@@ -513,6 +521,12 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
             return self._deny(401, "请重新解锁")
         if self.command == "POST" and not bearer and origin not in gate.origins:
             return self._deny(403, "请从已授权的 HTTPS 地址提交")
+        resource = re.match(r"/api/(?:tasks|jobs)/([a-f0-9]{12})(?:/|$)", path)
+        if resource:
+            with _JOBS_LOCK:
+                allowed = _JOBS.get(resource[1], {}).get("remote", False)
+            if not allowed:
+                return self._deny(404, "任务不存在")
         if path.startswith(("/api/cookies/", "/api/ingest/")) or (
                 self.command == "POST" and path.startswith("/api/pool")):
             return self._deny(403, "仅限本机管理")
@@ -541,7 +555,11 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
         status: int = 200,
         extra_headers: dict[str, str] | None = None,
     ) -> None:
+        if status >= 400 and self.command == "POST":
+            self.close_connection = True
         self.send_response(status)
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
@@ -555,7 +573,8 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
             for k, v in extra_headers.items():
                 self.send_header(k, v)
         self.end_headers()
-        self.wfile.write(body)
+        if body:
+            self.wfile.write(body)
 
     def _send_json(self, payload: dict[str, Any], status: int = 200) -> None:
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -564,6 +583,7 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
     def _read_json_body(self) -> dict[str, Any]:
         length = int(self.headers.get("Content-Length") or "0")
         if length < 0 or length > MAX_JSON_BYTES:
+            self.close_connection = True
             raise ValueError("请求体体积超出限制")
         raw = self.rfile.read(length) if length > 0 else b"{}"
         data = json.loads(raw.decode("utf-8"))
@@ -572,7 +592,7 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
         if self.remote:
             forbidden = ("video_path", "subtitle_path", "cookies_file", "cookies", "ingest_file",
                          "vlm_url", "vlm_key", "api_key", "vlm_enabled")
-            if (any(data.get(k) for k in forbidden) or data.get("vlm_source") == "manual"
+            if (any(data.get(k) for k in forbidden) or str(data.get("vlm_source", "")).strip().lower() == "manual"
                     or data.get("browser_cookies") not in (None, "", "none")):
                 raise PermissionError
             if data.get("video_url"):
@@ -626,6 +646,7 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
         if export_mode not in ALLOWED_EXPORT_MODES:
             export_mode = "compact"
         return {
+            "remote": self.remote,
             "fps": _clamp_float(body.get("fps"), 1.0, 0.2, 6.0),
             "diff": _clamp_float(body.get("diff"), 0.12, 0.01, 0.8),
             "blur": _clamp_float(body.get("blur"), 35.0, 0.0, 500.0),
@@ -695,7 +716,10 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
 
         if path == "/api/pool":
             cfg = load_pool_config(POOL_CONFIG_PATH)
-            self._send_json({"ok": True, **sanitize_pool_for_api(cfg, _POOL_CLIENT.get_cooldowns_snapshot())})
+            safe = sanitize_pool_for_api(cfg, _POOL_CLIENT.get_cooldowns_snapshot())
+            if self.remote:
+                safe = {k: safe[k] for k in ("enabled_count", "vision_enabled_count") if k in safe}
+            self._send_json({"ok": True, **safe})
             return
 
         if path == "/api/cookies/scan":
@@ -1218,16 +1242,18 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
                     while remaining > 0:
                         chunk = self.rfile.read(min(1024 * 1024, remaining))
                         if not chunk:
-                            break
+                            raise ConnectionError("上传中断")
                         fh.write(chunk)
                         remaining -= len(chunk)
                         written += len(chunk)
-            except OSError as exc:
-                self._send_json({"ok": False, "error": f"写入上传文件失败: {exc}"}, status=500)
+            except OSError:
+                dst.unlink(missing_ok=True)
+                self._send_json({"ok": False, "error": "上传中断或写入失败"}, status=500)
                 return
 
             with _UPLOADS_LOCK:
                 _UPLOADS[upload_id] = {
+                    "remote": self.remote,
                     "kind": kind,
                     "filename": safe_name,
                     "path": dst,
@@ -1292,7 +1318,7 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
             if video_upload_id:
                 with _UPLOADS_LOCK:
                     info = _UPLOADS.get(video_upload_id)
-                if not info or info["kind"] != "video":
+                if not info or info["kind"] != "video" or (self.remote and not info.get("remote")):
                     self._send_json({"ok": False, "error": "找不到已上传的视频"}, status=400)
                     return
                 video_path = Path(info["path"])
@@ -1315,7 +1341,7 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
             if sub_upload_id:
                 with _UPLOADS_LOCK:
                     s_info = _UPLOADS.get(sub_upload_id)
-                if not s_info or s_info["kind"] != "subtitle":
+                if not s_info or s_info["kind"] != "subtitle" or (self.remote and not s_info.get("remote")):
                     self._send_json({"ok": False, "error": "找不到已上传的字幕"}, status=400)
                     return
                 sub_path = Path(s_info["path"])
@@ -1461,7 +1487,7 @@ def main() -> None:
         token = os.environ.get("VIE_AUTH_TOKEN", "").strip()
         if not token:
             token = secrets.token_urlsafe(32)
-            if not __import__("sys").stdout.isatty():
+            if not sys.stdout.isatty():
                 parser.error("后台远程模式请使用 VIE_AUTH_TOKEN")
             print("本次远程解锁令牌（仅显示一次）", token, flush=True)
         if len(token) < 24 or not token.isascii() or not token.isprintable():
