@@ -2,7 +2,10 @@
 <html lang="zh-CN" data-page-scheme="dark" data-capsule-theme="proglow" data-glow-color="blue">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#17191e">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="apple-touch-icon" href="/icon-192.png">
   <title>视频多模态提取工作台 · 0.1.0-alpha.10</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2032%2032%22%3E%3Crect%20width%3D%2232%22%20height%3D%2232%22%20rx%3D%228%22%20fill%3D%22%231d4ed8%22%2F%3E%3Crect%20x%3D%226%22%20y%3D%229%22%20width%3D%2220%22%20height%3D%2214%22%20rx%3D%223%22%20fill%3D%22none%22%20stroke%3D%22%23ffffff%22%20stroke-width%3D%222%22%2F%3E%3Cpath%20d%3D%22M13.5%2013l6%203-6%203z%22%20fill%3D%22%23ffffff%22%2F%3E%3C%2Fsvg%3E">
   <link rel="stylesheet" href="/app.css">
@@ -88,7 +91,8 @@
             <circle cx="11" cy="11" r="7"></circle>
             <path d="M21 21l-4.35-4.35"></path>
           </svg>
-          <input type="text" id="videoUrlInput" class="vie-hero-input" placeholder="粘贴 B 站链接 / BV 号 / b23.tv / YouTube 链接">
+          <input type="text" id="videoUrlInput" aria-label="视频链接或 BV 号" autocapitalize="off" spellcheck="false" class="vie-hero-input" placeholder="粘贴 B 站链接 / BV 号 / b23.tv / YouTube 链接">
+          <button type="button" class="vie-paste" id="pasteVideo">粘贴</button>
         </div>
 
         <div id="inputPaneLocal" class="vie-hero-local-wrap" hidden>
@@ -745,7 +749,7 @@
                 <input type="text" id="vlmUrlInput" class="vie-input" value="http://127.0.0.1:1234/v1" aria-label="兼容接口地址">
                 <div class="vie-vlm-grid">
                   <input type="text" id="vlmModelInput" class="vie-input" value="qwen3.5-9b" aria-label="模型名称" placeholder="模型名称">
-                  <input type="text" id="vlmKeyInput" class="vie-input" value="lm-studio" aria-label="接口密钥" placeholder="接口密钥">
+                  <input type="password" autocomplete="off" id="vlmKeyInput" class="vie-input" value="lm-studio" aria-label="接口密钥" placeholder="接口密钥">
                 </div>
               </div>
             </div>

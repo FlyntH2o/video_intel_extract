@@ -9,6 +9,11 @@
 from __future__ import annotations
 
 import argparse
+import ipaddress
+import os
+import secrets
+from http.cookies import CookieError, SimpleCookie
+from urllib.parse import urlencode
 import json
 import mimetypes
 import re
@@ -315,6 +320,11 @@ def _run_job(job_id: str, params: dict[str, Any]) -> None:
                 pass
 
 
+def _active_jobs():
+    with _JOBS_LOCK:
+        return sum(job["status"] in ("running", "cancelling") for job in _JOBS.values())
+
+
 def _enqueue_job(params: dict[str, Any], has_stage0: bool) -> str:
     job_id = uuid.uuid4().hex[:12]
     init_stage = 0 if has_stage0 else 1
@@ -391,39 +401,134 @@ def _import_cookie_bytes_to_local(payload_bytes: bytes) -> dict[str, Any]:
     }
 
 
+_LOCAL_HOST = re.compile(r"(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?", re.I)
+_TS_ORIGIN = re.compile(r"https://(?:[a-z0-9-]+\.)+ts\.net(?::\d{1,5})?", re.I)
+_PROXY_FIELDS = {"forwarded", "x-real-ip", "via", "x-original-host"}
+_STATIC = {
+    "/manifest.webmanifest": "application/manifest+json",
+    "/sw.js": "text/javascript; charset=utf-8",
+    "/icon-192.png": "image/png",
+    "/icon-512.png": "image/png",
+}
+_SESSION_NAME = "__Host-vie"
+_SESSION_SECONDS = 12 * 3600
+
+
+class AccessGate:
+    """每个服务进程独立的会话，只在内存中保存，重启立即失效。"""
+    def __init__(self, token="", origins=()):
+        self.token = token.encode()
+        self.origins = frozenset(origins)
+        self.sessions = {}
+        self.lock = threading.Lock()
+
+    def valid(self, candidate):
+        return bool(self.token) and secrets.compare_digest(candidate.encode(), self.token)
+
+    def issue(self):
+        now = time.monotonic()
+        session = secrets.token_urlsafe(32)
+        with self.lock:
+            self.sessions = {key: expiry for key, expiry in self.sessions.items() if expiry > now}
+            if len(self.sessions) >= 128:
+                self.sessions.pop(next(iter(self.sessions)))
+            self.sessions[session] = now + _SESSION_SECONDS
+        return (f"{_SESSION_NAME}={session}; Path=/; Max-Age={_SESSION_SECONDS}; "
+                "HttpOnly; SameSite=Lax; Secure")
+
+    def signed_in(self, header):
+        jar = SimpleCookie()
+        try:
+            jar.load(header)
+        except CookieError:
+            return False
+        session = jar.get(_SESSION_NAME)
+        with self.lock:
+            return bool(session and self.sessions.get(session.value, 0) > time.monotonic())
+
+
 class VideoIntelHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def log_message(self, format: str, *args: Any) -> None:
         return
 
-    def _cors_headers_if_allowed(self) -> dict[str, str]:
-        origin = str(self.headers.get("Origin") or "").strip()
-        if origin and _allowed_cors_origin(origin):
-            return {
-                "Access-Control-Allow-Origin": origin,
-                "Vary": "Origin",
-            }
+    def _origin_allowed(self, origin):
+        return _allowed_cors_origin(origin) or origin in self.server.gate.origins
+
+    def _cors_headers_if_allowed(self):
+        origin = self.headers.get("Origin", "")
+        if origin and self._origin_allowed(origin):
+            return {"Access-Control-Allow-Origin": origin, "Vary": "Origin"}
         return {}
 
+    def _deny(self, status, message):
+        self.close_connection = True
+        self._send_json({"ok": False, "error": message}, status)
+        return False
+
     def _check_origin_guard(self, path: str) -> bool:
-        """对本地 Cookie 与扩展联动接口严格拒绝非白名单公网跨域 Origin。"""
-        if path.startswith("/api/cookies/") or path.startswith("/api/ingest/"):
-            origin = str(self.headers.get("Origin") or "").strip()
-            if origin and not _allowed_cors_origin(origin):
-                self._send_json({"ok": False, "error": "拒绝非本机或未授权扩展来源的跨域请求"}, status=403)
+        gate = self.server.gate
+        host = self.headers.get("Host", "").lower()
+        origin = self.headers.get("Origin", "")
+        if len(self.headers.get_all("Host", [])) != 1 or len(self.headers.get_all("Origin", [])) > 1:
+            return self._deny(400, "请求来源不明确")
+        if not self._origin_allowed(origin):
+            return self._deny(403, "来源未授权")
+        local_host = bool(_LOCAL_HOST.fullmatch(host))
+        if not local_host and "https://" + host not in gate.origins:
+            return self._deny(403, "主机未授权")
+        forwarded = any(name.lower().startswith(("x-forwarded-", "tailscale-"))
+                        or name.lower() in _PROXY_FIELDS for name in self.headers)
+        self.remote = (forwarded or not local_host or origin in gate.origins
+                       or not ipaddress.ip_address(self.client_address[0]).is_loopback)
+        if self.headers.get("Transfer-Encoding") or len(self.headers.get_all("Content-Length", [])) > 1:
+            return self._deny(400, "请求体格式不支持")
+        if not self.remote:
+            return True
+        if not gate.token:
+            return self._deny(403, "服务未启用远程访问")
+        if self.command == "OPTIONS":
+            return True
+        query = parse_qs(urlparse(self.path).query)
+        auth = self.headers.get("Authorization", "")
+        bearer = auth.startswith("Bearer ") and gate.valid(auth[7:])
+        if self.command == "GET" and path in ("/", "/index.html") and "token" in query:
+            if not gate.valid(query["token"][0]):
+                return self._deny(401, "解锁失败")
+            safe = urlencode({k: query[k][0] for k in ("url", "text", "title") if k in query})
+            self._send_bytes(b"", "text/plain", 303, {
+                "Location": "/" + ("?" + safe if safe else ""), "Set-Cookie": gate.issue()})
+            return False
+        if self.command == "POST" and path == "/unlock":
+            self.close_connection = True
+            if not bearer:
+                return self._deny(401, "解锁失败")
+            self._send_bytes(b"", "text/plain", 204, {"Set-Cookie": gate.issue()})
+            return False
+        if not bearer and not gate.signed_in(self.headers.get("Cookie", "")):
+            if self.command == "GET" and path in ("/", "/index.html"):
+                self._send_bytes((WEB_DIR / "unlock.html").read_bytes(), "text/html; charset=utf-8", 401)
                 return False
+            return self._deny(401, "请重新解锁")
+        if self.command == "POST" and not bearer and origin not in gate.origins:
+            return self._deny(403, "请从已授权的 HTTPS 地址提交")
+        if path.startswith(("/api/cookies/", "/api/ingest/")) or (
+                self.command == "POST" and path.startswith("/api/pool")):
+            return self._deny(403, "仅限本机管理")
         return True
 
     def do_OPTIONS(self) -> None:
-        origin = str(self.headers.get("Origin") or "").strip()
-        if not origin or not _allowed_cors_origin(origin):
-            self._send_json({"ok": False, "error": "CORS Origin 不在允许白名单内"}, status=403)
+        origin = self.headers.get("Origin", "")
+        if not origin:
+            self._deny(403, "缺少来源")
+            return
+        if not self._check_origin_guard(urlparse(self.path).path):
             return
         self.send_response(204)
         self.send_header("Access-Control-Allow-Origin", origin)
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
         self.send_header("Access-Control-Max-Age", "600")
         self.send_header("Vary", "Origin")
         self.send_header("Content-Length", "0")
@@ -440,6 +545,9 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
         self.send_header("X-Content-Type-Options", "nosniff")
         for k, v in self._cors_headers_if_allowed().items():
             self.send_header(k, v)
@@ -461,6 +569,20 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
         data = json.loads(raw.decode("utf-8"))
         if not isinstance(data, dict):
             raise ValueError("JSON 顶层必须是对象")
+        if self.remote:
+            forbidden = ("video_path", "subtitle_path", "cookies_file", "cookies", "ingest_file",
+                         "vlm_url", "vlm_key", "api_key", "vlm_enabled")
+            if (any(data.get(k) for k in forbidden) or data.get("vlm_source") == "manual"
+                    or data.get("browser_cookies") not in (None, "", "none")):
+                raise PermissionError
+            if data.get("video_url"):
+                url = urlparse(normalize_video_url(data["video_url"]))
+                if (url.hostname not in {"b23.tv", "bilibili.com", "www.bilibili.com",
+                        "m.bilibili.com", "youtu.be", "youtube.com", "www.youtube.com",
+                        "m.youtube.com"} or url.username is not None or url.port is not None
+                        or "\\" in url.netloc or not url.path.strip("/")):
+                    raise PermissionError
+            data["auto_cleanup_video"] = True
         return data
 
     def _serve_static(self, rel_name: str, mime: str) -> None:
@@ -539,6 +661,9 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
         if not self._check_origin_guard(path):
             return
 
+        if path in _STATIC:
+            self._serve_static(path[1:], _STATIC[path])
+            return
         if path == "/" or path == "/index.html":
             self._serve_static("index.html", "text/html; charset=utf-8")
             return
@@ -557,6 +682,8 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
                 {
                     "ok": True,
                     "version": APP_VERSION,
+                    "remote": self.remote,
+                    "active_jobs": _active_jobs(),
                     "ocr_backend": OCR_BACKEND,
                     "ytdlp_available": YTDLP_AVAILABLE,
                     "ffmpeg_available": bool(shutil.which("ffmpeg")),
@@ -685,6 +812,14 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
         self._send_json({"ok": False, "error": "接口不存在"}, status=404)
 
     def do_POST(self) -> None:
+        try:
+            self._handle_post()
+        except PermissionError:
+            self._deny(403, "远程访问不能提交本机路径或修改凭据")
+        except (ValueError, TypeError):
+            self._deny(400, "请求参数无效")
+
+    def _handle_post(self) -> None:
         parsed = urlparse(self.path)
         path = unquote(parsed.path)
         if not self._check_origin_guard(path):
@@ -1316,7 +1451,22 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="视频内容多模态提取工具本地 Web 服务")
     parser.add_argument("--host", default="127.0.0.1", help="仅允许本机回环地址 127.0.0.1")
     parser.add_argument("--port", type=int, default=51620, help="监听端口，默认 51620（0 为自动分配）")
+    parser.add_argument("--remote-auth", action="store_true", help="允许经加密代理访问并强制认证")
+    parser.add_argument("--allow-origin", action="append", default=[], help="明确授权的 HTTPS ts.net 来源")
     args = parser.parse_args()
+    if any(not _TS_ORIGIN.fullmatch(o) for o in args.allow_origin):
+        parser.error("远程来源须为完整的 HTTPS ts.net 来源")
+    token = ""
+    if args.remote_auth:
+        token = os.environ.get("VIE_AUTH_TOKEN", "").strip()
+        if not token:
+            token = secrets.token_urlsafe(32)
+            if not __import__("sys").stdout.isatty():
+                parser.error("后台远程模式请使用 VIE_AUTH_TOKEN")
+            print("本次远程解锁令牌（仅显示一次）", token, flush=True)
+        if len(token) < 24 or not token.isascii() or not token.isprintable():
+            parser.error("请使用至少 24 位随机 ASCII 令牌")
+        os.environ.pop("VIE_AUTH_TOKEN", None)
 
     if args.host not in ("127.0.0.1", "localhost", "::1"):
         raise SystemExit("安全限制：仅允许绑定本机回环地址 127.0.0.1")
@@ -1325,6 +1475,7 @@ def main() -> None:
     INGEST_DIR.mkdir(parents=True, exist_ok=True)
 
     server = ThreadingHTTPServer((args.host, args.port), VideoIntelHandler)
+    server.gate = AccessGate(token, args.allow_origin)
     bound_host, bound_port = server.server_address[:2]
     print(f"video_intel_extract {APP_VERSION} listening on http://{bound_host}:{bound_port}", flush=True)
     print(f"ocr_backend={OCR_BACKEND} ytdlp_available={YTDLP_AVAILABLE}", flush=True)

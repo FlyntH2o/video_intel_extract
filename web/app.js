@@ -1583,7 +1583,8 @@
 
   async function startExtract() {
     setError('');
-    const videoUrlVal = $('videoUrlInput').value.trim();
+    const raw = $('videoUrlInput').value.trim();
+    const videoUrlVal = sharedVideo(raw) || raw;
     const videoPathVal = $('videoPathInput').value.trim();
 
     if (state.inputMode === 'url') {
@@ -1644,6 +1645,12 @@
         if (state.subFile) payload.subtitle_upload_id = await uploadFile(state.subFile, 'subtitle');
       }
 
+      if (state.remote) {
+        delete payload.vlm_key;
+        delete payload.vlm_url;
+        delete payload.cookies_file;
+        delete payload.browser_cookies;
+      }
       const resp = await fetch('/api/extract', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1690,6 +1697,17 @@
       if (data.ok) {
         pill.classList.add('is-ok');
         $('versionBadge').textContent = data.version;
+        state.remote = !!data.remote;
+        if (state.remote) {
+          $('videoPathInput').hidden = true;
+          $('cookiesFileInput').value = '';
+          $('cookieToggle').checked = false;
+          if (state.vlmSource === 'manual') setVlmSourceUI('off');
+          for (const node of document.querySelectorAll(
+            '#openPoolBtn,#pillPool,#pillAuth,[data-settings-tab=auth],.vie-pool-divider,[data-vlm-source=manual]')) {
+            node.hidden = true;
+          }
+        }
         const ytdlpTag = data.ytdlp_available ? 'yt-dlp 就绪' : 'yt-dlp 未装';
         text.textContent = `OCR: ${data.ocr_backend} · ${ytdlpTag}`;
       } else {
@@ -2229,6 +2247,45 @@
     });
   }
 
+  // 分享内容可含标题与中文标点。只填入识别出的地址，等用户确认后才提交。
+  function sharedVideo(text) {
+    const source = String(text || '').trim();
+    const link = source.match(/(?:^|[^a-z0-9._/-])((?:https?:\/\/)?(?:(?:www\.|m\.)?(?:bilibili\.com|youtube\.com)|b23\.tv|youtu\.be)\/[a-z0-9%_~.:/?#&=+-]+)/i);
+    if (link) {
+      const url = link[1].replace(/[.]+$/, '');
+      return /^https?:/i.test(url) ? url : 'https://' + url;
+    }
+    const bv = source.match(/(?:^|[^a-z0-9])bv([a-z0-9]{10})(?![a-z0-9])/i);
+    return bv ? 'BV' + bv[1] : '';
+  }
+
+  function bindSharing() {
+    const input = $('videoUrlInput');
+    const params = new URLSearchParams(location.search);
+    const shared = ['url','text','title'].map(k => sharedVideo(params.get(k))).find(Boolean);
+    if (shared) {
+      document.querySelector('[data-input-mode=url]').click();
+      input.value = shared;
+      history.replaceState(null, '', location.pathname);
+    }
+    $('pasteVideo').onclick = async () => {
+      try {
+        const video = sharedVideo(await navigator.clipboard.readText());
+        if (!video) { setError('剪贴板中未识别到视频链接或 BV 号'); return; }
+        input.value = video;
+        setError('');
+      } catch {
+        input.focus();
+        setError('请在输入框内长按粘贴');
+      }
+    };
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.register('/sw.js').catch(() => {
+        $('healthPill').title = '离线外壳暂不可用，可继续在线提取';
+      });
+    }
+  }
+
   function init() {
     restoreSavedCookiePath();
     loadPreferences();
@@ -2240,6 +2297,7 @@
     bindTooltips();
     bindThemeControls();
     bindInputModeControls();
+    bindSharing();
     bindDropzone('videoDropzone', 'videoFileInput', 'videoFileName', 'videoFileHint', 'video');
     bindDropzone('subDropzone', 'subFileInput', 'subFileName', 'subFileHint', 'subtitle');
     bindSteppers();

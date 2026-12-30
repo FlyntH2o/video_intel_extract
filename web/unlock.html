@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>解锁视频提取工作台</title>
+<style>
+  :root {color-scheme:light dark;font:16px system-ui}
+  body {min-height:90dvh;display:grid;place-items:center}
+  form {width:min(86vw,340px);display:grid;gap:14px}
+  input,button {border:1px solid #8494af88;font:inherit;border-radius:12px;padding:13px}
+  button {background:#205cc4;color:white} h1 {font-size:21px}
+</style>
+<form><h1>解锁视频提取工作台</h1>
+<label for="entry">输入电脑端的访问令牌</label>
+<input id="entry" type="password" autocomplete="off" required>
+<button>解锁</button><output role="status"></output></form>
+<script>
+  const form=document.querySelector('form');
+  form.onsubmit=async event=>{
+    event.preventDefault();
+    const entry=document.getElementById('entry');
+    const status=form.querySelector('output');
+    try {
+      const result=await fetch('/unlock',{method:'POST',headers:{Authorization:'Bearer '+entry.value.trim()}});
+      entry.value='';
+      if (!result.ok) {status.textContent='令牌无效，请重试';return;}
+      const url=new URL(location.href);
+      url.searchParams.delete('token');
+      location.replace(url);
+    } catch { status.textContent='无法连接，请检查网络'; }
+  };
+</script>
+</html>
