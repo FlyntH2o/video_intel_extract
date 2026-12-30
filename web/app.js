@@ -144,23 +144,23 @@
       const root = document.documentElement;
       if (p.scheme === 'dark' || p.scheme === 'light') {
         root.setAttribute('data-page-scheme', p.scheme);
-        document.querySelectorAll('[data-scheme]').forEach((b) => b.classList.toggle('is-active', b.dataset.scheme === p.scheme));
+        document.querySelectorAll('[data-scheme]').forEach((b) => setChoice(b, b.dataset.scheme === p.scheme));
       }
       if (p.texture === 'native' || p.texture === 'proglow') {
         root.setAttribute('data-capsule-theme', p.texture);
-        document.querySelectorAll('[data-texture]').forEach((b) => b.classList.toggle('is-active', b.dataset.texture === p.texture));
+        document.querySelectorAll('[data-texture]').forEach((b) => setChoice(b, b.dataset.texture === p.texture));
       }
       if (['blue', 'green', 'amber', 'red'].includes(p.glow)) {
         root.setAttribute('data-glow-color', p.glow);
-        document.querySelectorAll('[data-glow]').forEach((b) => b.classList.toggle('is-active', b.dataset.glow === p.glow));
+        document.querySelectorAll('[data-glow]').forEach((b) => setChoice(b, b.dataset.glow === p.glow));
       }
       if (['480p', '720p', '1080p', 'best'].includes(p.quality)) {
         state.quality = p.quality;
-        document.querySelectorAll('[data-quality]').forEach((b) => b.classList.toggle('is-active', b.dataset.quality === p.quality));
+        document.querySelectorAll('[data-quality]').forEach((b) => setChoice(b, b.dataset.quality === p.quality));
       }
       if (['overseas', 'cn', 'native'].includes(p.biliCdn)) {
         state.biliCdn = p.biliCdn;
-        document.querySelectorAll('[data-bili-cdn]').forEach((b) => b.classList.toggle('is-active', b.dataset.biliCdn === p.biliCdn));
+        document.querySelectorAll('[data-bili-cdn]').forEach((b) => setChoice(b, b.dataset.biliCdn === p.biliCdn));
         if ($('biliThreadsWrap')) $('biliThreadsWrap').hidden = p.biliCdn === 'native';
       }
       if (p.params && typeof p.params === 'object') {
@@ -180,7 +180,7 @@
       }
       if (p.subtitlePriority === 'hard_first' || p.subtitlePriority === 'soft_first') {
         state.subtitlePriority = p.subtitlePriority;
-        document.querySelectorAll('[data-sub-priority]').forEach((b) => b.classList.toggle('is-active', b.dataset.subPriority === p.subtitlePriority));
+        document.querySelectorAll('[data-sub-priority]').forEach((b) => setChoice(b, b.dataset.subPriority === p.subtitlePriority));
       }
       if (typeof p.dedupRolling === 'boolean' && $('dedupRollingToggle')) $('dedupRollingToggle').checked = p.dedupRolling;
       if (typeof p.removeWatermarks === 'boolean' && $('removeWatermarkToggle')) $('removeWatermarkToggle').checked = p.removeWatermarks;
@@ -194,7 +194,7 @@
       }
       if (['hot', 'replies', 'likes'].includes(p.commentSort)) {
         state.commentSort = p.commentSort;
-        document.querySelectorAll('[data-comment-sort]').forEach((b) => b.classList.toggle('is-active', b.dataset.commentSort === p.commentSort));
+        document.querySelectorAll('[data-comment-sort]').forEach((b) => setChoice(b, b.dataset.commentSort === p.commentSort));
       }
       if (typeof p.aiFilterDefault === 'boolean') {
         if ($('aiFilterDefaultToggle')) $('aiFilterDefaultToggle').checked = p.aiFilterDefault;
@@ -202,7 +202,7 @@
       }
       if (p.vlmMode === 'standard' || p.vlmMode === 'accessible_ad') {
         state.vlmMode = p.vlmMode;
-        document.querySelectorAll('[data-vlm-mode]').forEach((b) => b.classList.toggle('is-active', b.dataset.vlmMode === p.vlmMode));
+        document.querySelectorAll('[data-vlm-mode]').forEach((b) => setChoice(b, b.dataset.vlmMode === p.vlmMode));
       }
       if (typeof p.vlmNoThink === 'boolean' && $('vlmNoThinkToggle')) $('vlmNoThinkToggle').checked = p.vlmNoThink;
       if (['pool', 'manual', 'off'].includes(p.vlmSource)) {
@@ -211,7 +211,7 @@
       }
       if (['chrome', 'edge', 'firefox', 'opera', 'brave'].includes(p.browser)) {
         state.browser = p.browser;
-        document.querySelectorAll('[data-browser]').forEach((b) => b.classList.toggle('is-active', b.dataset.browser === p.browser));
+        document.querySelectorAll('[data-browser]').forEach((b) => setChoice(b, b.dataset.browser === p.browser));
       }
     } catch (_) {
       // ignore corrupted storage
@@ -221,8 +221,8 @@
   function syncExportModeUI(mode) {
     const m = mode === 'full' ? 'full' : 'compact';
     state.exportMode = m;
-    document.querySelectorAll('[data-export-mode]').forEach((b) => b.classList.toggle('is-active', b.dataset.exportMode === m));
-    document.querySelectorAll('[data-export-mode-pref]').forEach((b) => b.classList.toggle('is-active', b.dataset.exportModePref === m));
+    document.querySelectorAll('[data-export-mode]').forEach((b) => setChoice(b, b.dataset.exportMode === m));
+    document.querySelectorAll('[data-export-mode-pref]').forEach((b) => setChoice(b, b.dataset.exportModePref === m));
     if (state.currentResult) {
       const text = m === 'full'
         ? (state.currentResult.markdown_full || state.currentResult.markdown || '')
@@ -245,12 +245,19 @@
     if (hint) hint.hidden = len <= 15000;
   }
 
+  function setChoice(button, active) {
+    button.classList.toggle('is-active', active);
+    button.setAttribute(button.getAttribute('role') === 'tab' ? 'aria-selected' : 'aria-pressed', String(active));
+  }
+
   function renderParams() {
     for (const [key, spec] of Object.entries(PARAM_SPECS)) {
       const val = state.params[key];
-      $(spec.el).textContent = spec.decimals > 0 ? val.toFixed(spec.decimals) : String(Math.round(val));
+      const output = $(spec.el);
+      output.textContent = spec.decimals > 0 ? val.toFixed(spec.decimals) : String(Math.round(val));
+      output.previousElementSibling.disabled = val <= spec.min;
+      output.nextElementSibling.disabled = val >= spec.max;
     }
-    $('advSummary').textContent = `${state.params.fps.toFixed(1)} · ${state.params.diff.toFixed(2)} · ${Math.round(state.params.blur)} · ${Math.round(state.params.batchSize)}`;
     updateStatusPills();
   }
 
@@ -258,7 +265,7 @@
     const next = ['pool', 'manual', 'off'].includes(src) ? src : 'off';
     state.vlmSource = next;
     document.querySelectorAll('[data-vlm-source]').forEach((b) => {
-      b.classList.toggle('is-active', b.dataset.vlmSource === next);
+      setChoice(b, b.dataset.vlmSource === next);
     });
     const fields = $('vlmFields');
     const manualFields = $('vlmManualFields');
@@ -369,7 +376,7 @@
       btn.addEventListener('click', () => {
         if (kind === 'quality') {
           state.quality = it.val;
-          document.querySelectorAll('[data-quality]').forEach((b) => b.classList.toggle('is-active', b.dataset.quality === it.val));
+          document.querySelectorAll('[data-quality]').forEach((b) => setChoice(b, b.dataset.quality === it.val));
           updateStatusPills();
         } else if (it.val === 'custom') {
           renderPresetUI('custom');
@@ -398,14 +405,24 @@
   }
 
   let settingsTrigger;
+  const settingsTitles = {
+    video: '视频提取', subtitles: '字幕与导出', comments: '评论采集', vision: '视觉与模型池', auth: '登录态与 Cookies'
+  };
   function switchSettingsTab(tabName) {
-    const target = ['video', 'subtitles', 'comments', 'vision', 'auth'].includes(tabName) ? tabName : 'video';
+    const target = Object.hasOwn(settingsTitles, tabName) && !(state.remote && tabName === 'auth') ? tabName : 'video';
+    $('settingsSection').textContent = settingsTitles[target];
     document.querySelectorAll('[data-settings-tab]').forEach((b) => {
       const active = b.dataset.settingsTab === target;
-      b.classList.toggle('is-active', active);
-      b.setAttribute('aria-selected', String(active));
+      b.tabIndex = active ? 0 : -1;
+      b.id = 'category-' + b.dataset.settingsTab;
+      b.setAttribute('aria-controls', 'pane-' + b.dataset.settingsTab);
+      setChoice(b, active);
+
     });
     document.querySelectorAll('[data-settings-pane]').forEach((pane) => {
+      pane.id = 'pane-' + pane.dataset.settingsPane;
+      pane.setAttribute('role','tabpanel');
+      pane.setAttribute('aria-labelledby', 'category-' + pane.dataset.settingsPane);
       pane.hidden = pane.dataset.settingsPane !== target;
     });
     document.querySelector('.vie-settings-body').scrollTop = 0;
@@ -428,6 +445,7 @@
     const modal = $('settingsModal');
     if (!modal || modal.hidden) return;
     modal.hidden = true;
+    $('vieTooltip').hidden = true;
     document.querySelector('.vie-app').inert = false;
     settingsTrigger?.focus({preventScroll:true});
     $('openSettingsBtn')?.setAttribute('aria-expanded', 'false');
@@ -470,8 +488,8 @@
     const unlocked = isAuthUnlocked();
     const hint = $('qualityLockHint');
     hint.textContent = unlocked
-      ? '已开启登录态或已载入 cookies，4 档清晰度全部解锁'
-      : '需登录态或 cookies.txt 解锁 1080p / 原画';
+      ? '全部画质可用'
+      : '登录后可选 1080p 和原画';
 
     document.querySelectorAll('.vie-qual-btn[data-needs-auth="true"]').forEach((btn) => {
       btn.classList.toggle('is-locked', !unlocked);
@@ -663,8 +681,8 @@
     state.preset = presetKey;
     document.querySelectorAll('[data-preset]').forEach((b) => {
       const active = b.dataset.preset === presetKey;
-      b.classList.toggle('is-active', active);
-      b.setAttribute('aria-selected', String(active));
+      setChoice(b, active);
+
     });
     $('presetDescCard').textContent = (PRESETS[presetKey] || PRESETS.custom).desc;
     updateStatusPills();
@@ -738,21 +756,21 @@
     document.querySelectorAll('[data-scheme]').forEach((btn) => {
       btn.addEventListener('click', () => {
         root.setAttribute('data-page-scheme', btn.dataset.scheme);
-        document.querySelectorAll('[data-scheme]').forEach((b) => b.classList.toggle('is-active', b === btn));
+        document.querySelectorAll('[data-scheme]').forEach((b) => setChoice(b, b === btn));
         savePreferences();
       });
     });
     document.querySelectorAll('[data-texture]').forEach((btn) => {
       btn.addEventListener('click', () => {
         root.setAttribute('data-capsule-theme', btn.dataset.texture);
-        document.querySelectorAll('[data-texture]').forEach((b) => b.classList.toggle('is-active', b === btn));
+        document.querySelectorAll('[data-texture]').forEach((b) => setChoice(b, b === btn));
         savePreferences();
       });
     });
     document.querySelectorAll('[data-glow]').forEach((btn) => {
       btn.addEventListener('click', () => {
         root.setAttribute('data-glow-color', btn.dataset.glow);
-        document.querySelectorAll('[data-glow]').forEach((b) => b.classList.toggle('is-active', b === btn));
+        document.querySelectorAll('[data-glow]').forEach((b) => setChoice(b, b === btn));
         savePreferences();
       });
     });
@@ -766,8 +784,8 @@
         state.inputMode = mode;
         modeBtns.forEach((b) => {
           const active = b === btn;
-          b.classList.toggle('is-active', active);
-          b.setAttribute('aria-selected', String(active));
+          setChoice(b, active);
+
         });
         $('inputPaneUrl').hidden = mode !== 'url';
         $('inputPaneLocal').hidden = mode !== 'local';
@@ -778,7 +796,7 @@
     document.querySelectorAll('[data-quality]').forEach((btn) => {
       btn.addEventListener('click', () => {
         state.quality = btn.dataset.quality;
-        document.querySelectorAll('[data-quality]').forEach((b) => b.classList.toggle('is-active', b === btn));
+        document.querySelectorAll('[data-quality]').forEach((b) => setChoice(b, b === btn));
         const tip = $('qualityInlineTip');
         if (tip) tip.hidden = !(btn.dataset.needsAuth === 'true' && !isAuthUnlocked());
         updateStatusPills();
@@ -789,7 +807,7 @@
     document.querySelectorAll('[data-browser]').forEach((btn) => {
       btn.addEventListener('click', () => {
         state.browser = btn.dataset.browser;
-        document.querySelectorAll('[data-browser]').forEach((b) => b.classList.toggle('is-active', b === btn));
+        document.querySelectorAll('[data-browser]').forEach((b) => setChoice(b, b === btn));
         updateStatusPills();
         savePreferences();
       });
@@ -798,15 +816,17 @@
     document.querySelectorAll('[data-bili-cdn]').forEach((btn) => {
       btn.addEventListener('click', () => {
         state.biliCdn = btn.dataset.biliCdn;
-        document.querySelectorAll('[data-bili-cdn]').forEach((b) => b.classList.toggle('is-active', b === btn));
+        document.querySelectorAll('[data-bili-cdn]').forEach((b) => setChoice(b, b === btn));
         $('biliThreadsWrap').hidden = state.biliCdn === 'native';
+        savePreferences();
       });
     });
 
     document.querySelectorAll('[data-comment-sort]').forEach((btn) => {
       btn.addEventListener('click', () => {
         state.commentSort = btn.dataset.commentSort;
-        document.querySelectorAll('[data-comment-sort]').forEach((b) => b.classList.toggle('is-active', b === btn));
+        document.querySelectorAll('[data-comment-sort]').forEach((b) => setChoice(b, b === btn));
+        savePreferences();
       });
     });
 
@@ -833,7 +853,7 @@
     document.querySelectorAll('[data-sub-priority]').forEach((btn) => {
       btn.addEventListener('click', () => {
         state.subtitlePriority = btn.dataset.subPriority;
-        document.querySelectorAll('[data-sub-priority]').forEach((b) => b.classList.toggle('is-active', b === btn));
+        document.querySelectorAll('[data-sub-priority]').forEach((b) => setChoice(b, b === btn));
         savePreferences();
       });
     });
@@ -863,7 +883,7 @@
     document.querySelectorAll('[data-vlm-mode]').forEach((btn) => {
       btn.addEventListener('click', () => {
         state.vlmMode = btn.dataset.vlmMode;
-        document.querySelectorAll('[data-vlm-mode]').forEach((b) => b.classList.toggle('is-active', b === btn));
+        document.querySelectorAll('[data-vlm-mode]').forEach((b) => setChoice(b, b === btn));
         savePreferences();
       });
     });
@@ -971,6 +991,9 @@
   }
 
   function bindSteppers() {
+    document.querySelectorAll('.vie-seg-ctrl button, .vie-browser-btn').forEach(button => {
+      setChoice(button, button.classList.contains('is-active'));
+    });
     document.querySelectorAll('.vie-stepper').forEach((wrap) => {
       const key = wrap.dataset.param;
       const spec = PARAM_SPECS[key];
@@ -991,6 +1014,7 @@
     });
 
     $('resetParamsBtn').addEventListener('click', () => {
+      $('qualityInlineTip').hidden = true;
       state.params = { ...DEFAULT_PARAMS };
       state.quality = '720p';
       state.biliCdn = 'overseas';
@@ -998,12 +1022,12 @@
       state.exportMode = 'compact';
       state.commentSort = 'hot';
       state.vlmMode = 'standard';
-      document.querySelectorAll('[data-quality]').forEach((b) => b.classList.toggle('is-active', b.dataset.quality === '720p'));
-      document.querySelectorAll('[data-bili-cdn]').forEach((b) => b.classList.toggle('is-active', b.dataset.biliCdn === 'overseas'));
+      document.querySelectorAll('[data-quality]').forEach((b) => setChoice(b, b.dataset.quality === '720p'));
+      document.querySelectorAll('[data-bili-cdn]').forEach((b) => setChoice(b, b.dataset.biliCdn === 'overseas'));
       if ($('biliThreadsWrap')) $('biliThreadsWrap').hidden = false;
-      document.querySelectorAll('[data-sub-priority]').forEach((b) => b.classList.toggle('is-active', b.dataset.subPriority === 'hard_first'));
-      document.querySelectorAll('[data-comment-sort]').forEach((b) => b.classList.toggle('is-active', b.dataset.commentSort === 'hot'));
-      document.querySelectorAll('[data-vlm-mode]').forEach((b) => b.classList.toggle('is-active', b.dataset.vlmMode === 'standard'));
+      document.querySelectorAll('[data-sub-priority]').forEach((b) => setChoice(b, b.dataset.subPriority === 'hard_first'));
+      document.querySelectorAll('[data-comment-sort]').forEach((b) => setChoice(b, b.dataset.commentSort === 'hot'));
+      document.querySelectorAll('[data-vlm-mode]').forEach((b) => setChoice(b, b.dataset.vlmMode === 'standard'));
       if ($('ocrToggle')) $('ocrToggle').checked = true;
       if ($('ocrFields')) $('ocrFields').hidden = false;
       if ($('autoCleanupToggle')) $('autoCleanupToggle').checked = true;
@@ -1034,8 +1058,8 @@
         const target = btn.dataset.tab;
         tabBtns.forEach((b) => {
           const active = b === btn;
-          b.classList.toggle('is-active', active);
-          b.setAttribute('aria-selected', String(active));
+          setChoice(b, active);
+
         });
         $('tabFrames').hidden = target !== 'frames';
         if (target === 'frames' && review.active) highlightCaption(Number(review.active.dataset.cue));
@@ -1592,10 +1616,10 @@
     const softArr = Array.isArray(result.soft_subtitles) ? result.soft_subtitles : [];
     const hardArr = Array.isArray(result.hard_subtitles) ? result.hard_subtitles : [];
     state.subVersion = 'raw';
-    document.querySelectorAll('[data-sub-version]').forEach(b => b.classList.toggle('is-active', b.dataset.subVersion === 'raw'));
+    document.querySelectorAll('[data-sub-version]').forEach(b => setChoice(b, b.dataset.subVersion === 'raw'));
     if (softArr.length === 0 && hardArr.length > 0) state.subSource = 'hard';
     else if (softArr.length > 0) state.subSource = 'soft';
-    document.querySelectorAll('[data-sub-source]').forEach((b) => b.classList.toggle('is-active', b.dataset.subSource === state.subSource));
+    document.querySelectorAll('[data-sub-source]').forEach((b) => setChoice(b, b.dataset.subSource === state.subSource));
     if (Array.isArray(result.sub_band) && result.sub_band.length === 2) {
       $('subYMinInput').value = String(Math.round(Number(result.sub_band[0]) * 100));
       $('subYMaxInput').value = String(Math.round(Number(result.sub_band[1]) * 100));
@@ -1906,7 +1930,7 @@
       }
       if (mode === 'polish' && Array.isArray(data.polished_subtitles) && data.polished_subtitles.length > 0) {
         state.subVersion = 'polished';
-        document.querySelectorAll('[data-sub-version]').forEach((b) => b.classList.toggle('is-active', b.dataset.subVersion === 'polished'));
+        document.querySelectorAll('[data-sub-version]').forEach((b) => setChoice(b, b.dataset.subVersion === 'polished'));
       }
       state.currentMarkdown = data.markdown || '';
       $('markdownPre').textContent = state.currentMarkdown;
@@ -1963,7 +1987,7 @@
       $('metricComments').textContent = String(data.comments_count || 0);
       if (mode === 'refilter') {
         state.commentFilter = 'ai';
-        document.querySelectorAll('[data-comment-filter]').forEach((b) => b.classList.toggle('is-active', b.dataset.commentFilter === 'ai'));
+        document.querySelectorAll('[data-comment-filter]').forEach((b) => setChoice(b, b.dataset.commentFilter === 'ai'));
       }
       renderComments(data.comments || []);
       appendLocalLog(data.note || '评论已更新');
@@ -1988,7 +2012,7 @@
   function renderPoolModal() {
     const gmode = state.poolConfig.global_thinking_mode || 'off';
     document.querySelectorAll('[data-pool-think]').forEach((b) => {
-      b.classList.toggle('is-active', b.dataset.poolThink === gmode);
+      setChoice(b, b.dataset.poolThink === gmode);
     });
 
     const presetBar = $('poolPresetBar');
@@ -2095,6 +2119,9 @@
       const enTxt = document.createElement('span');
       enTxt.textContent = '启用';
       enLabel.append(enChk, enTxt);
+      nameIn.setAttribute('aria-label','节点名称');
+      urlIn.setAttribute('aria-label','节点地址');
+      modelIn.setAttribute('aria-label','模型名');
       r1.append(nameIn, urlIn, modelIn, enLabel);
 
       const r2 = document.createElement('div');
@@ -2150,6 +2177,9 @@
 
       const thSel = document.createElement('select');
       thSel.className = 'vie-input';
+      thSel.setAttribute('aria-label','节点思考模式');
+      prioIn.setAttribute('aria-label','优先级');
+      keyIn.setAttribute('aria-label','节点密钥');
       for (const [val, lbl] of [['off', '关思考'], ['on', '开思考'], ['auto', '默认']]) {
         const op = document.createElement('option');
         op.value = val;
@@ -2251,21 +2281,21 @@
     document.querySelectorAll('[data-sub-source]').forEach((btn) => {
       btn.addEventListener('click', () => {
         state.subSource = btn.dataset.subSource;
-        document.querySelectorAll('[data-sub-source]').forEach((b) => b.classList.toggle('is-active', b === btn));
+        document.querySelectorAll('[data-sub-source]').forEach((b) => setChoice(b, b === btn));
         renderSubtitles();
       });
     });
     document.querySelectorAll('[data-sub-version]').forEach((btn) => {
       btn.addEventListener('click', () => {
         state.subVersion = btn.dataset.subVersion;
-        document.querySelectorAll('[data-sub-version]').forEach((b) => b.classList.toggle('is-active', b === btn));
+        document.querySelectorAll('[data-sub-version]').forEach((b) => setChoice(b, b === btn));
         renderSubtitles();
       });
     });
     document.querySelectorAll('[data-sub-view]').forEach((btn) => {
       btn.addEventListener('click', () => {
         state.subView = btn.dataset.subView;
-        document.querySelectorAll('[data-sub-view]').forEach((b) => b.classList.toggle('is-active', b === btn));
+        document.querySelectorAll('[data-sub-view]').forEach((b) => setChoice(b, b === btn));
         renderSubtitles();
       });
     });
@@ -2296,7 +2326,7 @@
     document.querySelectorAll('[data-comment-filter]').forEach((btn) => {
       btn.addEventListener('click', () => {
         state.commentFilter = btn.dataset.commentFilter;
-        document.querySelectorAll('[data-comment-filter]').forEach((b) => b.classList.toggle('is-active', b === btn));
+        document.querySelectorAll('[data-comment-filter]').forEach((b) => setChoice(b, b === btn));
         renderComments(state.currentResult ? state.currentResult.comments : []);
       });
     });
@@ -2325,6 +2355,11 @@
   }
 
   function bindDrawerAndPills() {
+    const narrow = matchMedia('(max-width:760px)');
+    const orient = () => document.querySelector('.vie-settings-nav')
+      .setAttribute('aria-orientation', narrow.matches ? 'horizontal' : 'vertical');
+    orient();
+    narrow.addEventListener('change', orient);
     $('themeToggle').addEventListener('click', e => {
       const btn = e.currentTarget;
       btn.setAttribute('aria-expanded', String(btn.getAttribute('aria-expanded') !== 'true'));
@@ -2338,9 +2373,12 @@
           e.preventDefault();
           (e.shiftKey ? last : first)?.focus();
         }
-      } else if (e.target.matches('[data-settings-tab]') && ['ArrowLeft','ArrowRight'].includes(e.key)) {
+      } else if (e.target.matches('[data-settings-tab]') && ['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Home','End'].includes(e.key)) {
+        e.preventDefault();
         const tabs = [...e.currentTarget.querySelectorAll('[data-settings-tab]')].filter(n => !n.hidden);
-        const tab = tabs[(tabs.indexOf(e.target) + (e.key === 'ArrowLeft' ? -1 : 1) + tabs.length) % tabs.length];
+        const direction = ['ArrowLeft','ArrowUp'].includes(e.key) ? -1 : 1;
+        const tab = e.key === 'Home' ? tabs[0] : e.key === 'End' ? tabs.at(-1)
+          : tabs[(tabs.indexOf(e.target) + direction + tabs.length) % tabs.length];
         tab.focus();
         tab.click();
       }

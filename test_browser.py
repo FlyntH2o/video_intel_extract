@@ -69,7 +69,7 @@ class BrowserReview(unittest.TestCase):
         if path in ("", "app.js", "app.css"):
             route.fulfill(path=WEB / (path or "index.html"))
         elif path == "api/health":
-            route.fulfill(json={"ok": True, "version": "0.1.0-alpha.11", "ytdlp_available": True, "ocr_backend": "rapidocr"})
+            route.fulfill(json={"ok": True, "version": "0.1.0-alpha.12", "ytdlp_available": True, "ocr_backend": "rapidocr"})
         elif path == "api/pool":
             route.fulfill(json={"ok": True, "nodes": [], "available_count": 1, "vision_available_count": 1})
         elif path == "api/extract":
@@ -212,6 +212,97 @@ class BrowserReview(unittest.TestCase):
         p.wait_for_timeout(180)
         self.assertEqual(p.get_attribute("#frameRail","aria-valuenow"),"2")
         p.locator("#prevFrame").tap()
+
+    def test_settings(self):
+        sections=["video","subtitles","comments","vision","auth"]
+        for w,h in [(1280,800),(1440,900),(390,844)]:
+            p=self.start(w,h)
+            for scheme in ("dark","light"):
+                for texture in ("native","proglow"):
+                    key=f"{w}-{scheme}-{texture}"
+                    if w==390:
+                        p.locator("#themeToggle").tap()
+                    p.locator(f"[data-scheme={scheme}]").click()
+                    p.locator(f"[data-texture={texture}]").click()
+                    if w==390:
+                        p.locator("#themeToggle").tap()
+                    p.locator("#openSettingsBtn").click()
+                    d=p.locator(".vie-settings-dialog")
+                    p.mouse.move(1,1)
+                    self.assertEqual(p.locator("[data-settings-tab]:visible").count(),5)
+                    self.assertEqual(d.bounding_box()["width"],820 if w>760 else 374)
+                    nav=p.locator(".vie-settings-nav")
+                    if w>760:
+                        self.assertEqual(nav.bounding_box()["width"],172)
+                    for section in sections:
+                        tab=p.locator(f"[data-settings-tab={section}]")
+                        tab.click()
+                        self.assertEqual(tab.get_attribute("aria-selected"),"true")
+                        self.assertEqual(p.inner_text("#settingsSection"),tab.text_content().strip())
+                        if section=="vision":
+                            p.locator("[data-vlm-source=pool]").click()
+                            if not p.locator(".vie-pool-card").count():
+                                p.locator("#poolPresetBar button").last.click()
+                            p.locator(".vie-settings-body").evaluate("n=>n.scrollTop=0")
+                        p.mouse.move(1,1)
+                        p.wait_for_timeout(145)
+                        info=d.evaluate("""dialog=>{
+                          const b=n=>n.getBoundingClientRect(), shown=s=>[...dialog.querySelectorAll(s)].filter(n=>n.getClientRects().length);
+                          const pane=dialog.querySelector('[role=tabpanel]:not([hidden])');
+                          const nav=dialog.querySelector('.vie-settings-nav');
+                          const selectors='.vie-settings-body,.vie-settings-nav,.vie-settings-pane,.vie-group,.vie-stepper,.vie-pool-card,.vie-seg-ctrl,button,.vie-drawer-row,select';
+                          const overflow=shown(selectors).filter(n=>n.scrollWidth>n.clientWidth+1).map(n=>n.id||String(n.className));
+                          const rows=shown('.vie-drawer-row,.vie-stepper-tile');
+                          const overlap=rows.filter(n=>b(n.firstElementChild).right>b(n.lastElementChild).left+1 && b(n.firstElementChild).bottom>b(n.lastElementChild).top+1);
+                          const tabs=shown('[data-settings-tab]');
+                          const out=tabs.filter(t=>b(t).left<b(nav).left||b(t).right>b(nav).right||b(t).bottom>b(nav).bottom);
+                          const signature=n=>{const s=getComputedStyle(n);return [s.height,s.backgroundColor,s.borderRadius,s.boxShadow]};
+                          const unique=sel=>new Set(shown(sel).map(n=>JSON.stringify(signature(n)))).size;
+                          return {overflow,overlap:overlap.length,out:out.length,dialog:b(dialog).bottom<=innerHeight&&b(dialog).top>=0,
+                            active:unique('.vie-seg-ctrl button.is-active'),tracks:unique('.vie-seg-ctrl'),steps:unique('.vie-stepper'),
+                            h:shown('.vie-seg-ctrl,.vie-stepper').map(n=>b(n).height),x:document.documentElement.scrollWidth-innerWidth,
+                            stray:/vie-(choice|thread)/.test(pane.textContent)};
+                        }""")
+                        if os.getenv("VIE_TEST_SHOTS") and ((section=="video" and w in [390,1280])
+                           or (texture=="proglow" and scheme=="light" and w in [390,1280])):
+                            d.screenshot(path=Path(os.environ["VIE_TEST_SHOTS"])/(key+"-"+section+".png"))
+                        with self.subTest(key=key,section=section):
+                            self.assertTrue(info["dialog"] and not any(info[k] for k in ("overflow","overlap","out","stray","x")),info)
+                            self.assertTrue(max(info[k] for k in ("active","tracks","steps"))<=1, info)
+                            self.assertTrue(all(v==(44 if w==390 else 36) for v in info["h"]),info)
+                    p.keyboard.press("Home")
+                    self.assertEqual(p.inner_text("#settingsSection"),"视频提取")
+                    p.keyboard.press("ArrowDown")
+                    self.assertEqual(p.inner_text("#settingsSection"),"字幕与导出")
+                    p.keyboard.press("Escape")
+                    self.assertEqual(p.evaluate("document.activeElement.id"),"openSettingsBtn")
+                    self.assertFalse(self.errors,self.errors)
+            p.context.close()
+
+    def test_setting_state(self):
+        p=self.start(390,844)
+        p.locator("#openSettingsBtn").click()
+        p.locator("[data-bili-cdn=native]").click()
+        self.assertTrue(p.locator("#biliThreadsWrap").is_hidden())
+        p.locator("[data-bili-cdn=cn]").click()
+        self.assertTrue(p.locator("#biliThreadsWrap").is_visible())
+        p.locator("[data-param=fps] button").last.tap()
+        self.assertEqual(p.inner_text("#valFps"),"1.5")
+        p.locator('label.vie-switch[for=ocrToggle]').tap()
+        self.assertTrue(p.locator("#ocrFields").is_hidden())
+        p.locator("[data-settings-tab=comments]").tap()
+        p.locator("[data-comment-sort=likes]").tap()
+        p.reload()
+        p.locator("#openSettingsBtn").click()
+        self.assertEqual(p.get_attribute("[data-bili-cdn=cn]","aria-pressed"),"true")
+        self.assertEqual(p.get_attribute("[data-comment-sort=likes]","aria-pressed"),"true")
+        self.assertEqual(p.inner_text("#valFps"),"1.5")
+        self.assertTrue(p.locator("#ocrFields").is_hidden())
+        p.locator("#resetParamsBtn").tap()
+        self.assertEqual(p.inner_text("#valFps"),"1.0")
+        self.assertTrue(p.locator("#ocrFields").is_visible())
+        self.assertEqual(p.get_attribute("[data-comment-sort=hot]","aria-pressed"),"true")
+        self.assertFalse(self.errors,self.errors)
 
     def test_seek(self):
         for w,h in [(1280,800),(390,844)]:

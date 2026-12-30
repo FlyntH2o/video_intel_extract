@@ -54,7 +54,7 @@ class Preview(unittest.TestCase):
                 self.assertIn("manifest+json", headers["Content-Type"])
                 self.assertEqual(json.loads(data)["share_target"]["method"],"GET")
             if path.endswith("health"):
-                self.assertEqual(json.loads(data)["version"], "0.1.0-alpha.11")
+                self.assertEqual(json.loads(data)["version"], "0.1.0-alpha.12")
         self.assertEqual(self.request("/server.py")[0], 404)
 
     def test_remote(self):
