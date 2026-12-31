@@ -803,6 +803,15 @@
     $('progressShineToggle').checked = root.dataset.progressShine === 'on';
   }
 
+  function previewPressChoice(btn) {
+    if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    clearTimeout(btn._pressPreviewTimer);
+    requestAnimationFrame(() => {
+      btn.classList.add('is-pressed');
+      btn._pressPreviewTimer = setTimeout(() => btn.classList.remove('is-pressed'), 320);
+    });
+  }
+
   function bindThemeControls() {
     const root = document.documentElement;
     syncAppearanceControls();
@@ -813,6 +822,7 @@
           syncAppearanceControls();
           if (root.dataset.statusMotion === 'instant') finishStatus();
           savePreferences();
+          if (choice === 'data-press-choice') previewPressChoice(btn);
         });
       });
     }
@@ -1038,7 +1048,11 @@
     });
   }
 
+  let lastPageScrollAt = 0;
+  document.addEventListener('scroll', () => { lastPageScrollAt = performance.now(); }, { capture: true, passive: true });
+
   const WHEEL_HOVER_MS = 300;
+  const WHEEL_SCROLL_GUARD_MS = 260;
   const WHEEL_COOLDOWN_MS = 210;
   const WHEEL_ACTIVE_MS = 550;
 
@@ -1052,26 +1066,53 @@
     if (!el) return;
     let hoverStart = 0;
     let hovered = false;
+    let ready = false;
+    let readyTimer = 0;
     let nextAllowedAt = 0;
     let activeTimer = 0;
+    const clearReady = () => {
+      ready = false;
+      clearTimeout(readyTimer);
+      readyTimer = 0;
+      el.classList.remove('is-wheel-ready');
+    };
+    const armReady = () => {
+      readyTimer = 0;
+      if (!hovered) return;
+      const now = performance.now();
+      const wait = Math.max(WHEEL_HOVER_MS - (now - hoverStart), WHEEL_SCROLL_GUARD_MS - (now - lastPageScrollAt));
+      if (wait > 0) {
+        readyTimer = setTimeout(armReady, wait + 4);
+        return;
+      }
+      ready = true;
+      el.classList.add('is-wheel-ready');
+    };
     el.addEventListener('mouseenter', () => {
       hovered = true;
       hoverStart = performance.now();
-      el.classList.add('is-wheel-hover');
+      clearReady();
+      readyTimer = setTimeout(armReady, WHEEL_HOVER_MS);
     });
     el.addEventListener('mouseleave', () => {
       hovered = false;
       hoverStart = 0;
-      el.classList.remove('is-wheel-hover');
+      clearReady();
+      el.classList.remove('is-wheel-active');
+      clearTimeout(activeTimer);
     });
     el.addEventListener('wheel', (event) => {
-      if (!hovered || event.ctrlKey || event.metaKey) return;
-      const dy = clampWheelDelta(event);
-      if (!dy || Math.abs(dy) < 4 || Math.abs(dy) < Math.abs(Number(event.deltaX) || 0)) return;
-      const now = performance.now();
-      if (now - hoverStart < WHEEL_HOVER_MS || now < nextAllowedAt) return;
-      if (!onStep(dy < 0 ? 1 : -1)) return;
+      if (!ready) return;
+      if (event.ctrlKey || event.metaKey) return;
+      const dx = Number(event.deltaX) || 0;
+      const rawDy = Number(event.deltaY) || 0;
+      if (Math.abs(dx) > Math.abs(rawDy) && Math.abs(dx) >= 8) return;
       event.preventDefault();
+      event.stopPropagation();
+      const dy = clampWheelDelta(event);
+      const now = performance.now();
+      if (now < nextAllowedAt || Math.abs(dy) < 4) return;
+      if (!onStep(dy < 0 ? 1 : -1)) return;
       nextAllowedAt = performance.now() + WHEEL_COOLDOWN_MS;
       el.classList.add('is-wheel-active');
       clearTimeout(activeTimer);

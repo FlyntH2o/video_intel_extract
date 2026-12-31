@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#17191e">
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="apple-touch-icon" href="/icon-192.png">
-  <title>哈基米省流 HaTLDW · 0.1.2-alpha.5</title>
+  <title>哈基米省流 HaTLDW · 0.1.2-alpha.6</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2032%2032%22%3E%3Crect%20width%3D%2232%22%20height%3D%2232%22%20rx%3D%228%22%20fill%3D%22%231d4ed8%22%2F%3E%3Crect%20x%3D%226%22%20y%3D%229%22%20width%3D%2220%22%20height%3D%2214%22%20rx%3D%223%22%20fill%3D%22none%22%20stroke%3D%22%23ffffff%22%20stroke-width%3D%222%22%2F%3E%3Cpath%20d%3D%22M13.5%2013l6%203-6%203z%22%20fill%3D%22%23ffffff%22%2F%3E%3C%2Fsvg%3E">
   <script>
     /* 首帧前同步读取偏好，避免浅色刷新先黑后白与按钮高亮冲突。 */
@@ -67,7 +67,7 @@
         </span>
         <div class="vie-brand-text">
           <h1>哈基米省流 HaTLDW</h1>
-          <span id="versionBadge">0.1.2-alpha.5</span>
+          <span id="versionBadge">0.1.2-alpha.6</span>
         </div>
         <button type="button" class="vie-health-tag" id="healthPill" aria-live="polite">
           <span class="vie-status-dot" aria-hidden="true"></span>
@@ -78,17 +78,17 @@
       <button type="button" class="vie-soft-btn" id="themeToggle" aria-expanded="false" aria-controls="themeControls">外观</button>
       <div class="vie-topbar-controls" id="themeControls">
         <div class="vie-seg-ctrl" role="group" aria-label="明暗模式">
-          <button type="button" data-scheme="dark"><svg class="vie-ico" data-icon="moon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.2 14.7A8.6 8.6 0 0 1 9.3 3.8a8.6 8.6 0 1 0 10.9 10.9Z"></path></svg><span>暗色</span></button>
+          <button type="button" data-scheme="dark"><svg class="vie-ico" data-icon="moon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.2 14.7A8.6 8.6 0 0 1 9.3 3.8a8.6 8.6 0 1 0 10.9 10.9Z"></path></svg><span>深色</span></button>
           <button type="button" data-scheme="light"><svg class="vie-ico" data-icon="sun" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2.6v2.3M12 19.1v2.3M4.4 4.4l1.6 1.6M18 18l1.6 1.6M2.6 12h2.3M19.1 12h2.3M4.4 19.6 6 18M18 6l1.6-1.6"></path></svg><span>浅色</span></button>
         </div>
         <div class="vie-seg-ctrl" role="group" aria-label="面板质感">
           <button type="button" data-texture="native"><span class="vie-theme-tile is-native" aria-hidden="true"></span><span>原生</span></button>
-          <button type="button" data-texture="proglow"><span class="vie-theme-tile is-proglow" aria-hidden="true"></span><span>Pro 辉光</span></button>
+          <button type="button" data-texture="proglow"><span class="vie-theme-tile is-proglow" aria-hidden="true"></span><span><span class="vie-eyebrow">Pro</span> 辉光</span></button>
         </div>
         <div class="vie-glow-swatches" role="group" aria-label="辉光主题色">
           <button type="button" class="vie-swatch" data-glow="blue" aria-label="蓝色辉光" title="蓝"></button>
           <button type="button" class="vie-swatch" data-glow="green" aria-label="绿色辉光" title="绿"></button>
-          <button type="button" class="vie-swatch" data-glow="amber" aria-label="琥珀辉光" title="琥珀"></button>
+          <button type="button" class="vie-swatch" data-glow="amber" aria-label="黄色辉光" title="黄"></button>
           <button type="button" class="vie-swatch" data-glow="red" aria-label="红色辉光" title="红"></button>
         </div>
         <div class="vie-topbar-actions" role="group" aria-label="快捷配置入口">
@@ -279,11 +279,9 @@
       <div class="vie-panel-head vie-results-head">
         <div class="vie-seg-ctrl" role="tablist" aria-label="结果视图">
           <button type="button" role="tab" aria-selected="true" data-tab="frames" class="is-active">
-            <svg class="vie-ico" data-icon="frames" data-sem="video" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <rect x="3" y="4" width="18" height="16" rx="2.5"></rect>
-              <circle class="vie-ico-accent" cx="8.5" cy="9.5" r="2.6" fill="var(--vie-sem)" fill-opacity=".24" stroke="none"></circle>
-              <circle cx="8.5" cy="9.5" r="1.5"></circle>
-              <path d="M21 15l-5-5L5 20"></path>
+            <svg class="vie-ico" data-icon="video-play" data-sem="video" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="5" width="18" height="14" rx="3"></rect>
+              <path d="M10 9.3l4.8 2.7-4.8 2.7z"></path>
             </svg>
             画面帧与字幕
           </button>
@@ -315,15 +313,17 @@
           </span>
           <span class="vie-metric vie-tabular">
             <svg class="vie-ico" data-icon="subtitles-count" data-sem="ocr" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M4 7h16M4 12h12M4 17h8"></path>
-              <circle class="vie-ico-accent" cx="18.4" cy="17.2" r="2.6" fill="var(--vie-sem)" fill-opacity=".24" stroke="none"></circle>
+              <rect x="3" y="5" width="18" height="14" rx="3"></rect>
+              <path d="M7 10.2h10M7 14.2h5.5"></path>
+              <circle class="vie-ico-accent" cx="16.6" cy="14.2" r="1.5" fill="var(--vie-sem)" fill-opacity=".24" stroke="none"></circle>
             </svg>
             <strong id="metricSubs">0</strong> 字幕
           </span>
           <span class="vie-metric vie-tabular">
             <svg class="vie-ico" data-icon="comments-count" data-sem="comment" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
-              <circle class="vie-ico-accent" cx="8.6" cy="12.6" r="2.2" fill="var(--vie-sem)" fill-opacity=".24" stroke="none"></circle>
+              <path d="M20.5 4.5h-17A1.5 1.5 0 0 0 2 6v8.5A1.5 1.5 0 0 0 3.5 16H6v4l4.6-4h9.9a1.5 1.5 0 0 0 1.5-1.5V6a1.5 1.5 0 0 0-1.5-1.5Z"></path>
+              <path d="M6.5 8.4h11M6.5 11.9h6.6"></path>
+              <circle class="vie-ico-accent" cx="17" cy="11.9" r="1.5" fill="var(--vie-sem)" fill-opacity=".24" stroke="none"></circle>
             </svg>
             <strong id="metricComments">0</strong> 评论
           </span>
@@ -362,9 +362,9 @@
                 <svg class="vie-ico" data-icon="expand" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 4H4v5M15 4h5v5M20 15v5h-5M4 15v5h5"></path></svg>
             </button>
             <div class="vie-placeholder" id="framePlaceholder">
-                <svg class="vie-ico" data-icon="image" viewBox="0 0 24 24" width="38" height="38" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <rect class="vie-ico-duo" x="3" y="4" width="18" height="16" rx="4" fill="currentColor" fill-opacity=".2" stroke="none"></rect>
-                  <rect x="3" y="4" width="18" height="16" rx="4"></rect><path d="M4 17l5.5-5.5 4.5 4.5 3-3 4 4"></path><circle cx="16.2" cy="9" r="1.6"></circle>
+                <svg class="vie-ico" data-icon="video-play" viewBox="0 0 24 24" width="38" height="38" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="3" y="5" width="18" height="14" rx="3"></rect>
+                  <path d="M10 9.3l4.8 2.7-4.8 2.7z"></path>
                 </svg>
               <span id="framesEmpty">提取后在这里逐帧查看画面</span>
             </div>
@@ -575,8 +575,8 @@
           </button>
           <button type="button" role="tab" aria-selected="false" data-settings-tab="comments" class="vie-settings-nav-btn">
             <svg class="vie-ico" data-icon="comments" data-sem="comment" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path class="vie-ico-duo" d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" fill="var(--vie-sem)" fill-opacity=".2" stroke="none"></path>
-              <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
+              <path d="M20.5 4.5h-17A1.5 1.5 0 0 0 2 6v8.5A1.5 1.5 0 0 0 3.5 16H6v4l4.6-4h9.9a1.5 1.5 0 0 0 1.5-1.5V6a1.5 1.5 0 0 0-1.5-1.5Z"></path>
+              <path d="M6.5 8.4h11M6.5 11.9h6.6"></path>
             </svg>
             <span>评论<span class="vie-long-label">采集</span></span>
           </button>
@@ -908,9 +908,9 @@
                 <div class="vie-drawer-row">
                   <span class="vie-field-label" id="vlmBatchesLabel">识图最大批次数</span>
                   <div class="vie-stepper" data-param="vlmBatches" role="group" aria-labelledby="vlmBatchesLabel">
-                    <button type="button" class="vie-step-btn" data-dir="-1" aria-label="减少识图最大批次数"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" aria-hidden="true" class="vie-ico" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7h8"/></svg></button>
+                    <button type="button" class="vie-step-btn" data-dir="-1" aria-label="减少识图最大批次数"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" aria-hidden="true" class="vie-ico" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/></svg></button>
                     <span class="vie-step-val" id="valVlmBatches">16</span>
-                    <button type="button" class="vie-step-btn" data-dir="1" aria-label="增加识图最大批次数"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" aria-hidden="true" class="vie-ico" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7h8M7 3v8"/></svg></button>
+                    <button type="button" class="vie-step-btn" data-dir="1" aria-label="增加识图最大批次数"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" aria-hidden="true" class="vie-ico" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M12 5v14"/></svg></button>
                   </div>
                 </div>
                 <div class="vie-drawer-row">
@@ -971,7 +971,7 @@
               <div class="vie-drawer-row vie-choice">
                 <span class="vie-field-label">明暗模式</span>
                 <div class="vie-seg-ctrl" role="group" aria-label="明暗模式">
-                  <button type="button" data-scheme="dark"><svg class="vie-ico" data-icon="moon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.2 14.7A8.6 8.6 0 0 1 9.3 3.8a8.6 8.6 0 1 0 10.9 10.9Z"></path></svg><span>暗色</span></button>
+                  <button type="button" data-scheme="dark"><svg class="vie-ico" data-icon="moon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.2 14.7A8.6 8.6 0 0 1 9.3 3.8a8.6 8.6 0 1 0 10.9 10.9Z"></path></svg><span>深色</span></button>
                   <button type="button" data-scheme="light"><svg class="vie-ico" data-icon="sun" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2.6v2.3M12 19.1v2.3M4.4 4.4l1.6 1.6M18 18l1.6 1.6M2.6 12h2.3M19.1 12h2.3M4.4 19.6 6 18M18 6l1.6-1.6"></path></svg><span>浅色</span></button>
                 </div>
               </div>
@@ -979,7 +979,7 @@
                 <span class="vie-field-label">面板质感</span>
                 <div class="vie-seg-ctrl" role="group" aria-label="面板质感">
                   <button type="button" data-texture="native"><span class="vie-theme-tile is-native" aria-hidden="true"></span><span>原生</span></button>
-                  <button type="button" data-texture="proglow"><span class="vie-theme-tile is-proglow" aria-hidden="true"></span><span>Pro 辉光</span></button>
+                  <button type="button" data-texture="proglow"><span class="vie-theme-tile is-proglow" aria-hidden="true"></span><span><span class="vie-eyebrow">Pro</span> 辉光</span></button>
                 </div>
               </div>
               <div class="vie-drawer-row vie-choice">
@@ -996,7 +996,7 @@
                 <div class="vie-seg-ctrl" role="group" aria-label="光效颜色">
                   <button type="button" data-glow="blue"><span class="vie-glow-dot is-blue" aria-hidden="true"></span><span>蓝</span></button>
                   <button type="button" data-glow="green"><span class="vie-glow-dot is-green" aria-hidden="true"></span><span>绿</span></button>
-                  <button type="button" data-glow="amber"><span class="vie-glow-dot is-amber" aria-hidden="true"></span><span>琥珀</span></button>
+                  <button type="button" data-glow="amber"><span class="vie-glow-dot is-amber" aria-hidden="true"></span><span>黄</span></button>
                   <button type="button" data-glow="red"><span class="vie-glow-dot is-red" aria-hidden="true"></span><span>红</span></button>
                 </div>
               </div>
@@ -1006,25 +1006,25 @@
               <div class="vie-drawer-row">
                 <span class="vie-field-label" id="glassBlurLabel">玻璃模糊度（px）</span>
                 <div class="vie-stepper" data-param="glassBlur" role="group" aria-labelledby="glassBlurLabel">
-                    <button type="button" class="vie-step-btn" data-dir="-1" aria-label="减少玻璃模糊度（px）"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" aria-hidden="true" class="vie-ico" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7h8"/></svg></button>
+                    <button type="button" class="vie-step-btn" data-dir="-1" aria-label="减少玻璃模糊度（px）"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" aria-hidden="true" class="vie-ico" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/></svg></button>
                   <span class="vie-step-val" id="valGlassBlur">20</span>
-                    <button type="button" class="vie-step-btn" data-dir="1" aria-label="增加玻璃模糊度（px）"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" aria-hidden="true" class="vie-ico" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7h8M7 3v8"/></svg></button>
+                    <button type="button" class="vie-step-btn" data-dir="1" aria-label="增加玻璃模糊度（px）"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" aria-hidden="true" class="vie-ico" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M12 5v14"/></svg></button>
                 </div>
               </div>
               <div class="vie-drawer-row">
                 <span class="vie-field-label" id="glowStrengthLabel">光效强度（%）</span>
                 <div class="vie-stepper" data-param="glowStrength" role="group" aria-labelledby="glowStrengthLabel">
-                    <button type="button" class="vie-step-btn" data-dir="-1" aria-label="减少光效强度（%）"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" aria-hidden="true" class="vie-ico" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7h8"/></svg></button>
+                    <button type="button" class="vie-step-btn" data-dir="-1" aria-label="减少光效强度（%）"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" aria-hidden="true" class="vie-ico" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/></svg></button>
                   <span class="vie-step-val" id="valGlowStrength">60</span>
-                    <button type="button" class="vie-step-btn" data-dir="1" aria-label="增加光效强度（%）"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" aria-hidden="true" class="vie-ico" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7h8M7 3v8"/></svg></button>
+                    <button type="button" class="vie-step-btn" data-dir="1" aria-label="增加光效强度（%）"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" aria-hidden="true" class="vie-ico" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M12 5v14"/></svg></button>
                 </div>
               </div>
               <div class="vie-drawer-row">
                 <span class="vie-field-label" id="shadowDepthLabel">浮窗投影强度（%）</span>
                 <div class="vie-stepper" data-param="shadowDepth" role="group" aria-labelledby="shadowDepthLabel">
-                    <button type="button" class="vie-step-btn" data-dir="-1" aria-label="减少浮窗投影强度（%）"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" aria-hidden="true" class="vie-ico" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7h8"/></svg></button>
+                    <button type="button" class="vie-step-btn" data-dir="-1" aria-label="减少浮窗投影强度（%）"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" aria-hidden="true" class="vie-ico" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/></svg></button>
                   <span class="vie-step-val" id="valShadowDepth">60</span>
-                    <button type="button" class="vie-step-btn" data-dir="1" aria-label="增加浮窗投影强度（%）"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" aria-hidden="true" class="vie-ico" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7h8M7 3v8"/></svg></button>
+                    <button type="button" class="vie-step-btn" data-dir="1" aria-label="增加浮窗投影强度（%）"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" aria-hidden="true" class="vie-ico" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M12 5v14"/></svg></button>
                 </div>
               </div>
             </div>
