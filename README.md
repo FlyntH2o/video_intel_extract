@@ -33,6 +33,12 @@
 
 ---
 
+## 0.1.3-alpha.3 纯后端热修
+
+- ASR 混合池改为单一全片覆盖队列：有时戳节点存在时切 5–8 分钟长块；无时戳节点认领超过自身 `max_chunk_seconds` 的区间时，仅对该区间按既有静音点动态细分为 30–45 秒子块（2s 重叠、严格落在父区间内），子块可被任意健康节点接手。全片音频只转录 1 倍覆盖，废弃 timed+short 两套计划并行双跑。
+- ASR 节点冷却与滚动预算（RPM/RPD/ASH/ASD）持久化在 `ApiPoolClient` 上并跨任务生效，`/api/pool` 的 `cooldown_sec` 与 `asr_available_count` 实时反映；`_call_openai()` 在自动语种时省略 `language` 表单字段。
+- `test_node()` 对纯 ASR 节点用 0.5 秒 16 kHz 单声道 24 kbps 测试 MP3 探测对应听写协议（OpenAI/Cloudflare/Deepgram/AssemblyAI），绝不请求 `/chat/completions`；拦截未替换的 `{account_id}` 占位与缺失的 base_url/model/api_key，失败信息脱敏且不回显 Bearer、Token 或裸 Key。
+
 ## 0.1.3-alpha.2 纯后端更新
 
 - 抽帧升级为 PyAV 容器时间戳解码与 PySceneDetect 裁底切变检测：切变与帧差仅计算去掉底部 20%–25% 后的上半主画面，静态 PPT 用低阈值增量帧差辅检；底部字幕带只写硬字幕列表，非台词底栏杂字直接丢弃，不再回流画面要点。

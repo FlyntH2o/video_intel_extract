@@ -173,7 +173,7 @@ class BrowserReview(unittest.TestCase):
         if path in ("", "app.js", "app.css"):
             route.fulfill(path=WEB / (path or "index.html"))
         elif path == "api/health":
-            route.fulfill(json={"ok": True, "version": "0.1.3-alpha.2", "ytdlp_available": True, "ocr_backend": "rapidocr", "ocr_device": "DirectML GPU"})
+            route.fulfill(json={"ok": True, "version": "0.1.3-alpha.3", "ytdlp_available": True, "ocr_backend": "rapidocr", "ocr_device": "DirectML GPU"})
         elif path == "api/pool":
             route.fulfill(json={"ok": True, "nodes": [], "available_count": 1, "vision_available_count": 1})
         elif path == "api/extract":
@@ -274,7 +274,7 @@ class BrowserReview(unittest.TestCase):
         from threading import Thread
         import mimetypes
         old, down, count = True, False, 1
-        version = '0.1.3-alpha.2'
+        version = '0.1.3-alpha.3'
         old_worker = b"""self.oninstall=e=>e.waitUntil(caches.open('vie-shell-alpha10-v1')
           .then(c=>c.put('/',new Response('stale alpha.10'))));
           self.onactivate=e=>e.waitUntil(self.clients.claim());"""
@@ -342,7 +342,7 @@ class BrowserReview(unittest.TestCase):
                 for page in pages:
                     self.assertEqual(page.evaluate('window.checks')[2]['percent'],42)
                 self.assertFalse([k for k in a.evaluate('caches.keys()') if k.startswith('vie-shell-')])
-                self.assertIn("vie-shell-0.1.3-alpha2-v1", a.request.get(base + "sw.js").text())
+                self.assertIn("vie-shell-0.1.3-alpha3-v1", a.request.get(base + "sw.js").text())
                 a.fill('#videoUrlInput','保留输入')
                 b.reload()
                 b.click('#openLibrary')
@@ -1915,9 +1915,9 @@ class BrowserReview(unittest.TestCase):
 
     def test_alpha6_glow_wells_mist_ink_icons_copy(self):
         p = self.start(1440, 900)
-        self.assertEqual(p.inner_text("#versionBadge"), "0.1.3-alpha.2")
-        self.assertIn("0.1.3-alpha.2", p.title())
-        self.assertIn("vie-shell-0.1.3-alpha2-v1", (WEB / "sw.js").read_text(encoding="utf-8"))
+        self.assertEqual(p.inner_text("#versionBadge"), "0.1.3-alpha.3")
+        self.assertIn("0.1.3-alpha.3", p.title())
+        self.assertIn("vie-shell-0.1.3-alpha3-v1", (WEB / "sw.js").read_text(encoding="utf-8"))
 
         # 1) 14 枚步进器（28 个加减按钮）全部为 24x24 居中路径
         steppers = p.evaluate("""() => [...document.querySelectorAll('.vie-stepper')].map(w => ({
@@ -2956,9 +2956,9 @@ class BrowserReview(unittest.TestCase):
 
     def test_alpha9_surgical_frontend_finish(self):
         p = self.start(1440, 900)
-        self.assertEqual(p.inner_text("#versionBadge"), "0.1.3-alpha.2")
-        self.assertIn("0.1.3-alpha.2", p.title())
-        self.assertIn("vie-shell-0.1.3-alpha2-v1", (WEB / "sw.js").read_text(encoding="utf-8"))
+        self.assertEqual(p.inner_text("#versionBadge"), "0.1.3-alpha.3")
+        self.assertIn("0.1.3-alpha.3", p.title())
+        self.assertIn("vie-shell-0.1.3-alpha3-v1", (WEB / "sw.js").read_text(encoding="utf-8"))
 
         def bare_checkboxes():
             return p.evaluate("""() => [...document.querySelectorAll('input[type=checkbox]')]

@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import tempfile
 import threading
 import time
@@ -37,7 +38,10 @@ KEY_AA = _fake_key("aa", 7)
 KEY_NONE = _fake_key("none", 8)
 KEY_LOCAL = _fake_key("local", 9)
 KEY_MED = _fake_key("med", 10)
-ALL_KEYS = (KEY_SLOW, KEY_FAST, KEY_429, KEY_BAD, KEY_CF, KEY_DG, KEY_AA, KEY_NONE, KEY_LOCAL, KEY_MED)
+KEY_MIX = _fake_key("mix", 11)
+KEY_LEAK = _fake_key("leak", 12)
+ALL_KEYS = (KEY_SLOW, KEY_FAST, KEY_429, KEY_BAD, KEY_CF, KEY_DG, KEY_AA, KEY_NONE, KEY_LOCAL, KEY_MED, KEY_MIX,
+            KEY_LEAK)
 
 
 def make_wav(path: Path, seconds: float = 4.0, sample_rate: int = 16000) -> Path:
@@ -103,7 +107,10 @@ class MockAsrServer:
                     outer.peaks[ident] = max(outer.peaks[ident], outer.active[ident])
                     outer.calls.append({"method": method, "path": path, "key": ident, "scheme": scheme,
                                         "auth": str(self.headers.get("Authorization") or ""),
-                                        "body_len": len(body), "t": time.monotonic()})
+                                        "body_len": len(body), "t": time.monotonic(),
+                                        "form_names": [m.decode("utf-8", "replace") for m in re.findall(rb'name="([^"]+)"', body)],
+                                        "form_values": {k.decode("utf-8", "replace"): v.decode("utf-8", "replace")
+                                                        for k, v in re.findall(rb'name="([^"]+)"\r\n\r\n([^\r\n]*)', body)}})
                     outer.schemes.setdefault(ident, set()).add(scheme)
                 try:
                     if "slow" in ident:
@@ -118,7 +125,13 @@ class MockAsrServer:
                     if ident == KEY_BAD:
                         self._send(401, {"error": {"message": f"invalid credential {ident}"}})
                         return
+                    if ident == KEY_LEAK:
+                        self._send(401, {"error": {"message": f"Authorization: Bearer {ident} Token {ident} raw={ident}"}})
+                        return
                     if path == "/openai/audio/transcriptions":
+                        if ident == KEY_MIX:
+                            self._send(200, {"text": f"混合分段第{outer.counts[ident]}段"})
+                            return
                         if ident == KEY_NONE:
                             self._send(200, {"text": "纯文本短句"})
                         else:
@@ -458,6 +471,229 @@ class AsrRouterTests(unittest.TestCase):
         ]), cache_dir=self.root / "cache_bad_auth", max_retries=0, cooldown_sec=0.05, chunk_overrides=FAST_OVERRIDES)
         self.assertFalse(unauthorized["ok"])
         self.assertNotIn(KEY_BAD, json.dumps(unauthorized, ensure_ascii=False))
+    def test_mixed_pool_true_sharing_single_coverage_and_dynamic_split(self):
+        src = self._wav("mixed_share.wav", 75.0)
+        overrides = {"target_sec": 35.0, "min_chunk_sec": 30.0, "max_chunk_sec": 45.0, "overlap_sec": 2.0}
+        timed = make_node("timed-node", KEY_SLOW, self.server.url + "/openai", "whisper-timed", ts="segment",
+                          conc=1, priority=10, provider="groq")
+        untimed = make_node("untimed-node", KEY_MIX, self.server.url + "/openai", "sense-untimed", ts="none",
+                            conc=1, priority=20, provider="siliconflow")
+        untimed["max_chunk_seconds"] = 30
+        old_delay = self.server.delays["slow"]
+        self.server.delays["slow"] = 0.8
+        try:
+            res = asr.transcribe_with_pool(src, self._client([timed, untimed]),
+                                           cache_dir=self.root / "cache_mixed_share", max_global_concurrency=2,
+                                           cooldown_sec=30.0, chunk_overrides=overrides)
+        finally:
+            self.server.delays["slow"] = old_delay
+        self.assertTrue(res["ok"], res)
+        stats = res["stats"]
+        self.assertEqual(stats["plans"], {"timed": 2})
+        self.assertEqual(stats["dynamic_splits"], 1)
+        self.assertEqual(stats["total_chunks"], 3)
+        self.assertEqual(stats["completed"], 3)
+        self.assertEqual(stats["node_requests"]["timed-node"], 1)
+        self.assertEqual(stats["node_requests"]["untimed-node"], 2)
+        self.assertGreaterEqual(stats["node_audio_sec"]["timed-node"], 30.0)
+        self.assertGreaterEqual(stats["node_audio_sec"]["untimed-node"], 30.0)
+        # 单份全片覆盖：叶子总时长 = 全片 75s + (3-1) 个 2s 重叠，没有第二套短块全片计划。
+        total_audio = stats["node_audio_sec"]["timed-node"] + stats["node_audio_sec"]["untimed-node"]
+        self.assertAlmostEqual(total_audio, 75.0 + 2.0 * 2, delta=0.1)
+        with self.server.lock:
+            calls = list(self.server.calls)
+            timed_calls = self.server.counts[KEY_SLOW]
+            untimed_calls = self.server.counts[KEY_MIX]
+        self.assertEqual(timed_calls, 1)
+        self.assertEqual(untimed_calls, 2)
+        self.assertTrue(all(c["path"] == "/openai/audio/transcriptions" for c in calls))
+        body_bytes = sum(c["body_len"] for c in calls)
+        # 24kbps 单份覆盖约 3KB/s；旧逻辑 timed+short 双跑全片会超过 40 万字节。
+        self.assertGreater(body_bytes, int(74.0 * 3000 * 0.9))
+        self.assertLess(body_bytes, int(83.0 * 3000 * 1.15))
+        texts = [s["text"] for s in res["subtitles"]]
+        self.assertEqual(texts, ["alpha", "beta", "混合分段第1段", "混合分段第2段"])
+        self.assertEqual(len({(s["start_sec"], s["end_sec"]) for s in res["subtitles"]}), len(res["subtitles"]))
+
+    def test_timed_429_takeover_by_untimed_dynamic_split(self):
+        src = self._wav("mixed_429.wav", 75.0)
+        overrides = {"target_sec": 35.0, "min_chunk_sec": 30.0, "max_chunk_sec": 45.0, "overlap_sec": 2.0}
+        timed_bad = make_node("timed-429", KEY_429, self.server.url + "/openai", "whisper-timed-429", ts="segment",
+                              conc=1, priority=10, provider="groq")
+        untimed = make_node("untimed-takeover", KEY_MIX, self.server.url + "/openai", "sense-takeover", ts="none",
+                            conc=2, priority=20, provider="siliconflow")
+        untimed["max_chunk_seconds"] = 30
+        client = self._client([timed_bad, untimed])
+        res = asr.transcribe_with_pool(src, client, cache_dir=self.root / "cache_mixed_takeover",
+                                       max_global_concurrency=3, cooldown_sec=30.0, chunk_overrides=overrides)
+        self.assertTrue(res["ok"], res)
+        stats = res["stats"]
+        self.assertEqual(stats["dynamic_splits"], 2)
+        self.assertEqual(stats["total_chunks"], 4)
+        self.assertEqual(stats["completed"], 4)
+        self.assertEqual(stats["node_requests"]["timed-429"], 1)
+        self.assertEqual(stats["node_requests"]["untimed-takeover"], 4)
+        self.assertTrue(client.is_cooling("timed-429"))
+        safe = pool.sanitize_pool_for_api(client.get_config(), client.get_cooldowns_snapshot())
+        safe_by_id = {n["id"]: n for n in safe["nodes"]}
+        self.assertGreater(safe_by_id["timed-429"]["cooldown_sec"], 0)
+        self.assertEqual(safe_by_id["untimed-takeover"]["cooldown_sec"], 0)
+        with self.server.lock:
+            self.assertEqual(self.server.counts[KEY_429], 1)
+            self.assertEqual(self.server.counts[KEY_MIX], 4)
+            self.assertFalse(any(c["path"].endswith("/chat/completions") for c in self.server.calls))
+        texts = [s["text"] for s in res["subtitles"]]
+        self.assertEqual(len(texts), 4)
+        self.assertEqual(len(set(texts)), 4)
+        self.assertTrue(all(t.startswith("混合分段") for t in texts), texts)
+
+    def test_asr_test_node_probes_without_chat_completions(self):
+        client = self._client([])
+        cases = [
+            ("openai", make_node("asr-openai", KEY_FAST, self.server.url + "/openai", "whisper-probe",
+                                 protocol="openai", provider="groq", ts="segment"),
+             "/openai/audio/transcriptions", "bearer"),
+            ("cloudflare", make_node("asr-cf", KEY_CF, self.server.url + "/cf/accounts/acct/ai/run",
+                                     "@cf/openai/whisper-large-v3-turbo", protocol="native_cloudflare",
+                                     provider="cloudflare", ts="vtt"), "/cf/accounts/acct/ai/run/@cf/", "bearer"),
+            ("deepgram", make_node("asr-dg", KEY_DG, self.server.url + "/deepgram/v1/listen", "nova-3",
+                                   protocol="native_deepgram", provider="deepgram", ts="word"),
+             "/deepgram/v1/listen", "token"),
+            ("assemblyai", make_node("asr-aa", KEY_AA, self.server.url + "/assembly/v2", "universal-2",
+                                     protocol="native_assemblyai", provider="assemblyai", ts="word"),
+             "/assembly/v2/upload", "bare"),
+        ]
+        for name, node, expected_path, expected_scheme in cases:
+            with self.subTest(name=name):
+                with self.server.lock:
+                    self.server.calls.clear()
+                    self.server.counts.clear()
+                    self.server.schemes.clear()
+                res = client.test_node(node)
+                self.assertTrue(res["ok"], res)
+                self.assertEqual(res["protocol"], node["protocol"])
+                self.assertEqual(res["model"], node["model"])
+                self.assertGreaterEqual(res["latency_ms"], 0)
+                with self.server.lock:
+                    calls = list(self.server.calls)
+                    schemes = set(self.server.schemes.get(node["api_key"], set()))
+                self.assertTrue(calls)
+                self.assertTrue(any(c["path"].startswith(expected_path) for c in calls), calls)
+                self.assertTrue(any(c["body_len"] > 1000 for c in calls), calls)
+                self.assertFalse(any(c["path"].endswith("/chat/completions") for c in calls), calls)
+                self.assertIn(expected_scheme, schemes)
+                dumped = json.dumps(res, ensure_ascii=False)
+                for key in ALL_KEYS:
+                    self.assertNotIn(key, dumped)
+        placeholder = make_node("asr-cf-placeholder", KEY_CF,
+                                "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run",
+                                "@cf/openai/whisper-large-v3-turbo", protocol="native_cloudflare",
+                                provider="cloudflare", ts="vtt")
+        missing_base = make_node("asr-no-base", KEY_FAST, "", "whisper-x", provider="groq")
+        missing_model = make_node("asr-no-model", KEY_FAST, self.server.url + "/openai", "", provider="groq")
+        missing_key = make_node("asr-no-key", "", self.server.url + "/openai", "whisper-x", provider="groq")
+        with self.server.lock:
+            self.server.calls.clear()
+        for node, keyword in ((placeholder, "account_id"), (missing_base, "base_url"), (missing_model, "model"),
+                              (missing_key, "API Key")):
+            with self.subTest(missing=node["id"]):
+                res = client.test_node(node)
+                self.assertFalse(res["ok"], res)
+                self.assertIn(keyword, res["message"])
+        with self.server.lock:
+            self.assertEqual(len(self.server.calls), 0)
+        # 401 报错脱敏：Bearer / Token / 裸 Key 均不得回显。
+        leak = make_node("asr-leak", KEY_LEAK, self.server.url + "/openai", "whisper-leak", provider="groq")
+        with self.server.lock:
+            self.server.calls.clear()
+        res = client.test_node(leak)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res.get("http_status"), 401)
+        self.assertIn("401", res["message"])
+        dumped = json.dumps(res, ensure_ascii=False)
+        for fragment in (KEY_LEAK, "Bearer " + KEY_LEAK, "Token " + KEY_LEAK):
+            self.assertNotIn(fragment, dumped)
+        with self.server.lock:
+            calls = list(self.server.calls)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["path"], "/openai/audio/transcriptions")
+        self.assertFalse(any("chat/completions" in c["path"] for c in calls))
+
+    def test_openai_form_omits_language_for_auto(self):
+        mp3 = self.root / "form_probe.mp3"
+        asr._encode_mp3_16k_mono(np.zeros(1600, dtype=np.float32), mp3)
+        timed = make_node("form-timed", KEY_FAST, self.server.url + "/openai", "whisper-form", ts="segment")
+        untimed = make_node("form-untimed", KEY_NONE, self.server.url + "/openai", "sense-form", ts="none")
+        for node, language, expected in ((timed, "auto", None), (untimed, "auto", None),
+                                         (timed, "zh", "zh"), (untimed, "zh", "zh")):
+            with self.subTest(model=node["model"], ts=node["timestamp_mode"], language=language):
+                with self.server.lock:
+                    self.server.calls.clear()
+                asr._call_openai(node, mp3, language, 5.0)
+                with self.server.lock:
+                    calls = list(self.server.calls)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0]["path"], "/openai/audio/transcriptions")
+                names = calls[0]["form_names"]
+                self.assertIn("model", names)
+                self.assertIn("file", names)
+                if expected is None:
+                    self.assertNotIn("language", names)
+                    self.assertNotIn("language", calls[0]["form_values"])
+                else:
+                    self.assertEqual(calls[0]["form_values"].get("language"), expected)
+
+    def test_cross_task_cooldown_persists_on_pool_client(self):
+        src = self._wav("cross_task.wav", 5.0)
+        bad = make_node("rate-limited", KEY_429, self.server.url + "/openai", "whisper-rate", conc=1, priority=1,
+                        provider="groq")
+        healthy = make_node("healthy", KEY_FAST, self.server.url + "/openai", "whisper-ok", conc=2, priority=20,
+                            provider="groq")
+        client = self._client([bad, healthy])
+        res1 = asr.transcribe_with_pool(src, client, cache_dir=self.root / "cache_cross_1", max_retries=2,
+                                        cooldown_sec=30.0, chunk_overrides=FAST_OVERRIDES)
+        self.assertTrue(res1["ok"], res1)
+        self.assertTrue(client.is_cooling("rate-limited"))
+        safe = pool.sanitize_pool_for_api(client.get_config(), client.get_cooldowns_snapshot())
+        safe_by_id = {n["id"]: n for n in safe["nodes"]}
+        self.assertGreater(safe_by_id["rate-limited"]["cooldown_sec"], 0)
+        self.assertEqual(safe_by_id["healthy"]["cooldown_sec"], 0)
+        self.assertEqual(safe["asr_available_count"], 1)
+        self.assertGreaterEqual(safe["retry_after_sec"], 1)
+        with self.server.lock:
+            bad_calls_first = self.server.counts[KEY_429]
+            healthy_calls_first = self.server.counts[KEY_FAST]
+        self.assertGreaterEqual(bad_calls_first, 1)
+        self.assertGreater(healthy_calls_first, 0)
+        res2 = asr.transcribe_with_pool(src, client, cache_dir=self.root / "cache_cross_2", max_retries=2,
+                                        cooldown_sec=30.0, chunk_overrides=FAST_OVERRIDES)
+        self.assertTrue(res2["ok"], res2)
+        with self.server.lock:
+            bad_calls_second = self.server.counts[KEY_429]
+            healthy_calls_second = self.server.counts[KEY_FAST]
+        self.assertEqual(bad_calls_second, bad_calls_first)
+        self.assertGreater(healthy_calls_second, healthy_calls_first)
+        self.assertEqual(res2["stats"]["node_requests"]["rate-limited"], 0)
+
+    def test_asr_rolling_budget_persists_on_pool_client(self):
+        src = self._wav("budget.wav", 4.0)
+        node = make_node("budget-node", KEY_FAST, self.server.url + "/openai", "whisper-budget", conc=1, priority=10,
+                         provider="groq")
+        node["rpd_limit"] = 4
+        client = self._client([node])
+        res1 = asr.transcribe_with_pool(src, client, cache_dir=self.root / "cache_budget_1", max_retries=1,
+                                        chunk_overrides=FAST_OVERRIDES)
+        self.assertTrue(res1["ok"], res1)
+        self.assertEqual(res1["stats"]["total_chunks"], 4)
+        self.assertTrue(client.asr_budget_blocked(pool._normalize_node(node), 0.0))
+        with self.server.lock:
+            calls_first = len(self.server.calls)
+        res2 = asr.transcribe_with_pool(src, client, cache_dir=self.root / "cache_budget_2", max_retries=1,
+                                        chunk_overrides=FAST_OVERRIDES)
+        self.assertFalse(res2["ok"])
+        with self.server.lock:
+            calls_second = len(self.server.calls)
+        self.assertEqual(calls_second, calls_first)
 
     def test_cache_reuse_across_nodes_and_audio_stage(self):
         src = self._wav("cache.wav", 4.0)

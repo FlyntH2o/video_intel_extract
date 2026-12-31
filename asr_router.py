@@ -236,6 +236,8 @@ def _node_runtime(node: dict[str, Any]) -> dict[str, Any]:
         "lock": threading.Lock(),
         "request_times": [],
         "audio_times": [],
+        "requests": 0,
+        "audio_sec": 0.0,
         "in_flight": 0,
         "peak_in_flight": 0,
     }
@@ -537,10 +539,8 @@ def _call_openai(node: dict[str, Any], chunk_path: Path, language: str, timeout:
         "response_format": "json" if ts_mode == "none" else "verbose_json",
     }
     code = _language_code(language)
-    if code and ts_mode != "none":
+    if code:
         fields["language"] = code
-    if ts_mode == "none":
-        fields["language"] = "auto" if not code else code
     body, ctype = _multipart_body(fields, "file", chunk_path.name, audio, "audio/mpeg")
     headers = {"Content-Type": ctype, "Accept": "application/json"}
     auth = ("Authorization", f"Bearer {key}") if key else None
@@ -623,6 +623,29 @@ def _call_assemblyai(node: dict[str, Any], chunk_path: Path, language: str, time
             raise AsrError(_sanitize_error_text(str(got.get("error") or "AssemblyAI 转写失败"), (key,)), status=400)
         if time.monotonic() >= deadline:
             raise AsrError("AssemblyAI 转写超时", status=504)
+
+
+def probe_asr_node(node: dict[str, Any], timeout: float = 15.0) -> dict[str, Any]:
+    """用 0.5 秒 16 kHz 单声道 24 kbps 测试音探测节点；HTTP 200 即成功（空文本也算连通）。"""
+    protocol = str(node.get("protocol") or "openai")
+    calls = {
+        "openai": lambda p: _call_openai(node, p, "auto", timeout),
+        "native_cloudflare": lambda p: _call_cloudflare(node, p, "auto", timeout),
+        "native_deepgram": lambda p: _call_deepgram(node, p, "auto", timeout),
+        "native_assemblyai": lambda p: _call_assemblyai(node, p, "auto", timeout, poll_interval=0.2),
+    }
+    call = calls.get(protocol)
+    if call is None:
+        raise AsrError("不支持的 ASR 协议", status=400)
+    fd, name = tempfile.mkstemp(prefix="hatldw_asr_probe_", suffix=".mp3")
+    os.close(fd)
+    probe = Path(name)
+    try:
+        t = np.arange(int(SAMPLE_RATE * 0.5), dtype=np.float32) / float(SAMPLE_RATE)
+        _encode_mp3_16k_mono(0.05 * np.sin(2.0 * np.pi * 440.0 * t).astype(np.float32), probe)
+        return call(probe)
+    finally:
+        probe.unlink(missing_ok=True)
 
 
 def _cooldown_for(node: dict[str, Any], err: AsrError, cooldown_sec: float | None) -> float:
@@ -785,6 +808,7 @@ class AsrRouter:
         self._global_peak = 0
         self._network_calls = 0
         self._cache_hits = 0
+        self._dynamic_splits = 0
         self._nodes: list[dict[str, Any]] = []
 
     def _load_nodes(self) -> list[dict[str, Any]]:
@@ -822,13 +846,33 @@ class AsrRouter:
         return nodes
 
     def _is_cooling(self, node_id: str) -> bool:
+        if self.pool_client is not None:
+            fn = getattr(self.pool_client, "is_cooling", None)
+            if callable(fn):
+                return bool(fn(node_id))
         with self._lock:
             return self._cooldowns.get(node_id, 0.0) > time.monotonic()
 
     def _mark_cooldown(self, node_id: str, seconds: float) -> None:
+        if self.pool_client is not None:
+            fn = getattr(self.pool_client, "mark_cooldown", None)
+            if callable(fn):
+                fn(node_id, max(0.0, float(seconds)))
+                return
         with self._lock:
             until = time.monotonic() + max(0.0, float(seconds))
             self._cooldowns[node_id] = max(self._cooldowns.get(node_id, 0.0), until)
+
+    def _budget_blocked(self, rt: dict[str, Any], audio_sec: float) -> bool:
+        if self.pool_client is not None and callable(getattr(self.pool_client, "asr_budget_blocked", None)):
+            return bool(self.pool_client.asr_budget_blocked(rt["node"], audio_sec))
+        return _node_budget_blocked(rt, time.monotonic(), audio_sec)
+
+    def _record_usage(self, rt: dict[str, Any], audio_sec: float) -> None:
+        if self.pool_client is not None and callable(getattr(self.pool_client, "record_asr_usage", None)):
+            self.pool_client.record_asr_usage(rt["node"]["id"], audio_sec)
+        else:
+            _record_budget(rt, time.monotonic(), audio_sec)
 
     def _is_cached(self, path: Path) -> bool:
         return path.is_file() and path.stat().st_size > 0
@@ -868,7 +912,10 @@ class AsrRouter:
         if not source_media.is_file():
             return {"ok": False, "subtitles": [], "error": "ASR 输入文件不存在", "source": "在线免费 ASR 轮换池", "stats": {}}
         self._errors = []
-        self._cooldowns = {}
+        self._network_calls = 0
+        self._cache_hits = 0
+        self._dynamic_splits = 0
+        self._global_peak = 0
         self._nodes = self._load_nodes()
         if not self._nodes:
             return {"ok": False, "subtitles": [], "error": "未启用具备 asr 能力的可用节点", "source": "在线免费 ASR 轮换池", "stats": {}}
@@ -877,7 +924,6 @@ class AsrRouter:
             return {"ok": False, "subtitles": [], "error": f"无适配语种 {language} 的 ASR 节点", "source": "在线免费 ASR 轮换池", "stats": {}}
         self._runtime = {n["id"]: _node_runtime(n) for n in lang_nodes}
         has_timed = any(str(n.get("timestamp_mode") or "segment") != "none" for n in lang_nodes)
-        has_short = any(str(n.get("timestamp_mode") or "segment") == "none" for n in lang_nodes)
 
         source_sha = _file_sha256(source_media)
         audio_key = hashlib.sha256(f"{source_sha}|16000|mono|mp3|{MP3_BITRATE}".encode("utf-8")).hexdigest()
@@ -897,92 +943,103 @@ class AsrRouter:
         duration_sec = len(samples) / float(SAMPLE_RATE)
         silences = _find_silences(samples, float(self.chunk_overrides.get("silence_db", SILENCE_DB)),
                                   float(self.chunk_overrides.get("min_silence_sec", MIN_SILENCE_SEC)))
+        shared = {k: v for k, v in self.chunk_overrides.items() if k not in ("silence_db", "min_silence_sec")}
 
-        def build_plan(timestamped: bool) -> tuple[str, list[dict[str, Any]]]:
-            shared = {k: v for k, v in self.chunk_overrides.items() if k not in ("silence_db", "min_silence_sec")}
-            if timestamped:
-                chunk_list = plan_chunks(duration_sec, True, silences=silences, **shared)
-                return "timed", chunk_list
-            chunk_list = plan_chunks(duration_sec, False, silences=silences, **shared)
-            return "short", chunk_list
-
-        plan_chunks_map: dict[str, list[dict[str, Any]]] = {}
-        if has_timed:
-            name, plist = build_plan(True)
-            plan_chunks_map[name] = plist
-        if has_short:
-            name, plist = build_plan(False)
-            if has_short and not has_timed:
-                plan_chunks_map[name] = plist
-            elif not has_timed:
-                plan_chunks_map[name] = plist
-            else:
-                # 混合池：无时戳节点独立跑短块兜底；时戳长块由原生节点优先完成。
-                plan_chunks_map[name] = plist
-        queue_items: list[tuple[int, dict[str, Any]]] = []
-        names = list(plan_chunks_map.keys())
-        max_len = max((len(v) for v in plan_chunks_map.values()), default=0)
-        for i in range(max_len):
-            for pname in names:
-                plist = plan_chunks_map[pname]
-                if i < len(plist):
-                    ch = dict(plist[i])
-                    ch["plan"] = pname
-                    queue_items.append((len(queue_items), ch))
-        if not queue_items:
+        # 单份全片覆盖：有时戳节点存在时切长块，否则直接切短块；拆分只替换单个区间，绝不追加第二套全片计划。
+        plan_name = "timed" if has_timed else "short"
+        base_chunks = plan_chunks(duration_sec, has_timed, silences=silences, **shared)
+        if not base_chunks:
             return {"ok": False, "subtitles": [], "error": "音频为空，无法切分", "source": "在线免费 ASR 轮换池", "stats": {}}
-        chunks = [ch for _idx, ch in queue_items]
-        n_chunks = len(chunks)
-        pending: list[int] = list(range(n_chunks))
+        items: list[dict[str, Any]] = []
+        for base in base_chunks:
+            item = dict(base)
+            item["plan"] = plan_name
+            items.append(item)
+        n_base = len(items)
+        attempts = [0] * n_base
+        queue: list[int] = list(range(n_base))
+        queue_lock = threading.Lock()
         pending_lock = threading.Lock()
         pending_cv = threading.Condition(pending_lock)
         results: dict[int, dict[str, Any]] = {}
-        queue: list[int] = list(range(n_chunks))
-        queue_lock = threading.Lock()
-        state = {"remaining": n_chunks, "stop": False}
-        attempts = [0] * n_chunks
+        state = {"remaining": n_base, "stop": False}
 
         def _pop() -> int | None:
             with queue_lock:
                 return queue.pop(0) if queue else None
 
-        def _eligible_runtimes(chunk: dict[str, Any]) -> list[dict[str, Any]]:
-            now = time.monotonic()
-            plan = chunk.get("plan")
+        def _split_interval(chunk: dict[str, Any], node: dict[str, Any]) -> list[dict[str, Any]]:
+            start = float(chunk["start_sec"])
+            end = float(chunk["end_sec"])
+            dur = end - start
+            node_max = float(node.get("max_chunk_seconds") or SHORT_CHUNK_TARGET_SEC)
+            opts = dict(shared)
+            tgt = float(opts.get("target_sec") or SHORT_CHUNK_TARGET_SEC)
+            opts["target_sec"] = max(0.1, min(tgt, node_max))
+            if opts.get("max_chunk_sec") is not None:
+                opts["max_chunk_sec"] = min(float(opts["max_chunk_sec"]), node_max)
+            local_gaps = [(max(a, start) - start, min(b, end) - start) for a, b in silences if b > start and a < end]
+            parts = plan_chunks(dur, False, silences=local_gaps, **opts)
+            children: list[dict[str, Any]] = []
+            for part in parts:
+                sub_start = round(start + float(part["start_sec"]), 3)
+                sub_end = round(min(end, start + float(part["end_sec"])), 3)
+                if sub_end <= sub_start + 0.05:
+                    continue
+                children.append({
+                    "start_sec": sub_start,
+                    "end_sec": sub_end,
+                    "start_ms": int(round(sub_start * 1000.0)),
+                    "end_ms": int(round(sub_end * 1000.0)),
+                    "duration_sec": round(sub_end - sub_start, 3),
+                    "overlap_prev_sec": 0.0,
+                    "plan": plan_name,
+                })
+            return children
+
+        def _candidates(chunk: dict[str, Any]) -> list[tuple[dict[str, Any], str]]:
             dur = float(chunk.get("duration_sec", 0.0) or 0.0)
-            out: list[dict[str, Any]] = []
+            out: list[tuple[dict[str, Any], str, int]] = []
             for rt in self._runtime.values():
                 node = rt["node"]
                 ts_mode = str(node.get("timestamp_mode") or "segment")
-                if plan == "timed" and ts_mode == "none":
+                default_max = TIMED_CHUNK_MAX_SEC if ts_mode != "none" else SHORT_CHUNK_TARGET_SEC
+                limit = float(node.get("max_chunk_seconds") or default_max)
+                if not _node_language_ok(node, language) or self._is_cooling(node["id"]):
                     continue
-                if plan == "short" and ts_mode != "none":
-                    continue
-                if dur > float(node.get("max_chunk_seconds", 480)) + 0.05:
-                    continue
-                if not _node_language_ok(node, language):
-                    continue
-                if self._is_cooling(node["id"]):
-                    continue
-                if _node_budget_blocked(rt, now, dur):
-                    continue
-                out.append(rt)
-            out.sort(key=lambda r: (bool(r["node"].get("is_gift_credit")), int(r["node"].get("priority", 50)), r["node"]["id"]))
-            return out
+                if ts_mode == "none" and dur > limit + 0.05:
+                    # 无时戳节点只认领该区间做动态细分，不在此处发请求、不记预算。
+                    out.append((rt, "split", 0))
+                elif dur <= limit + 0.05 and not self._budget_blocked(rt, dur):
+                    out.append((rt, "complete", 1))
+            out.sort(key=lambda x: (bool(x[0]["node"].get("is_gift_credit")), -x[2],
+                                    int(x[0]["node"].get("priority", 50)), x[0]["node"]["id"]))
+            return [(rt, action) for rt, action, _score in out]
 
-        def _try_pick(chunk: dict[str, Any]) -> dict[str, Any] | None:
+        def _try_pick(chunk: dict[str, Any]) -> tuple[dict[str, Any], str] | None:
             while not state["stop"]:
                 if cancel_event is not None and cancel_event.is_set():
                     state["stop"] = True
                     return None
-                cands = _eligible_runtimes(chunk)
+                cands = _candidates(chunk)
                 if not cands:
                     return None
-                for rt in cands:
+                for rt, action in cands:
                     if rt["sem"].acquire(blocking=False):
-                        return rt
+                        return rt, action
                 time.sleep(0.01)
             return None
+
+        def _requeue_or_fail(idx: int) -> None:
+            attempts[idx] += 1
+            if attempts[idx] <= self.max_retries:
+                with queue_lock:
+                    queue.append(idx)
+                time.sleep(0.05)
+            else:
+                with pending_lock:
+                    state["remaining"] -= 1
+                    pending_cv.notify_all()
 
         def _worker() -> None:
             while True:
@@ -1003,7 +1060,9 @@ class AsrRouter:
                             return
                         pending_cv.wait(timeout=0.05)
                     continue
-                chunk = chunks[idx]
+                chunk = items[idx]
+                if chunk.get("cancelled"):
+                    continue
                 start_ms, end_ms = int(chunk["start_ms"]), int(chunk["end_ms"])
                 cache_path = self._chunk_cache_path(audio_sha, start_ms, end_ms)
                 cached = self._load_cache(cache_path) if self._is_cached(cache_path) else None
@@ -1014,28 +1073,39 @@ class AsrRouter:
                         self._cache_hits += 1
                         pending_cv.notify_all()
                     continue
+                picked = _try_pick(chunk)
+                if picked is None:
+                    if state["stop"]:
+                        return
+                    _requeue_or_fail(idx)
+                    continue
+                rt, action = picked
+                node = rt["node"]
+                if action == "split":
+                    children = _split_interval(chunk, node)
+                    rt["sem"].release()
+                    if not children:
+                        _requeue_or_fail(idx)
+                        continue
+                    with pending_lock:
+                        with queue_lock:
+                            chunk["cancelled"] = True
+                            base = len(items)
+                            for child in children:
+                                items.append(child)
+                                attempts.append(0)
+                            queue.extend(range(base, len(items)))
+                        state["remaining"] += len(children) - 1
+                        self._dynamic_splits += 1
+                        pending_cv.notify_all()
+                    continue
                 chunk_path = self._slice_cache_path(audio_sha, start_ms, end_ms)
                 if not chunk_path.is_file() or chunk_path.stat().st_size <= 0:
                     slice_audio = samples[int(chunk["start_sec"] * SAMPLE_RATE):int(chunk["end_sec"] * SAMPLE_RATE)]
                     _encode_mp3_16k_mono(slice_audio, chunk_path)
-                rt = _try_pick(chunk)
-                if rt is None:
-                    if state["stop"]:
-                        return
-                    # 记录一次失败；无可用健康节点时不空转。
-                    attempts[idx] += 1
-                    if attempts[idx] <= self.max_retries:
-                        with queue_lock:
-                            queue.append(idx)
-                        time.sleep(0.05)
-                    else:
-                        with pending_lock:
-                            state["remaining"] -= 1
-                            pending_cv.notify_all()
-                    continue
-                node = rt["node"]
                 started = False
                 err_text = ""
+                dur = float(chunk.get("duration_sec", 0.0) or 0.0)
                 try:
                     size = os.path.getsize(chunk_path)
                     if size > int(node.get("max_file_bytes") or 26214400):
@@ -1043,12 +1113,14 @@ class AsrRouter:
                     with rt["lock"]:
                         rt["in_flight"] += 1
                         rt["peak_in_flight"] = max(rt["peak_in_flight"], rt["in_flight"])
+                        rt["requests"] += 1
+                        rt["audio_sec"] += dur
                     with self._lock:
                         self._global_in_flight += 1
                         self._global_peak = max(self._global_peak, self._global_in_flight)
                         self._network_calls += 1
                     started = True
-                    _record_budget(rt, time.monotonic(), float(chunk.get("duration_sec", 0.0) or 0.0))
+                    self._record_usage(rt, dur)
                     normalized = _normalize_chunk_segments(self._call_node(node, chunk_path, language))
                     if not normalized["timed"] and not normalized["text"]:
                         raise AsrError("节点返回空转写", status=502)
@@ -1074,27 +1146,10 @@ class AsrRouter:
                 if err_text:
                     with self._lock:
                         self._errors.append(f"{node['name']}: {err_text}")
-                    attempts[idx] += 1
-                    if attempts[idx] <= self.max_retries and not state["stop"]:
-                        with queue_lock:
-                            queue.append(idx)
-                    else:
-                        with pending_lock:
-                            state["remaining"] -= 1
-                            pending_cv.notify_all()
+                    _requeue_or_fail(idx)
 
-        plan_caps: dict[str, int] = {}
-        for pname, plist in plan_chunks_map.items():
-            cap = 0
-            for n in lang_nodes:
-                ts_mode = str(n.get("timestamp_mode") or "segment")
-                if pname == "timed" and ts_mode == "none":
-                    continue
-                if pname == "short" and ts_mode != "none":
-                    continue
-                cap += max(1, int(n.get("max_concurrency", 1)))
-            plan_caps[pname] = cap
-        worker_count = min(self.max_global_concurrency, max(1, sum(plan_caps.values())), max(1, n_chunks))
+        total_cap = sum(max(1, int(n.get("max_concurrency", 1))) for n in lang_nodes)
+        worker_count = min(self.max_global_concurrency, max(1, total_cap), max(1, len(items)))
         threads = [threading.Thread(target=_worker, name=f"asr-worker-{i}", daemon=True) for i in range(worker_count)]
         for t in threads:
             t.start()
@@ -1108,35 +1163,37 @@ class AsrRouter:
         if cancel_event is not None and cancel_event.is_set():
             return {"ok": False, "subtitles": [], "error": "任务已取消", "source": "在线免费 ASR 轮换池", "stats": {}}
 
-        selected_plan = ""
-        for pname in ("timed", "short"):
-            if pname in plan_chunks_map:
-                plist = plan_chunks_map[pname]
-                indices = [i for i, ch in enumerate(chunks) if ch.get("plan") == pname]
-                if indices and all(i in results for i in indices):
-                    selected_plan = pname
-                    break
+        active = sorted((i for i, ch in enumerate(items) if not ch.get("cancelled")),
+                        key=lambda i: (items[i]["start_sec"], items[i]["end_sec"]))
+        complete = bool(active) and all(i in results for i in active)
         stats = {
-            "plans": {k: len(v) for k, v in plan_chunks_map.items()},
+            "plans": {plan_name: n_base},
             "completed": len(results),
-            "total_chunks": n_chunks,
-            "selected_plan": selected_plan,
+            "total_chunks": len(active),
+            "selected_plan": plan_name if complete else "",
             "network_calls": self._network_calls,
             "cache_hits": self._cache_hits,
+            "dynamic_splits": self._dynamic_splits,
             "global_peak_concurrency": self._global_peak,
             "node_peak_concurrency": {nid: rt["peak_in_flight"] for nid, rt in self._runtime.items()},
+            "node_requests": {nid: rt["requests"] for nid, rt in self._runtime.items()},
+            "node_audio_sec": {nid: round(rt["audio_sec"], 3) for nid, rt in self._runtime.items()},
             "node_errors": list(self._errors)[:20],
             "audio_cached": bool(audio_meta.get("cached")),
             "audio_sha256": audio_sha,
             "duration_sec": round(duration_sec, 3),
         }
-        if not selected_plan:
+        if not complete:
             err = "；".join(dict.fromkeys(self._errors[:4])) or "ASR 轮换池全部节点不可用"
             return {"ok": False, "subtitles": [], "error": _sanitize_error_text(err, tuple(str(n.get("api_key") or "") for n in self._nodes)),
                     "source": "在线免费 ASR 轮换池", "stats": stats}
-        chosen_indices = [i for i, ch in enumerate(chunks) if ch.get("plan") == selected_plan]
-        chosen_chunks = [chunks[i] for i in chosen_indices]
-        chosen_results = {j: results[i] for j, i in enumerate(chosen_indices)}
+        chosen_chunks: list[dict[str, Any]] = []
+        for idx in active:
+            chunk = dict(items[idx])
+            chunk["overlap_prev_sec"] = 0.0 if not chosen_chunks else round(
+                max(0.0, float(chosen_chunks[-1]["end_sec"]) - float(chunk["start_sec"])), 3)
+            chosen_chunks.append(chunk)
+        chosen_results = {j: results[idx] for j, idx in enumerate(active)}
         merged = merge_chunk_results(chosen_chunks, chosen_results)
         if not merged:
             return {"ok": False, "subtitles": [], "error": "ASR 未返回有效字幕文本", "source": "在线免费 ASR 轮换池", "stats": stats}

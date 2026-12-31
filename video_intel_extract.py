@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-视频内容多模态提取工具（本地优先、省词元原型 0.1.3-alpha.2）
+视频内容多模态提取工具（本地优先、省词元原型 0.1.3-alpha.3）
 管线流程：
 1. 低帧率扫描 + 像素差值/感知哈希去重 + 大跳变区间二分补帧 + 稳定性/清晰度过滤
 2. 本地离线 RapidOCR 提取画面文字，按文本相似度去重
@@ -38,7 +38,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-APP_VERSION = "0.1.3-alpha.2"
+APP_VERSION = "0.1.3-alpha.3"
 # 底部硬字幕物理隔离带（占画面底部 22%，位于要求的 20%–25% 区间内）。
 HARD_SUB_BAND = (0.78, 1.0)
 CONTENT_ROI_BOTTOM_RATIO = 0.22

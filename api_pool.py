@@ -659,6 +659,8 @@ class ApiPoolClient:
         self._lock = threading.Lock()
         self._cooldowns: dict[str, float] = {}
         self._last_call_ts: dict[str, float] = {}
+        self._asr_request_times: dict[str, list[float]] = {}
+        self._asr_audio_times: dict[str, list[tuple[float, float]]] = {}
         self._no_extra_body: set[str] = set()
         self._google_minimal_unsupported: set[str] = set()
 
@@ -673,6 +675,45 @@ class ApiPoolClient:
         with self._lock:
             return dict(self._cooldowns)
 
+    def mark_cooldown(self, node_id: str, seconds: float) -> None:
+        """线程安全地写入冷却截止时刻（epoch 秒），供文本/视觉/ASR 节点共用。"""
+        with self._lock:
+            until = time.time() + max(0.0, float(seconds))
+            self._cooldowns[node_id] = max(self._cooldowns.get(node_id, 0.0), until)
+
+    def is_cooling(self, node_id: str) -> bool:
+        with self._lock:
+            return self._cooldowns.get(node_id, 0.0) > time.time()
+
+    def asr_budget_blocked(self, node: dict[str, Any], audio_sec: float) -> bool:
+        """ASR 滚动预算（RPM/RPD/ASH/ASD），状态挂在客户端上跨任务保留。"""
+        nid = str(node.get("id") or "")
+        rpm = int(node.get("rpm_limit") or 0)
+        rpd = int(node.get("rpd_limit") or 0)
+        ash = int(node.get("ash_limit") or 0)
+        asd = int(node.get("asd_limit") or 0)
+        with self._lock:
+            now = time.time()
+            reqs = [t for t in self._asr_request_times.get(nid, []) if now - t < 86400.0]
+            self._asr_request_times[nid] = reqs
+            auds = [(t, s) for t, s in self._asr_audio_times.get(nid, []) if now - t < 86400.0]
+            self._asr_audio_times[nid] = auds
+            if rpm and sum(1 for t in reqs if now - t < 60.0) >= rpm:
+                return True
+            if rpd and len(reqs) >= rpd:
+                return True
+            if ash and sum(s for t, s in auds if now - t < 3600.0) + audio_sec > ash:
+                return True
+            if asd and sum(s for _t, s in auds) + audio_sec > asd:
+                return True
+        return False
+
+    def record_asr_usage(self, node_id: str, audio_sec: float) -> None:
+        with self._lock:
+            now = time.time()
+            self._asr_request_times.setdefault(node_id, []).append(now)
+            self._asr_audio_times.setdefault(node_id, []).append((now, max(0.0, float(audio_sec))))
+
     def _effective_thinking(self, cfg: dict[str, Any], node: dict[str, Any], override: str | None) -> str:
         if override in ("off", "on"):
             return override
@@ -683,13 +724,10 @@ class ApiPoolClient:
         return nmode if nmode in _VALID_THINKING_MODES else "off"
 
     def _mark_cooldown(self, node_id: str, seconds: int) -> None:
-        with self._lock:
-            self._cooldowns[node_id] = max(self._cooldowns.get(node_id, 0), time.time() + max(1, seconds))
+        self.mark_cooldown(node_id, max(1.0, float(seconds)))
 
     def _is_cooling(self, node_id: str) -> bool:
-        with self._lock:
-            until = self._cooldowns.get(node_id, 0.0)
-            return until > time.time()
+        return self.is_cooling(node_id)
 
     def _http_post_json(
         self,
@@ -1000,6 +1038,9 @@ class ApiPoolClient:
                     if ex["id"] == donor_id and ex.get("api_key") and _is_same_platform(norm, ex):
                         norm["api_key"] = ex["api_key"]
                         break
+        caps = set(norm.get("capabilities") or [])
+        if "asr" in caps and "text" not in caps and "vision" not in caps:
+            return self._test_asr_node(norm)
         tmode = self._effective_thinking(cfg, norm, thinking_override)
         t0 = time.perf_counter()
         try:
@@ -1042,3 +1083,45 @@ class ApiPoolClient:
                 "model": norm["model"],
                 "message": f"连接失败（{type(exc).__name__}，{ms} ms）",
             }
+
+    def _test_asr_node(self, norm: dict[str, Any]) -> dict[str, Any]:
+        """纯 ASR 节点用 0.5s 测试音探测听写端点，绝不请求 /chat/completions。"""
+        protocol = str(norm.get("protocol") or "openai")
+        model = str(norm.get("model") or "")
+        base_url = str(norm.get("base_url") or "").strip()
+        key = str(norm.get("api_key") or "")
+        t0 = time.perf_counter()
+
+        def _fail(message: str, status: int | None = None) -> dict[str, Any]:
+            ms = int(round((time.perf_counter() - t0) * 1000))
+            if key:
+                message = message.replace(key, "[REDACTED]")
+            out: dict[str, Any] = {"ok": False, "latency_ms": ms, "protocol": protocol, "model": model,
+                                   "message": _sanitize_error_text(message, (key,))}
+            if status is not None:
+                out["http_status"] = int(status)
+            return out
+
+        if not base_url:
+            return _fail("节点缺少 base_url")
+        if protocol == "native_cloudflare" and "{account_id}" in base_url:
+            return _fail("Cloudflare 节点缺少 account_id：请将 base_url 中的 {account_id} 替换为真实账户 ID 后重试")
+        if not model:
+            return _fail("节点缺少 model")
+        if not key and norm.get("provider") != "local":
+            return _fail("节点未配置 API Key")
+        try:
+            from asr_router import probe_asr_node
+
+            probe_asr_node(norm, timeout=15.0)
+            ms = int(round((time.perf_counter() - t0) * 1000))
+            return {"ok": True, "latency_ms": ms, "protocol": protocol, "model": model,
+                    "message": f"连通正常（{ms} ms，协议：{protocol}，模型：{model}）"}
+        except Exception as exc:
+            status = getattr(exc, "status", None)
+            detail = _sanitize_error_text(str(exc), (key,))
+            if status is not None:
+                return _fail(detail or f"HTTP {status}（{int(round((time.perf_counter() - t0) * 1000))} ms）",
+                             int(status))
+            ms = int(round((time.perf_counter() - t0) * 1000))
+            return _fail(f"连接失败（{type(exc).__name__}，{ms} ms）")
