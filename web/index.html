@@ -1,12 +1,12 @@
 <!doctype html>
-<html lang="zh-CN" data-page-scheme="dark" data-capsule-theme="proglow" data-glow-color="blue">
+<html lang="zh-CN" data-page-scheme="dark" data-capsule-theme="proglow" data-glow-color="blue" data-press-style="glow-inset" data-progress-shine="on" data-status-motion="typing" data-pull-mode="hover">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#17191e">
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="apple-touch-icon" href="/icon-192.png">
-  <title>哈基米省流 HaTLDW · 0.1.2</title>
+  <title>哈基米省流 HaTLDW · 0.1.2-alpha.3</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2032%2032%22%3E%3Crect%20width%3D%2232%22%20height%3D%2232%22%20rx%3D%228%22%20fill%3D%22%231d4ed8%22%2F%3E%3Crect%20x%3D%226%22%20y%3D%229%22%20width%3D%2220%22%20height%3D%2214%22%20rx%3D%223%22%20fill%3D%22none%22%20stroke%3D%22%23ffffff%22%20stroke-width%3D%222%22%2F%3E%3Cpath%20d%3D%22M13.5%2013l6%203-6%203z%22%20fill%3D%22%23ffffff%22%2F%3E%3C%2Fsvg%3E">
   <script>
     /* 首帧前同步读取偏好，避免浅色刷新先黑后白与按钮高亮冲突。 */
@@ -18,6 +18,18 @@
         if (['dark', 'light'].includes(prefs?.scheme)) root.dataset.pageScheme = prefs.scheme;
         if (['native', 'proglow'].includes(prefs?.texture)) root.dataset.capsuleTheme = prefs.texture;
         if (['blue', 'green', 'amber', 'red'].includes(prefs?.glow)) root.dataset.glowColor = prefs.glow;
+        if (['glow-inset', 'inset', 'glow'].includes(prefs?.pressStyle)) root.dataset.pressStyle = prefs.pressStyle;
+        if (typeof prefs?.progressShine === 'boolean') root.dataset.progressShine = prefs.progressShine ? 'on' : 'off';
+        if (['typing', 'instant'].includes(prefs?.statusMotion)) root.dataset.statusMotion = prefs.statusMotion;
+        if (['hover', 'always'].includes(prefs?.pullMode)) root.dataset.pullMode = prefs.pullMode;
+        for (const [key, css, max, unit, divisor] of [
+          ['glassBlur', '--vie-glass-blur', 36, 'px', 1],
+          ['glowStrength', '--vie-glow-strength', 100, '', 100],
+          ['shadowDepth', '--vie-shadow-depth', 100, '', 100],
+        ]) {
+          const value = Number(prefs?.params?.[key]);
+          if (Number.isFinite(value)) root.style.setProperty(css, Math.round(Math.max(0, Math.min(max, value))) / divisor + unit);
+        }
       } catch {}
       root.classList.add('vie-boot');
       const reveal = () => {
@@ -54,9 +66,9 @@
         </span>
         <div class="vie-brand-text">
           <h1>哈基米省流 HaTLDW</h1>
-          <span class="vie-version-pill" id="versionBadge">0.1.2</span>
+          <span id="versionBadge">0.1.2-alpha.3</span>
         </div>
-        <button type="button" class="vie-status-pill" id="healthPill" aria-live="polite">
+        <button type="button" class="vie-health-tag" id="healthPill" aria-live="polite">
           <span class="vie-status-dot" aria-hidden="true"></span>
           <span id="healthText">检测中</span>
         </button>
@@ -78,9 +90,6 @@
           <button type="button" class="vie-swatch" data-glow="amber" aria-label="琥珀辉光" title="琥珀"></button>
           <button type="button" class="vie-swatch" data-glow="red" aria-label="红色辉光" title="红"></button>
         </div>
-        <script>
-          (function(){var r=document.documentElement;[['data-scheme','data-page-scheme'],['data-texture','data-capsule-theme'],['data-glow','data-glow-color']].forEach(function(m){var b=document.querySelector('['+m[0]+'="'+r.getAttribute(m[1])+'"]');if(b)b.classList.add('is-active');});})();
-        </script>
         <div class="vie-topbar-actions" role="group" aria-label="快捷配置入口">
           <button type="button" class="vie-soft-btn vie-btn-compact" id="openLibrary" title="处理队列 · 搜索与历史 Ctrl+K · 导出 · 追问"><span><span class="vie-long-label">处理</span>队列</span><span id="queueCount"></span></button>
           <button type="button" class="vie-soft-btn vie-btn-compact" id="openPoolBtn">
@@ -230,15 +239,16 @@
       <div class="vie-progress-hit">
         <div class="vie-progress-readout">
           <strong id="progressPct">0%</strong>
-          <span class="vie-log-status" id="logStatus" role="status">等待提取</span>
+          <span class="vie-log-status" id="logStatus" aria-hidden="true">等待提取</span>
+          <span id="logAnnouncement" class="vie-sr-only" role="status">等待提取</span>
           <span id="progressElapsed">0.0s</span>
         </div>
         <div class="vie-progress-track" role="progressbar" aria-label="提取进度" aria-valuenow="0">
           <div class="vie-progress-fill" id="progressFill"></div>
         </div>
       </div>
-      <div class="vie-log-pull">
-        <button type="button" id="toggleLogsBtn" aria-controls="logBox" aria-expanded="false">点击展开详细日志</button>
+      <div class="vie-disclosure-pull">
+        <button type="button" class="vie-disclosure-handle" id="toggleLogsBtn" aria-controls="logBox" aria-expanded="false">点击展开详细日志</button>
       </div>
       <div class="vie-log-body">
         <div class="vie-log-inner">
@@ -372,7 +382,9 @@
                   </div>
                   <div id="frameNoteEmpty" class="vie-frame-note-empty" hidden>本帧无额外画面文字或视觉描述</div>
                 </div>
-                <button type="button" id="frameNoteExpandBtn" class="vie-frame-note-expand" aria-expanded="false" aria-controls="frameNoteContent" hidden>展开全部</button>
+                <div class="vie-disclosure-pull" hidden>
+                  <button type="button" id="frameNoteExpandBtn" class="vie-disclosure-handle" aria-expanded="false" aria-controls="frameNoteContent">点击展开全部</button>
+                </div>
               </div>
               <div id="frameNoteMeta" role="tabpanel" class="vie-frame-note-body" hidden>
                 <dl id="frameMetadata" class="vie-meta-grid"></dl>
@@ -544,6 +556,10 @@
               <circle cx="12" cy="12" r="3"></circle>
             </svg>
             <span>视觉<span class="vie-long-label">与模型池</span></span>
+          </button>
+          <button type="button" role="tab" aria-selected="false" data-settings-tab="appearance" class="vie-settings-nav-btn" aria-label="外观与样式">
+            <svg viewBox="0 0 16 16" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><path d="M2.5 4h11m-11 4h11m-11 4h11M5 2.5v3m5 1v3m-4 1v3"/></svg>
+            <span>外观<span class="vie-long-label">与样式</span></span>
           </button>
           <button type="button" role="tab" aria-selected="false" data-settings-tab="auth" class="vie-settings-nav-btn">
             <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
@@ -910,6 +926,94 @@
                 <button type="button" class="vie-soft-btn vie-btn-compact" id="refreshModelsBtn">刷新检测</button>
               </div>
               <div class="vie-models-status" id="localModelsStatus">点击「刷新检测」查看本地离线 OCR / 视觉模型包状态。</div>
+            </div>
+          </section>
+
+          <section class="vie-settings-pane" data-settings-pane="appearance" hidden>
+            <div class="vie-group">
+              <strong>主题与配色</strong>
+              <div class="vie-drawer-row vie-choice">
+                <span class="vie-field-label">明暗模式</span>
+                <div class="vie-seg-ctrl" role="group" aria-label="明暗模式">
+                  <button type="button" data-scheme="dark">暗色</button>
+                  <button type="button" data-scheme="light">浅色</button>
+                </div>
+              </div>
+              <div class="vie-drawer-row vie-choice">
+                <span class="vie-field-label">面板质感</span>
+                <div class="vie-seg-ctrl" role="group" aria-label="面板质感">
+                  <button type="button" data-texture="native">原生</button>
+                  <button type="button" data-texture="proglow">Pro 辉光</button>
+                </div>
+              </div>
+              <div class="vie-drawer-row vie-choice">
+                <span class="vie-field-label">光效颜色</span>
+                <div class="vie-seg-ctrl" role="group" aria-label="光效颜色">
+                  <button type="button" data-glow="blue">蓝</button>
+                  <button type="button" data-glow="green">绿</button>
+                  <button type="button" data-glow="amber">琥珀</button>
+                  <button type="button" data-glow="red">红</button>
+                </div>
+              </div>
+            </div>
+            <div class="vie-group">
+              <strong>玻璃与阴影</strong>
+              <div class="vie-drawer-row">
+                <span class="vie-field-label" id="glassBlurLabel">玻璃模糊度（px）</span>
+                <div class="vie-stepper" data-param="glassBlur" role="group" aria-labelledby="glassBlurLabel">
+                    <button type="button" class="vie-step-btn" data-dir="-1" aria-label="减少玻璃模糊度（px）"><svg viewBox="0 0 14 14" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><path d="M3 7h8"/></svg></button>
+                  <span class="vie-step-val" id="valGlassBlur">20</span>
+                    <button type="button" class="vie-step-btn" data-dir="1" aria-label="增加玻璃模糊度（px）"><svg viewBox="0 0 14 14" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><path d="M3 7h8M7 3v8"/></svg></button>
+                </div>
+              </div>
+              <div class="vie-drawer-row">
+                <span class="vie-field-label" id="glowStrengthLabel">光效强度（%）</span>
+                <div class="vie-stepper" data-param="glowStrength" role="group" aria-labelledby="glowStrengthLabel">
+                    <button type="button" class="vie-step-btn" data-dir="-1" aria-label="减少光效强度（%）"><svg viewBox="0 0 14 14" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><path d="M3 7h8"/></svg></button>
+                  <span class="vie-step-val" id="valGlowStrength">60</span>
+                    <button type="button" class="vie-step-btn" data-dir="1" aria-label="增加光效强度（%）"><svg viewBox="0 0 14 14" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><path d="M3 7h8M7 3v8"/></svg></button>
+                </div>
+              </div>
+              <div class="vie-drawer-row">
+                <span class="vie-field-label" id="shadowDepthLabel">浮窗投影强度（%）</span>
+                <div class="vie-stepper" data-param="shadowDepth" role="group" aria-labelledby="shadowDepthLabel">
+                    <button type="button" class="vie-step-btn" data-dir="-1" aria-label="减少浮窗投影强度（%）"><svg viewBox="0 0 14 14" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><path d="M3 7h8"/></svg></button>
+                  <span class="vie-step-val" id="valShadowDepth">60</span>
+                    <button type="button" class="vie-step-btn" data-dir="1" aria-label="增加浮窗投影强度（%）"><svg viewBox="0 0 14 14" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><path d="M3 7h8M7 3v8"/></svg></button>
+                </div>
+              </div>
+            </div>
+            <div class="vie-group">
+              <strong>动效与交互</strong>
+              <div class="vie-drawer-row vie-choice">
+                <span class="vie-field-label">按钮按压</span>
+                <div class="vie-seg-ctrl" role="group" aria-label="按钮按压">
+                  <button type="button" data-press-choice="glow-inset">凹陷微光</button>
+                  <button type="button" data-press-choice="inset">柔和凹陷</button>
+                  <button type="button" data-press-choice="glow">轻柔发光</button>
+                </div>
+              </div>
+              <div class="vie-drawer-row">
+                <label class="vie-field-label" for="progressShineToggle">进度条微光扫过</label>
+                <label class="vie-switch" for="progressShineToggle">
+                  <input type="checkbox" id="progressShineToggle" role="switch" checked>
+                  <span class="vie-switch-track" aria-hidden="true"></span>
+                </label>
+              </div>
+              <div class="vie-drawer-row vie-choice">
+                <span class="vie-field-label">状态文字</span>
+                <div class="vie-seg-ctrl" role="group" aria-label="状态文字">
+                  <button type="button" data-status-choice="typing">代码输入</button>
+                  <button type="button" data-status-choice="instant">静默直显</button>
+                </div>
+              </div>
+              <div class="vie-drawer-row vie-choice">
+                <span class="vie-field-label">展开把手</span>
+                <div class="vie-seg-ctrl" role="group" aria-label="展开把手">
+                  <button type="button" data-pull-choice="hover">悬停滑出</button>
+                  <button type="button" data-pull-choice="always">始终显示</button>
+                </div>
+              </div>
             </div>
           </section>
 

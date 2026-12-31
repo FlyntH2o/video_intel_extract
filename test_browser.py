@@ -81,7 +81,7 @@ class BrowserReview(unittest.TestCase):
         if path in ("", "app.js", "app.css"):
             route.fulfill(path=WEB / (path or "index.html"))
         elif path == "api/health":
-            route.fulfill(json={"ok": True, "version": "0.1.2", "ytdlp_available": True, "ocr_backend": "rapidocr", "ocr_device": "DirectML GPU"})
+            route.fulfill(json={"ok": True, "version": "0.1.2-alpha.3", "ytdlp_available": True, "ocr_backend": "rapidocr", "ocr_device": "DirectML GPU"})
         elif path == "api/pool":
             route.fulfill(json={"ok": True, "nodes": [], "available_count": 1, "vision_available_count": 1})
         elif path == "api/extract":
@@ -119,7 +119,7 @@ class BrowserReview(unittest.TestCase):
     def run_job(self, p):
         p.locator("#runBtn").click()
         p.wait_for_function("document.querySelector('#progressPct').textContent==='43%'")
-        self.assertIn("7/16", p.inner_text("#logStatus"))
+        p.wait_for_function("document.getElementById('logStatus').textContent.includes('7/16')")
         self.assertEqual(p.locator("#progressFill").evaluate(
             "el=>getComputedStyle(el,'::after').animationName"), "vie-progress-shine")
         p.wait_for_function("document.querySelector('#progressPct').textContent==='100%'")
@@ -173,7 +173,7 @@ class BrowserReview(unittest.TestCase):
         style = target.evaluate("el=>[getComputedStyle(el).filter,getComputedStyle(el).scale]")
         p.mouse.move(1,1)
         p.mouse.up()
-        self.assertEqual(style, ["none","none"] if disabled else ["brightness(0.8)", "0.97"], (selector, style))
+        self.assertEqual(style, ["none","none"] if disabled else ["none", "0.975"], (selector, style))
 
 
     def test_worker_and_tabs(self):
@@ -182,7 +182,7 @@ class BrowserReview(unittest.TestCase):
         from threading import Thread
         import mimetypes
         old, down, count = True, False, 1
-        version = '0.1.2'
+        version = '0.1.2-alpha.3'
         old_worker = b"""self.oninstall=e=>e.waitUntil(caches.open('vie-shell-alpha10-v1')
           .then(c=>c.put('/',new Response('stale alpha.10'))));
           self.onactivate=e=>e.waitUntil(self.clients.claim());"""
@@ -250,7 +250,7 @@ class BrowserReview(unittest.TestCase):
                 for page in pages:
                     self.assertEqual(page.evaluate('window.checks')[2]['percent'],42)
                 self.assertFalse([k for k in a.evaluate('caches.keys()') if k.startswith('vie-shell-')])
-                self.assertIn("vie-shell-0.1.2-v3", a.request.get(base + "sw.js").text())
+                self.assertIn("vie-shell-0.1.2-alpha3-v1", a.request.get(base + "sw.js").text())
                 a.fill('#videoUrlInput','保留输入')
                 b.reload()
                 b.click('#openLibrary')
@@ -334,8 +334,8 @@ class BrowserReview(unittest.TestCase):
                     with self.subTest(key=key):
                         if w==390:
                             p.locator("#themeToggle").tap()
-                        p.locator(f"[data-scheme={scheme}]").click()
-                        p.locator(f"[data-texture={theme}]").click()
+                        p.locator(f"#themeControls [data-scheme={scheme}]").click()
+                        p.locator(f"#themeControls [data-texture={theme}]").click()
                         if w==390:
                             p.locator("#themeToggle").tap()
                         self.assertEqual(p.get_attribute("html","data-page-scheme"),scheme)
@@ -386,16 +386,16 @@ class BrowserReview(unittest.TestCase):
         session=p.context.new_cdp_session(p)
         session.send("Input.dispatchTouchEvent",dict(type="touchStart",touchPoints=[dict(x=r["x"]+18,y=r["y"]+18)]))
         p.wait_for_timeout(120)
-        brightness=target.evaluate("el=>getComputedStyle(el).filter")
+        pressed=target.evaluate("el=>[getComputedStyle(el).filter,getComputedStyle(el).scale]")
         session.send("Input.dispatchTouchEvent",dict(type="touchEnd",touchPoints=[]))
         session.detach()
-        self.assertEqual(brightness,"brightness(0.8)")
+        self.assertEqual(pressed, ["none", "0.975"])
         p.wait_for_timeout(180)
         self.assertEqual(p.get_attribute("#frameRail","aria-valuenow"),"2")
         p.locator("#prevFrame").tap()
 
     def test_settings(self):
-        sections=["video","subtitles","comments","vision","auth"]
+        sections=["video","subtitles","comments","vision","appearance","auth"]
         for w,h in [(1280,800),(1440,900),(390,844)]:
             p=self.start(w,h)
             for scheme in ("dark","light"):
@@ -403,8 +403,8 @@ class BrowserReview(unittest.TestCase):
                     key=f"{w}-{scheme}-{texture}"
                     if w==390:
                         p.locator("#themeToggle").tap()
-                    p.locator(f"[data-scheme={scheme}]").click()
-                    p.locator(f"[data-texture={texture}]").click()
+                    p.locator(f"#themeControls [data-scheme={scheme}]").click()
+                    p.locator(f"#themeControls [data-texture={texture}]").click()
                     if w==390:
                         p.locator("#themeToggle").tap()
                     self.assertEqual(p.inner_text("#healthText"), "DirectML GPU")
@@ -422,7 +422,7 @@ class BrowserReview(unittest.TestCase):
                     self.assertRegex(d.evaluate("el=>getComputedStyle(el).boxShadow"), r"0px (22|26)px (60|72)px")
                     self.assertTrue(p.locator(".vie-app").evaluate("el=>el.inert"))
                     p.mouse.move(1,1)
-                    self.assertEqual(p.locator("[data-settings-tab]:visible").count(),5)
+                    self.assertEqual(p.locator("[data-settings-tab]:visible").count(),6)
                     self.assertEqual(d.bounding_box()["width"],820 if w>760 else 374)
                     nav=p.locator(".vie-settings-nav")
                     if w>760:
@@ -597,8 +597,9 @@ class BrowserReview(unittest.TestCase):
           return s.borderTopStyle==='solid' && s.borderTopColor!=='rgba(0, 0, 0, 0)' &&
             s.backgroundColor!=='rgba(0, 0, 0, 0)' && s.boxShadow==='none';
         }"""))
-        self.assertEqual(p.locator(".vie-sub-line[aria-current]").evaluate(
-            "el=>getComputedStyle(el).boxShadow"), "none")
+        shadow=p.locator(".vie-sub-line[aria-current]").evaluate("el=>getComputedStyle(el).boxShadow")
+        self.assertNotEqual(shadow, "none")
+        self.assertNotRegex(shadow, r"3px 0px.*inset")
         self.assertIn("分组", p.locator("#cueGroup .vie-dd-btn").inner_text())
         self.assertLessEqual(p.locator(".vie-frame-mark").count(), 16)
         rail = p.locator("#frameRail")
@@ -742,7 +743,7 @@ class BrowserReview(unittest.TestCase):
                 elapsed = strip.evaluate("""el=>new Promise(resolve=>{
                   const start=performance.now();
                   const observe=new MutationObserver(()=>{
-                    if (!el.classList.contains('is-log-hover')) return;
+                    if (!el.classList.contains('is-pull-hover')) return;
                     observe.disconnect();
                     resolve(performance.now()-start);
                   });
@@ -752,7 +753,7 @@ class BrowserReview(unittest.TestCase):
                 self.assertGreaterEqual(elapsed, 159)
                 self.assertLess(elapsed, 300)
                 strip.dispatch_event("pointerleave", {"pointerType": "mouse"})
-                self.assertFalse(strip.evaluate("e=>e.classList.contains('is-log-hover')"))
+                self.assertFalse(strip.evaluate("e=>e.classList.contains('is-pull-hover')"))
                 hit.hover()
                 p.wait_for_function("getComputedStyle(document.getElementById('toggleLogsBtn')).opacity==='1'")
                 btn.click()
@@ -786,8 +787,8 @@ class BrowserReview(unittest.TestCase):
         p.locator("#quickPopover button", has_text="精细").click()
         p.click("#openSettingsBtn")
         settings = p.locator(".vie-settings-body")
-        self.assertEqual(p.locator(".vie-stepper").count(), 9)
-        self.assertEqual(p.locator(".vie-stepper > .vie-step-wheel").count(), 9)
+        self.assertEqual(p.locator(".vie-stepper").count(), 12)
+        self.assertEqual(p.locator(".vie-stepper > .vie-step-wheel").count(), 12)
         p.click("[data-settings-tab=vision]")
         p.click("[data-vlm-source=pool]")
         wrap = p.locator('[data-param="vlmBatches"]')
@@ -832,6 +833,135 @@ class BrowserReview(unittest.TestCase):
         self.assertEqual(p.locator("#valVlmBatches").text_content(), "16")
         self.assertFalse(self.errors, self.errors)
 
+    def test_alpha3_materials_and_interaction(self):
+        p = self.start(1440,900)
+        self.data["keyframes"][0]["visual_desc"] = "足够长度的多行画面笔记。" * 55
+        p.evaluate("""() => {
+          window.statusFrames=[];
+          const line=document.getElementById('logStatus');
+          new MutationObserver(()=>statusFrames.push(line.textContent)).observe(line,{childList:true});
+        }""")
+        self.run_job(p)
+        root = p.locator("html")
+        self.assertIsNone(root.get_attribute("data-kbd-nav"))
+        self.assertEqual(p.locator("#runBtn").evaluate("el=>getComputedStyle(el).outlineStyle"), "none")
+        frames = p.evaluate("window.statusFrames")
+        status = "OCR 识别第 7/16 张"
+        self.assertIn(status, frames)
+        self.assertTrue(any(s and s != status and status.startswith(s) for s in frames), frames)
+        self.assertEqual(p.locator("#logStatus").evaluate("el=>getComputedStyle(el).transform"), "none")
+
+        p.locator('[data-star-cue="0"]').click()
+        p.click("label[for=onlyKeyCues]")
+        self.assertIsNone(root.get_attribute("data-kbd-nav"))
+        self.assertEqual(p.locator(".vie-key-filter .vie-switch-track").evaluate(
+            "el=>getComputedStyle(el).outlineStyle"), "none")
+        p.keyboard.press("Tab")
+        self.assertEqual(root.get_attribute("data-kbd-nav"), "1")
+        self.assertTrue(p.evaluate("""() => {
+          const el=document.activeElement, s=getComputedStyle(el);
+          return el.matches(':focus-visible') && s.outlineStyle==='none' && s.boxShadow.includes('0px 0px 0px 2px');
+        }"""))
+        p.locator('[data-star-cue="0"]').click()
+        self.assertIsNone(root.get_attribute("data-kbd-nav"))
+        self.assertFalse(p.locator("#onlyKeyCues").evaluate("el=>document.activeElement===el"))
+
+        geometry=p.evaluate("""() => {
+          const track=document.querySelector('.vie-key-filter .vie-switch-track');
+          const dot=getComputedStyle(track,'::after');
+          const y=new DOMMatrixReadOnly(dot.transform).m42;
+          const mid=s=>{const r=document.querySelector(s).getBoundingClientRect();return r.top+r.height/2;};
+          return {dot:Math.abs(parseFloat(dot.top)+y+parseFloat(dot.height)/2-track.offsetHeight/2),
+            label:Math.abs(mid('#runBtn svg')-mid('#runBtnLabel')),
+            bg:getComputedStyle(document.documentElement).backgroundColor===getComputedStyle(document.body).backgroundColor};
+        }""")
+        self.assertTrue(geometry["bg"])
+        self.assertLessEqual(geometry["dot"],.5)
+        self.assertLessEqual(geometry["label"],1)
+        p.uncheck("#onlyKeyCues")
+        p.locator("#runBtn").evaluate("el=>el.classList.add('is-pressed')")
+        press=p.locator("#runBtn").evaluate("""el=>{
+          const s=getComputedStyle(el);
+          return [s.filter,s.color,s.boxShadow,s.outlineStyle];
+        }""")
+        self.assertEqual(press[:2],["none","rgb(255, 255, 255)"])
+        self.assertIn("inset",press[2])
+        self.assertEqual(press[3],"none")
+        p.locator("#runBtn").evaluate("el=>el.classList.remove('is-pressed')")
+
+        card=p.locator("#frameNoteCard")
+        card.hover()
+        p.wait_for_function("getComputedStyle(document.getElementById('frameNoteExpandBtn')).opacity==='1'")
+        btn=p.locator("#frameNoteExpandBtn")
+        self.assertAlmostEqual(btn.evaluate("e=>e.getBoundingClientRect().x+e.offsetWidth/2"),
+            card.evaluate("e=>e.getBoundingClientRect().x+e.clientWidth/2"),delta=2)
+        btn.click()
+        self.assertEqual(btn.text_content(),"点击收起")
+        p.wait_for_function("document.getElementById('frameNoteContent').clientHeight>113")
+        btn.click()
+        p.wait_for_function("document.getElementById('frameNoteContent').clientHeight<=113")
+        self.assertEqual(btn.text_content(),"点击展开全部")
+        self.assertTrue(p.evaluate("""() => {
+          const style=s=>getComputedStyle(document.querySelector(s));
+          const well=style('#videoUrlInput');
+          return ['.vie-hero-mode','.vie-sub-toolbar-left','.vie-sub-toolbar-right'].every(
+            s=>['backgroundColor','borderTopColor','boxShadow'].every(k=>style(s)[k]===well[k]));
+        }"""))
+        p.click("#openSettingsBtn")
+        self.assertTrue(p.evaluate("""() => {
+          const style=s=>getComputedStyle(document.querySelector(s));
+          const well=style('#videoUrlInput'), input=style('#cookiesFileInput');
+          return input.boxShadow===well.boxShadow && input.boxShadow.includes('inset') &&
+             input.backgroundImage==='none';
+        }"""))
+        self.assertFalse(self.errors,self.errors)
+
+    def test_alpha3_appearance_first_paint_and_reset(self):
+        p = self.start(1440,900)
+        panel=p.locator('[data-settings-pane=appearance]')
+        p.click("#openSettingsBtn")
+        p.click('[data-settings-tab=appearance]')
+        self.assertEqual(panel.locator(".vie-stepper").count(),3)
+        panel.locator('[data-scheme=light]').click()
+        panel.locator('[data-texture=native]').click()
+        panel.locator('[data-glow=amber]').click()
+        panel.locator('[data-press-choice=glow]').click()
+        p.uncheck("#progressShineToggle")
+        panel.locator('[data-status-choice=instant]').click()
+        panel.locator('[data-pull-choice=always]').click()
+        for key in ("glassBlur","glowStrength","shadowDepth"):
+            panel.locator(f'[data-param={key}] [data-dir="1"]').click()
+        for attr,value in (("scheme","light"),("texture","native"),("glow","amber")):
+            self.assertEqual(p.locator(f"#themeControls [data-{attr}={value}]").get_attribute("aria-pressed"),"true")
+        p.add_init_script("""(() => {
+          const observer=new MutationObserver(()=>{
+            if (!document.getElementById('startupCover')) return;
+            const r=document.documentElement;
+            window.firstAppearance=[r.dataset.pageScheme,r.dataset.capsuleTheme,r.dataset.glowColor,
+              r.dataset.pressStyle,r.dataset.progressShine,r.dataset.statusMotion,r.dataset.pullMode,
+              r.style.getPropertyValue('--vie-glass-blur'),r.style.getPropertyValue('--vie-glow-strength'),
+              r.style.getPropertyValue('--vie-shadow-depth')];
+            observer.disconnect();
+          });
+          observer.observe(document,{subtree:true,childList:true});
+        })()""")
+        p.reload()
+        p.wait_for_selector("#startupCover",state="detached")
+        self.assertEqual(p.evaluate("window.firstAppearance"),
+            ["light","native","amber","glow","off","instant","always","22px","0.7","0.7"])
+        p.mouse.move(0,0)
+        self.assertEqual(p.locator("#toggleLogsBtn").evaluate("el=>getComputedStyle(el).opacity"),"1")
+        p.click("#openSettingsBtn")
+        p.click('[data-settings-tab=appearance]')
+        self.assertFalse(p.is_checked("#progressShineToggle"))
+        self.assertEqual(panel.locator(".vie-step-val").all_text_contents(),["22","70","70"])
+        p.click("#resetParamsBtn")
+        self.assertEqual(panel.locator(".vie-step-val").all_text_contents(),["20","60","60"])
+        self.assertTrue(p.is_checked("#progressShineToggle"))
+        self.assertEqual(p.locator("html").get_attribute("data-pull-mode"),"hover")
+        self.assertEqual(p.locator("html").get_attribute("data-page-scheme"),"dark")
+        self.assertFalse(self.errors,self.errors)
+
     def test_vision(self):
         p=self.start(1280,800)
         for status, label in [("failed","识图失败"),("skipped","识图跳过"),("partial","识图 1/16 帧")]:
@@ -841,7 +971,7 @@ class BrowserReview(unittest.TestCase):
             if status=="partial":
                 self.data["keyframes"][0]["visual_desc"]="实测可见的画面描述"
             self.run_job(p)
-            self.assertIn(label,p.inner_text("#logStatus"))
+            p.wait_for_function("label=>document.getElementById('logStatus').textContent.includes(label)", arg=label)
             self.assertEqual(p.locator("#frameDescription").is_visible(),status=="partial")
         p.locator("#nextFrame").click()
         self.assertFalse(p.locator("#frameDescription").is_visible())

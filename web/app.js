@@ -40,6 +40,9 @@
     subReplyLimit: 20,
     ocrThreads: 4,
     vlmBatches: 16,
+    glassBlur: 20,
+    glowStrength: 60,
+    shadowDepth: 60,
   };
 
   const PARAM_SPECS = {
@@ -52,9 +55,20 @@
     subReplyLimit: { min: 0, max: 100, step: 5, decimals: 0, el: 'valSubReplyLimit' },
     ocrThreads: { min: 1, max: 12, step: 1, decimals: 0, el: 'valOcrThreads' },
     vlmBatches: { min: 4, max: 40, step: 1, decimals: 0, el: 'valVlmBatches' },
+    glassBlur: { min: 0, max: 36, step: 2, decimals: 0, el: 'valGlassBlur' },
+    glowStrength: { min: 0, max: 100, step: 10, decimals: 0, el: 'valGlowStrength' },
+    shadowDepth: { min: 0, max: 100, step: 10, decimals: 0, el: 'valShadowDepth' },
   };
 
   const PREFS_STORAGE_KEY = 'vie_prefs_v1';
+  const APPEARANCE_FIELDS = [
+    ['data-scheme', 'data-page-scheme', 'dark'],
+    ['data-texture', 'data-capsule-theme', 'proglow'],
+    ['data-glow', 'data-glow-color', 'blue'],
+    ['data-press-choice', 'data-press-style', 'glow-inset'],
+    ['data-status-choice', 'data-status-motion', 'typing'],
+    ['data-pull-choice', 'data-pull-mode', 'hover'],
+  ];
 
   const getAiSetupPrompt = () => [
     '请帮我配置当前目录的 video_intel_extract 免费 API 轮换池（零硬编码密钥、不上传任何隐私文件）：',
@@ -113,6 +127,10 @@
         scheme: document.documentElement.getAttribute('data-page-scheme') || 'dark',
         texture: document.documentElement.getAttribute('data-capsule-theme') || 'proglow',
         glow: document.documentElement.getAttribute('data-glow-color') || 'blue',
+        pressStyle: document.documentElement.dataset.pressStyle,
+        progressShine: $('progressShineToggle').checked,
+        statusMotion: document.documentElement.dataset.statusMotion,
+        pullMode: document.documentElement.dataset.pullMode,
         quality: state.quality,
         biliCdn: state.biliCdn,
         preset: state.preset,
@@ -146,19 +164,6 @@
       if (!raw) return;
       const p = JSON.parse(raw);
       if (!p || typeof p !== 'object') return;
-      const root = document.documentElement;
-      if (p.scheme === 'dark' || p.scheme === 'light') {
-        root.setAttribute('data-page-scheme', p.scheme);
-        document.querySelectorAll('[data-scheme]').forEach((b) => setChoice(b, b.dataset.scheme === p.scheme));
-      }
-      if (p.texture === 'native' || p.texture === 'proglow') {
-        root.setAttribute('data-capsule-theme', p.texture);
-        document.querySelectorAll('[data-texture]').forEach((b) => setChoice(b, b.dataset.texture === p.texture));
-      }
-      if (['blue', 'green', 'amber', 'red'].includes(p.glow)) {
-        root.setAttribute('data-glow-color', p.glow);
-        document.querySelectorAll('[data-glow]').forEach((b) => setChoice(b, b.dataset.glow === p.glow));
-      }
       if (['480p', '720p', '1080p', 'best'].includes(p.quality)) {
         state.quality = p.quality;
         document.querySelectorAll('[data-quality]').forEach((b) => setChoice(b, b.dataset.quality === p.quality));
@@ -267,6 +272,10 @@
       output.previousElementSibling.disabled = val <= spec.min;
       output.nextElementSibling.disabled = val >= spec.max;
     }
+    const root = document.documentElement;
+    root.style.setProperty('--vie-glass-blur', state.params.glassBlur + 'px');
+    root.style.setProperty('--vie-glow-strength', state.params.glowStrength / 100);
+    root.style.setProperty('--vie-shadow-depth', state.params.shadowDepth / 100);
     updateStatusPills();
   }
 
@@ -416,7 +425,8 @@
 
   let settingsTrigger;
   const settingsTitles = {
-    video: '视频提取', subtitles: '字幕与导出', comments: '评论采集', vision: '视觉与模型池', auth: '登录态与 Cookies'
+    video: '视频提取', subtitles: '字幕与导出', comments: '评论采集', vision: '视觉与模型池',
+    appearance: '外观与样式', auth: '登录态与 Cookies'
   };
   function switchSettingsTab(tabName) {
     const target = Object.hasOwn(settingsTitles, tabName) && !(state.remote && tabName === 'auth') ? tabName : 'video';
@@ -775,28 +785,34 @@
     });
   }
 
+  function syncAppearanceControls(reset = false) {
+    const root = document.documentElement;
+    for (const [choice, attr, defaultValue] of APPEARANCE_FIELDS) {
+      if (reset) root.setAttribute(attr, defaultValue);
+      document.querySelectorAll('[' + choice + ']').forEach((btn) => {
+        setChoice(btn, btn.getAttribute(choice) === root.getAttribute(attr));
+      });
+    }
+    if (reset) root.dataset.progressShine = 'on';
+    $('progressShineToggle').checked = root.dataset.progressShine === 'on';
+  }
+
   function bindThemeControls() {
     const root = document.documentElement;
-    document.querySelectorAll('[data-scheme]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        root.setAttribute('data-page-scheme', btn.dataset.scheme);
-        document.querySelectorAll('[data-scheme]').forEach((b) => setChoice(b, b === btn));
-        savePreferences();
+    syncAppearanceControls();
+    for (const [choice, attr] of APPEARANCE_FIELDS) {
+      document.querySelectorAll('[' + choice + ']').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          root.setAttribute(attr, btn.getAttribute(choice));
+          syncAppearanceControls();
+          if (root.dataset.statusMotion === 'instant') finishStatus();
+          savePreferences();
+        });
       });
-    });
-    document.querySelectorAll('[data-texture]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        root.setAttribute('data-capsule-theme', btn.dataset.texture);
-        document.querySelectorAll('[data-texture]').forEach((b) => setChoice(b, b === btn));
-        savePreferences();
-      });
-    });
-    document.querySelectorAll('[data-glow]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        root.setAttribute('data-glow-color', btn.dataset.glow);
-        document.querySelectorAll('[data-glow]').forEach((b) => setChoice(b, b === btn));
-        savePreferences();
-      });
+    }
+    $('progressShineToggle').addEventListener('change', (event) => {
+      root.dataset.progressShine = event.target.checked ? 'on' : 'off';
+      savePreferences();
     });
   }
 
@@ -1056,6 +1072,7 @@
     $('resetParamsBtn').addEventListener('click', () => {
       $('qualityInlineTip').hidden = true;
       state.params = { ...DEFAULT_PARAMS };
+      syncAppearanceControls(true);
       state.quality = '720p';
       state.biliCdn = 'overseas';
       state.subtitlePriority = 'hard_first';
@@ -1141,13 +1158,39 @@
     if (follow) box.scrollTop = box.scrollHeight;
   }
 
-  function showStatus(text) {
-    if (latestStatus === text) return;
-    latestStatus = text;
+  let statusFrame;
+  const reducedStatusMotion = matchMedia('(prefers-reduced-motion: reduce)');
+  function finishStatus() {
+    cancelAnimationFrame(statusFrame);
     const line = $('logStatus');
-    line.textContent = text;
-    if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
-      line.animate([{opacity:0.35, transform:'translateY(4px)'},{opacity:1,transform:'none'}], {duration:160});
+    line.classList.remove('is-typing');
+    if (latestStatus) line.textContent = latestStatus;
+  }
+
+  function showStatus(text, direct = false) {
+    if (latestStatus === text && !direct) return;
+    latestStatus = text;
+    $('logAnnouncement').textContent = text;
+    if (direct || reducedStatusMotion.matches || document.documentElement.dataset.statusMotion === 'instant') {
+      finishStatus();
+    } else {
+      cancelAnimationFrame(statusFrame);
+      const line = $('logStatus');
+      const chars = Array.from(text);
+      const started = performance.now();
+      const duration = Math.min(chars.length * 18, 360);
+      line.textContent = '';
+      line.classList.add('is-typing');
+      const type = (now) => {
+        if (now - started >= duration) {
+          finishStatus();
+          return;
+        }
+        const visible = chars.slice(0, Math.max(1, Math.floor(chars.length * (now - started) / duration))).join('');
+        if (line.textContent !== visible) line.textContent = visible;
+        statusFrame = requestAnimationFrame(type);
+      };
+      statusFrame = requestAnimationFrame(type);
     }
     renderLogBox();
   }
@@ -1169,20 +1212,24 @@
     showStatus(message);
   }
 
+  function bindDisclosureHover(container) {
+    let timer;
+    container.addEventListener('pointerenter', (event) => {
+      if (event.pointerType !== 'mouse') return;
+      clearTimeout(timer);
+      timer = setTimeout(() => container.classList.add('is-pull-hover'), 160);
+    });
+    container.addEventListener('pointerleave', () => {
+      clearTimeout(timer);
+      container.classList.remove('is-pull-hover');
+    });
+  }
+
   function bindLogs() {
     const strip = document.querySelector('.vie-progress-strip');
     const btn = $('toggleLogsBtn');
     const box = $('logBox');
-    let hoverTimer;
-    strip.addEventListener('pointerenter', (event) => {
-      if (event.pointerType !== 'mouse') return;
-      clearTimeout(hoverTimer);
-      hoverTimer = setTimeout(() => strip.classList.add('is-log-hover'), 160);
-    });
-    strip.addEventListener('pointerleave', () => {
-      clearTimeout(hoverTimer);
-      strip.classList.remove('is-log-hover');
-    });
+    bindDisclosureHover(strip);
     function toggleLogs() {
       const expanded = box.inert;
       if (!expanded && box.contains(document.activeElement)) btn.focus({ preventScroll: true });
@@ -1346,23 +1393,20 @@
     });
     if ($('frameNoteSummary')) $('frameNoteSummary').hidden = next !== 'summary';
     if ($('frameNoteMeta')) $('frameNoteMeta').hidden = next !== 'meta';
+    if (next === 'summary') updateFrameNoteExpandState();
   }
 
   function updateFrameNoteExpandState() {
     const content = $('frameNoteContent');
     const btn = $('frameNoteExpandBtn');
-    if (!content || !btn) return;
+    if (!content.clientWidth) return;
     const expanded = content.classList.contains('is-expanded');
-    if (expanded) {
-      btn.hidden = false;
-      btn.textContent = '收起';
-      btn.setAttribute('aria-expanded', 'true');
-      return;
-    }
-    const overflow = content.scrollHeight > content.clientHeight + 4;
-    btn.hidden = !overflow;
-    btn.textContent = '展开全部';
-    btn.setAttribute('aria-expanded', 'false');
+    const limit = parseFloat(getComputedStyle(content).getPropertyValue('--vie-note-limit'));
+    const height = content.scrollHeight;
+    content.style.setProperty('--vie-note-expanded', height + 'px');
+    btn.parentElement.hidden = !expanded && height <= limit + 4;
+    btn.textContent = expanded ? '点击收起' : '点击展开全部';
+    btn.setAttribute('aria-expanded', String(expanded));
   }
 
   function nearestIndex(times, time, intervals) {
@@ -1710,7 +1754,9 @@
           else review.starred.add(key);
         }
         updateCueMarks();
-        if (filter.checked && marked) filter.focus({ preventScroll: true });
+        if (filter.checked && marked && document.documentElement.dataset.kbdNav === '1') {
+          filter.focus({ preventScroll: true });
+        }
         return;
       }
       const row = e.target.closest('[data-cue]');
@@ -2002,7 +2048,7 @@
         appendLogs(data.logs);
         if (data.ocr_device) $('healthText').textContent = data.ocr_device;
         $('skipVlmBtn').hidden = !(data.can_skip_vlm && data.status === 'running');
-        if (data.vlm_cooling_down) $('logStatus').textContent = '视觉模型冷却中，可跳过识图';
+        if (data.vlm_cooling_down) showStatus('视觉模型冷却中，可跳过识图');
         if (data.status === 'done') {
           finish('', data.result?.timings?.total_sec);
           renderResults(data.result);
@@ -2666,7 +2712,9 @@
     document.querySelectorAll('[data-frame-note-tab]').forEach((btn) => {
       btn.addEventListener('click', () => switchFrameNoteTab(btn.dataset.frameNoteTab));
     });
-    $('frameNoteExpandBtn')?.addEventListener('click', () => {
+    bindDisclosureHover($('frameNoteCard'));
+    window.addEventListener('resize', updateFrameNoteExpandState);
+    $('frameNoteExpandBtn').addEventListener('click', () => {
       const content = $('frameNoteContent');
       if (!content) return;
       content.classList.toggle('is-expanded');
@@ -2847,12 +2895,20 @@
 
   // 触屏滚动或取消时及时释放按压态，避免移动端悬停粘住。
   function bindPressFeedback() {
+    const root = document.documentElement;
+    const keyboardKeys = ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End'];
+    document.addEventListener('keydown', (event) => {
+      const editable = event.target.isContentEditable ||
+        event.target.matches?.('textarea,input:not([type=checkbox],[type=radio],[type=range],[type=file],[type=button])');
+      if (event.key === 'Tab' || (!editable && keyboardKeys.includes(event.key))) root.dataset.kbdNav = '1';
+    }, true);
     const pressed = new Map();
     function release(id) {
       pressed.get(id)?.classList.remove('is-pressed');
       pressed.delete(id);
     }
     document.addEventListener('pointerdown', e => {
+      delete root.dataset.kbdNav;
       if (e.pointerType === 'mouse') return;
       const btn = e.target.closest('button,a.vie-soft-btn,[role=button],summary,.vie-switch,.vie-dropzone');
       if (!btn || btn.matches(':disabled,.is-disabled,[aria-disabled=true],:has(input:disabled)')) return;
@@ -3094,7 +3150,7 @@
         showFrame(floorFrameIndex(review.times,hit.sec));
         markText($('tabFrames'),word);
       }
-      showStatus(hit.kind === 'url' ? hit.title+' · '+hit.url : data.result.video_name || '已完成');
+      showStatus(hit.kind === 'url' ? hit.title+' · '+hit.url : data.result.video_name || '已完成', Boolean(word));
       markText($('logStatus'),word);
       markText($('markdownPre'),word);
     } catch (e) { setError(e.message); libError(e.message); }
@@ -3627,6 +3683,7 @@
     renderPresetUI(state.preset === 'custom' ? 'custom' : detectPreset());
     renderRecommendedModels();
     bindPressFeedback();
+    reducedStatusMotion.addEventListener('change', (event) => { if (event.matches) finishStatus(); });
     bindReview();
     bindLightbox();
     bindLogs();
