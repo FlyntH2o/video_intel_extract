@@ -2385,18 +2385,15 @@
       prioIn.max = '999';
       prioIn.addEventListener('input', () => { n.priority = Number(prioIn.value || 50); });
 
-      const thSel = document.createElement('select');
-      thSel.className = 'vie-input';
-      thSel.setAttribute('aria-label','节点思考模式');
+      const thSel = document.createElement('div');
+      thSel.className = 'vie-dd-compact';
       prioIn.setAttribute('aria-label','优先级');
       keyIn.setAttribute('aria-label','节点密钥');
-      for (const [val, lbl] of [['off', '关思考'], ['on', '开思考'], ['auto', '默认']]) {
-        const op = document.createElement('option');
-        op.value = val;
-        op.textContent = lbl;
-        if ((n.thinking_mode || 'off') === val) op.selected = true;
-        thSel.append(op);
-      }
+      buildDropdown(thSel, [
+        { value: 'off', label: '关思考' },
+        { value: 'on', label: '开思考' },
+        { value: 'auto', label: '默认' },
+      ], '节点思考模式', n.thinking_mode || 'off');
       thSel.addEventListener('change', () => { n.thinking_mode = thSel.value; });
 
       const testBtn = document.createElement('button');
@@ -3161,7 +3158,306 @@
     };
   }
 
+  /* 纯 DOM 毛玻璃下拉：菜单进入 Top Layer（popover），替代全部原生 select。 */
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+  let openDropdown = null;
+
+  function closeOpenDropdown(restoreFocus = false) {
+    if (!openDropdown) return;
+    const { btn, menu } = openDropdown;
+    openDropdown = null;
+    menu.classList.remove('is-open');
+    try { if (menu.matches(':popover-open')) menu.hidePopover(); } catch (_) { /* 无 popover 支持时忽略 */ }
+    btn.setAttribute('aria-expanded', 'false');
+    if (restoreFocus) btn.focus({ preventScroll: true });
+  }
+
+  function buildDropdown(host, items, label, initial) {
+    host.classList.add('vie-dd');
+    host.options = items;
+    let cur = items.find((o) => o.value === String(initial)) || items[0] || null;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'vie-dd-btn';
+    btn.setAttribute('aria-haspopup', 'listbox');
+    btn.setAttribute('aria-expanded', 'false');
+    if (label) btn.setAttribute('aria-label', label);
+    const txt = document.createElement('span');
+    txt.className = 'vie-dd-text';
+    txt.textContent = cur ? cur.label : '';
+    const chev = document.createElementNS(SVG_NS, 'svg');
+    chev.setAttribute('viewBox', '0 0 24 24');
+    chev.setAttribute('width', '14');
+    chev.setAttribute('height', '14');
+    chev.setAttribute('fill', 'none');
+    chev.setAttribute('stroke', 'currentColor');
+    chev.setAttribute('stroke-width', '1.6');
+    chev.setAttribute('aria-hidden', 'true');
+    chev.classList.add('vie-dd-chev');
+    const chevPath = document.createElementNS(SVG_NS, 'path');
+    chevPath.setAttribute('d', 'M6 9l6 6 6-6');
+    chev.append(chevPath);
+    btn.append(txt, chev);
+    const menu = document.createElement('div');
+    menu.className = 'vie-dd-menu';
+    menu.setAttribute('role', 'listbox');
+    if (label) menu.setAttribute('aria-label', label);
+    if (typeof menu.showPopover === 'function') menu.setAttribute('popover', 'manual');
+    host.replaceChildren(btn, menu);
+
+    Object.defineProperty(host, 'value', {
+      configurable: true,
+      get: () => (cur ? cur.value : ''),
+      set: (v) => {
+        const o = items.find((x) => x.value === String(v));
+        if (!o) return;
+        cur = o;
+        txt.textContent = o.label;
+      },
+    });
+    Object.defineProperty(host, 'selectedOptions', { configurable: true, get: () => (cur ? [cur] : []) });
+
+    const optionButtons = () => [...menu.querySelectorAll('.vie-dd-opt:not(:disabled)')];
+    function choose(o) {
+      const changed = !cur || cur.value !== o.value;
+      cur = o;
+      txt.textContent = o.label;
+      closeOpenDropdown(true);
+      if (changed) host.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    function render() {
+      const frag = document.createDocumentFragment();
+      for (const o of items) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'vie-dd-opt';
+        b.setAttribute('role', 'option');
+        b.tabIndex = -1;
+        b.disabled = Boolean(o.disabled);
+        const selected = cur && cur.value === o.value;
+        b.setAttribute('aria-selected', String(Boolean(selected)));
+        b.textContent = o.label;
+        b.addEventListener('click', () => choose(o));
+        frag.append(b);
+      }
+      menu.replaceChildren(frag);
+    }
+    function position() {
+      const r = btn.getBoundingClientRect();
+      menu.style.minWidth = Math.max(96, Math.round(r.width)) + 'px';
+      menu.style.left = '0px';
+      menu.style.top = '0px';
+      const mh = Math.min(menu.scrollHeight, 260);
+      const below = window.innerHeight - r.bottom;
+      const top = below >= mh + 12 || below >= r.top ? r.bottom + 6 : r.top - mh - 6;
+      const mw = menu.offsetWidth;
+      const left = Math.max(8, Math.min(window.innerWidth - mw - 8, r.left));
+      menu.style.top = Math.max(8, Math.round(top)) + 'px';
+      menu.style.left = Math.round(left) + 'px';
+    }
+    function open() {
+      if (openDropdown && openDropdown.menu !== menu) closeOpenDropdown();
+      render();
+      menu.classList.add('is-open');
+      try { if (menu.hasAttribute('popover')) menu.showPopover(); } catch (_) { /* 已打开 */ }
+      position();
+      openDropdown = { btn, menu };
+      btn.setAttribute('aria-expanded', 'true');
+      (menu.querySelector('[aria-selected=true]:not(:disabled)') || optionButtons()[0])?.focus({ preventScroll: true });
+    }
+    btn.addEventListener('click', () => {
+      if (openDropdown && openDropdown.menu === menu) closeOpenDropdown(true);
+      else open();
+    });
+    btn.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        open();
+      }
+    });
+    menu.addEventListener('keydown', (e) => {
+      const opts = optionButtons();
+      const at = opts.indexOf(document.activeElement);
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        closeOpenDropdown(true);
+      } else if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        opts[Math.min(opts.length - 1, at + 1)]?.focus();
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        opts[Math.max(0, at - 1)]?.focus();
+      } else if (e.key === 'Home') {
+        e.preventDefault();
+        opts[0]?.focus();
+      } else if (e.key === 'End') {
+        e.preventDefault();
+        opts.at(-1)?.focus();
+      } else if (e.key === 'Tab') {
+        closeOpenDropdown();
+      }
+    });
+    return host;
+  }
+
+  function enhanceDropdowns() {
+    document.querySelectorAll('[data-options]').forEach((host) => {
+      const items = host.dataset.options.split(',').map((s) => {
+        const i = s.indexOf(':');
+        return { value: s.slice(0, i), label: s.slice(i + 1), disabled: false };
+      });
+      buildDropdown(host, items, host.dataset.label || '', host.dataset.value);
+    });
+    document.addEventListener('pointerdown', (e) => {
+      if (openDropdown && !openDropdown.menu.contains(e.target) && !openDropdown.btn.contains(e.target)) closeOpenDropdown();
+    }, true);
+    window.addEventListener('resize', () => closeOpenDropdown());
+    window.addEventListener('scroll', (e) => {
+      if (openDropdown && !openDropdown.menu.contains(e.target)) closeOpenDropdown();
+    }, true);
+  }
+
+  /* 原生 dialog 灯箱：1×–4× 滚轮/按钮缩放、拖拽平移、左右切帧。 */
+  const lightbox = { zoom: 1, x: 0, y: 0, drag: null };
+
+  function lbClampPan() {
+    const stage = $('lbStage');
+    const img = $('lbImage');
+    const maxX = Math.max(0, (img.offsetWidth * lightbox.zoom - stage.clientWidth) / 2);
+    const maxY = Math.max(0, (img.offsetHeight * lightbox.zoom - stage.clientHeight) / 2);
+    lightbox.x = Math.max(-maxX, Math.min(maxX, lightbox.x));
+    lightbox.y = Math.max(-maxY, Math.min(maxY, lightbox.y));
+  }
+
+  function lbApply() {
+    lbClampPan();
+    $('lbImage').style.transform = `translate(${lightbox.x}px, ${lightbox.y}px) scale(${lightbox.zoom})`;
+    $('lbReset').textContent = Math.round(lightbox.zoom * 100) + '%';
+    $('lbStage').classList.toggle('is-zoomed', lightbox.zoom > 1);
+    $('lbZoomIn').disabled = lightbox.zoom >= 4;
+    $('lbZoomOut').disabled = lightbox.zoom <= 1;
+  }
+
+  function lbSetZoom(next, cx = 0, cy = 0) {
+    const z = Math.max(1, Math.min(4, Number(next.toFixed(2))));
+    const ratio = z / lightbox.zoom;
+    lightbox.x = cx - (cx - lightbox.x) * ratio;
+    lightbox.y = cy - (cy - lightbox.y) * ratio;
+    lightbox.zoom = z;
+    if (z === 1) { lightbox.x = 0; lightbox.y = 0; }
+    lbApply();
+  }
+
+  function lbSync() {
+    const frame = review.frames[review.index];
+    if (!frame) return;
+    const time = clockLabel(review.times[review.index]);
+    $('lbImage').src = frame.frame_url;
+    $('lbImage').alt = '关键帧 ' + (review.index + 1) + '，' + time;
+    $('lbTime').textContent = time;
+    $('lbPos').textContent = '#' + (review.index + 1) + ' / ' + review.frames.length;
+    const cue = review.active ? Number(review.active.dataset.cue) : -1;
+    const text = (cue >= 0 && review.captions[cue] ? String(review.captions[cue].text || '') : '') ||
+      String(frame.subtitle_text || '') || String(frame.visual_desc || '');
+    $('lbCaption').textContent = text.trim().slice(0, 120);
+    $('lbPrev').disabled = review.index <= 0;
+    $('lbNext').disabled = review.index >= review.frames.length - 1;
+    lightbox.zoom = 1;
+    lightbox.x = 0;
+    lightbox.y = 0;
+    lbApply();
+  }
+
+  function lbStep(delta) {
+    const next = review.index + delta;
+    if (next < 0 || next >= review.frames.length) return;
+    showFrame(next);
+    lbSync();
+  }
+
+  function openLightbox() {
+    if (!review.frames.length || review.index < 0) return;
+    const dlg = $('lightbox');
+    lbSync();
+    if (!dlg.open) dlg.showModal();
+  }
+
+  function bindLightbox() {
+    const dlg = $('lightbox');
+    const stage = $('lbStage');
+    const img = $('frameImage');
+    img.tabIndex = 0;
+    img.setAttribute('role', 'button');
+    img.title = '点击放大查看';
+    img.addEventListener('click', openLightbox);
+    img.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        openLightbox();
+      }
+    });
+    $('lbClose').addEventListener('click', () => dlg.close());
+    dlg.addEventListener('click', (e) => { if (e.target === dlg) dlg.close(); });
+    $('lbPrev').addEventListener('click', () => lbStep(-1));
+    $('lbNext').addEventListener('click', () => lbStep(1));
+    $('lbZoomIn').addEventListener('click', () => lbSetZoom(lightbox.zoom + 0.5));
+    $('lbZoomOut').addEventListener('click', () => lbSetZoom(lightbox.zoom - 0.5));
+    $('lbReset').addEventListener('click', () => lbSetZoom(1));
+    stage.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      const r = stage.getBoundingClientRect();
+      const cx = e.clientX - r.left - r.width / 2;
+      const cy = e.clientY - r.top - r.height / 2;
+      lbSetZoom(lightbox.zoom * (e.deltaY < 0 ? 1.2 : 1 / 1.2), cx, cy);
+    }, { passive: false });
+    stage.addEventListener('dblclick', (e) => {
+      const r = stage.getBoundingClientRect();
+      lbSetZoom(lightbox.zoom > 1 ? 1 : 2, e.clientX - r.left - r.width / 2, e.clientY - r.top - r.height / 2);
+    });
+    stage.addEventListener('pointerdown', (e) => {
+      if (lightbox.zoom <= 1 || e.button !== 0) return;
+      lightbox.drag = { id: e.pointerId, sx: e.clientX, sy: e.clientY, ox: lightbox.x, oy: lightbox.y };
+      stage.setPointerCapture(e.pointerId);
+      stage.classList.add('is-dragging');
+    });
+    stage.addEventListener('pointermove', (e) => {
+      const d = lightbox.drag;
+      if (!d || d.id !== e.pointerId) return;
+      lightbox.x = d.ox + e.clientX - d.sx;
+      lightbox.y = d.oy + e.clientY - d.sy;
+      lbApply();
+    });
+    for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+      stage.addEventListener(type, (e) => {
+        if (lightbox.drag && lightbox.drag.id === e.pointerId) {
+          lightbox.drag = null;
+          stage.classList.remove('is-dragging');
+        }
+      });
+    }
+    dlg.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+        e.preventDefault();
+        e.stopPropagation();
+        lbStep(e.key === 'ArrowLeft' ? -1 : 1);
+      } else if (e.key === '+' || e.key === '=') {
+        lbSetZoom(lightbox.zoom + 0.5);
+      } else if (e.key === '-') {
+        lbSetZoom(lightbox.zoom - 0.5);
+      } else if (e.key === '0') {
+        lbSetZoom(1);
+      }
+    });
+    dlg.addEventListener('close', () => {
+      lightbox.drag = null;
+      $('lbImage').removeAttribute('src');
+      $('frameImage').focus({ preventScroll: true });
+    });
+  }
+
   function init() {
+    enhanceDropdowns();
     restoreSavedCookiePath();
     loadPreferences();
     renderParams();
@@ -3169,6 +3465,7 @@
     renderRecommendedModels();
     bindPressFeedback();
     bindReview();
+    bindLightbox();
     bindLogs();
     setVlmSourceUI(state.vlmSource);
     updateQualityLockUI();
@@ -3205,4 +3502,5 @@
   }
 
   init();
+  requestAnimationFrame(() => requestAnimationFrame(() => document.documentElement.classList.remove('vie-boot')));
 })();
