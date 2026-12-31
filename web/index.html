@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#17191e">
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="apple-touch-icon" href="/icon-192.png">
-  <title>哈基米省流 HaTLDW · 0.1.2-alpha.7</title>
+  <title>哈基米省流 HaTLDW · 0.1.2-alpha.8</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2032%2032%22%3E%3Crect%20width%3D%2232%22%20height%3D%2232%22%20rx%3D%228%22%20fill%3D%22%231d4ed8%22%2F%3E%3Crect%20x%3D%226%22%20y%3D%229%22%20width%3D%2220%22%20height%3D%2214%22%20rx%3D%223%22%20fill%3D%22none%22%20stroke%3D%22%23ffffff%22%20stroke-width%3D%222%22%2F%3E%3Cpath%20d%3D%22M13.5%2013l6%203-6%203z%22%20fill%3D%22%23ffffff%22%2F%3E%3C%2Fsvg%3E">
   <script>
     /* 首帧前同步读取偏好，避免浅色刷新先黑后白与按钮高亮冲突。 */
@@ -23,12 +23,19 @@
         if (typeof prefs?.progressShine === 'boolean') root.dataset.progressShine = prefs.progressShine ? 'on' : 'off';
         if (['typing', 'instant'].includes(prefs?.statusMotion)) root.dataset.statusMotion = prefs.statusMotion;
         if (['hover', 'always'].includes(prefs?.pullMode)) root.dataset.pullMode = prefs.pullMode;
-        for (const [key, css, max, unit, divisor] of [
-          ['glassBlur', '--vie-glass-blur', 36, 'px', 1],
-          ['glowStrength', '--vie-glow-strength', 100, '', 100],
-          ['shadowDepth', '--vie-shadow-depth', 100, '', 100],
+        const params = prefs?.params || {};
+        const legacyGlowRaw = params.glowStrength;
+        const legacyGlow = legacyGlowRaw === undefined || legacyGlowRaw === null || legacyGlowRaw === '' ? NaN : Number(legacyGlowRaw);
+        for (const [key, css, max, unit, divisor, legacy] of [
+          ['glassBlur', '--vie-glass-blur', 36, 'px', 1, false],
+          ['glowStrengthLight', '--vie-glow-strength-light', 100, '', 100, true],
+          ['glowStrengthDark', '--vie-glow-strength-dark', 100, '', 100, true],
+          ['surfaceShadowDepth', '--vie-surface-shadow-depth', 100, '', 100, false],
+          ['shadowDepth', '--vie-shadow-depth', 100, '', 100, false],
         ]) {
-          const value = Number(prefs?.params?.[key]);
+          const raw = params[key];
+          let value = raw === undefined || raw === null || raw === '' ? NaN : Number(raw);
+          if (legacy && !Number.isFinite(value) && Number.isFinite(legacyGlow)) value = legacyGlow;
           if (Number.isFinite(value)) root.style.setProperty(css, Math.round(Math.max(0, Math.min(max, value))) / divisor + unit);
         }
       } catch {}
@@ -67,7 +74,7 @@
         </span>
         <div class="vie-brand-text">
           <h1>哈基米省流 HaTLDW</h1>
-          <span id="versionBadge">0.1.2-alpha.7</span>
+          <span id="versionBadge">0.1.2-alpha.8</span>
         </div>
         <button type="button" class="vie-health-tag" id="healthPill" aria-live="polite">
           <span class="vie-status-dot" aria-hidden="true"></span>
@@ -1012,11 +1019,27 @@
                 </div>
               </div>
               <div class="vie-drawer-row">
-                <span class="vie-field-label" id="glowStrengthLabel">光效强度（%）</span>
-                <div class="vie-stepper" data-param="glowStrength" role="group" aria-labelledby="glowStrengthLabel">
-                    <button type="button" class="vie-step-btn" data-dir="-1" aria-label="减少光效强度（%）"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" aria-hidden="true" class="vie-ico" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/></svg></button>
-                  <span class="vie-step-val" id="valGlowStrength">60</span>
-                    <button type="button" class="vie-step-btn" data-dir="1" aria-label="增加光效强度（%）"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" aria-hidden="true" class="vie-ico" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M12 5v14"/></svg></button>
+                <span class="vie-field-label" id="glowStrengthLightLabel">浅色光效强度（%）</span>
+                <div class="vie-stepper" data-param="glowStrengthLight" role="group" aria-labelledby="glowStrengthLightLabel">
+                    <button type="button" class="vie-step-btn" data-dir="-1" aria-label="减少浅色光效强度（%）"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" aria-hidden="true" class="vie-ico" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/></svg></button>
+                  <span class="vie-step-val" id="valGlowStrengthLight">85</span>
+                    <button type="button" class="vie-step-btn" data-dir="1" aria-label="增加浅色光效强度（%）"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" aria-hidden="true" class="vie-ico" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M12 5v14"/></svg></button>
+                </div>
+              </div>
+              <div class="vie-drawer-row">
+                <span class="vie-field-label" id="glowStrengthDarkLabel">深色光效强度（%）</span>
+                <div class="vie-stepper" data-param="glowStrengthDark" role="group" aria-labelledby="glowStrengthDarkLabel">
+                    <button type="button" class="vie-step-btn" data-dir="-1" aria-label="减少深色光效强度（%）"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" aria-hidden="true" class="vie-ico" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/></svg></button>
+                  <span class="vie-step-val" id="valGlowStrengthDark">50</span>
+                    <button type="button" class="vie-step-btn" data-dir="1" aria-label="增加深色光效强度（%）"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" aria-hidden="true" class="vie-ico" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M12 5v14"/></svg></button>
+                </div>
+              </div>
+              <div class="vie-drawer-row">
+                <span class="vie-field-label" id="surfaceShadowDepthLabel">界面阴影强度（%）</span>
+                <div class="vie-stepper" data-param="surfaceShadowDepth" role="group" aria-labelledby="surfaceShadowDepthLabel">
+                    <button type="button" class="vie-step-btn" data-dir="-1" aria-label="减少界面阴影强度（%）"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" aria-hidden="true" class="vie-ico" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/></svg></button>
+                  <span class="vie-step-val" id="valSurfaceShadowDepth">100</span>
+                    <button type="button" class="vie-step-btn" data-dir="1" aria-label="增加界面阴影强度（%）"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" aria-hidden="true" class="vie-ico" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M12 5v14"/></svg></button>
                 </div>
               </div>
               <div class="vie-drawer-row">

@@ -2,7 +2,10 @@
 :root {
   --vie-control:36px;
   --vie-glass-blur:20px;
-  --vie-glow-strength:.6;
+  --vie-glow-strength-light:.85;
+  --vie-glow-strength-dark:.5;
+  --vie-glow-strength:var(--vie-glow-strength-dark,.5);
+  --vie-surface-shadow-depth:1;
   --vie-shadow-depth:.6;
   --vie-well-bg:var(--vie-inset);
   --vie-well-border:var(--vie-border);
@@ -11,8 +14,10 @@
   --vie-raised-border:var(--vie-step-7);
   --vie-press-color:color-mix(in srgb,var(--vie-ink) 5%,var(--vie-surface-raised));
   --vie-press-light:0;
-  --vie-press-inset:inset 0 2px 4px rgba(0,0,0,.24);
-  --vie-press-shade:var(--vie-press-inset),inset 0 -2px 7px rgba(var(--vie-glow-rgb),var(--vie-press-light));
+  --vie-press-inset:inset 0 1px 3px rgba(0,0,0,.30),inset 0 -1px 3px rgba(0,0,0,.30),inset 1px 0 3px rgba(0,0,0,.28),inset -1px 0 3px rgba(0,0,0,.28);
+  --vie-press-glow-1:calc(.08 + var(--vie-glow-strength) * .14);
+  --vie-press-glow-2:calc(.05 + var(--vie-glow-strength) * .10);
+  --vie-press-highlight:rgba(255,255,255,.14);
   --vie-ring:0 0 0 2px rgba(var(--vie-glow-rgb),.44);
   --vie-glow-rgb: 66, 133, 244;
   --vie-glow-rim-rgb: 114, 173, 255;
@@ -25,13 +30,23 @@
   --vie-font: "Google Sans Flex", "Google Sans", "Microsoft YaHei UI", "Segoe UI", system-ui, -apple-system, sans-serif;
 }
 
-html[data-glow-color="blue"] { --vie-glow-rgb: 66, 133, 244; --vie-glow-rim-rgb: 114, 173, 255; --vie-glow-text: #0b57d0; --vie-glow-tonal-ink: #dbeafe; --vie-control-ink-ratio: 82%; --vie-primary:#1A73E8; --vie-primary-hover:#1867D2; --vie-primary-active:#1558B0; }
-html[data-glow-color="green"] { --vie-glow-rgb: 52, 168, 83; --vie-glow-rim-rgb: 92, 204, 120; --vie-glow-text: #137333; --vie-glow-tonal-ink: #dcfce7; --vie-control-ink-ratio: 70%; --vie-primary:#188038; --vie-primary-hover:#157332; --vie-primary-active:#12632B; }
-html[data-glow-color="amber"] { --vie-glow-rgb: 245, 158, 11; --vie-glow-rim-rgb: 251, 206, 74; --vie-glow-text: #9a3412; --vie-glow-tonal-ink: #fef3c7; --vie-control-ink-ratio: 60%; --vie-primary:#B45309; --vie-primary-hover:#9A4508; --vie-primary-active:#823906; }
-html[data-glow-color="red"] { --vie-glow-rgb: 234, 67, 53; --vie-glow-rim-rgb: 242, 139, 130; --vie-glow-text: #b3261e; --vie-glow-tonal-ink: #fee2e2; --vie-control-ink-ratio: 82%; --vie-primary:#D93025; --vie-primary-hover:#C5221F; --vie-primary-active:#B31D1A; }
+html[data-glow-color="blue"] { --vie-glow-rgb: 66, 133, 244; --vie-glow-sec-rgb: 88, 198, 232; --vie-glow-rim-rgb: 114, 173, 255; --vie-glow-text: #0b57d0; --vie-glow-tonal-ink: #dbeafe; --vie-control-ink-ratio: 82%; --vie-primary:#1A73E8; --vie-primary-hover:#1867D2; --vie-primary-active:#1558B0; }
+html[data-glow-color="green"] { --vie-glow-rgb: 52, 168, 83; --vie-glow-sec-rgb: 86, 196, 150; --vie-glow-rim-rgb: 92, 204, 120; --vie-glow-text: #137333; --vie-glow-tonal-ink: #dcfce7; --vie-control-ink-ratio: 70%; --vie-primary:#188038; --vie-primary-hover:#157332; --vie-primary-active:#12632B; }
+html[data-glow-color="amber"] { --vie-glow-rgb: 245, 158, 11; --vie-glow-sec-rgb: 244, 114, 64; --vie-glow-rim-rgb: 251, 206, 74; --vie-glow-text: #9a3412; --vie-glow-tonal-ink: #fef3c7; --vie-control-ink-ratio: 60%; --vie-primary:#B45309; --vie-primary-hover:#9A4508; --vie-primary-active:#823906; }
+html[data-glow-color="red"] { --vie-glow-rgb: 234, 67, 53; --vie-glow-sec-rgb: 246, 133, 92; --vie-glow-rim-rgb: 242, 139, 130; --vie-glow-text: #b3261e; --vie-glow-tonal-ink: #fee2e2; --vie-control-ink-ratio: 82%; --vie-primary:#D93025; --vie-primary-hover:#C5221F; --vie-primary-active:#B31D1A; }
 
 html[data-page-scheme="dark"] {
   color-scheme: dark;
+  --vie-glow-strength:var(--vie-glow-strength-dark,.5);
+  --vie-surface-shadow:
+    0 1px 2px rgba(0,0,0,calc(var(--vie-surface-shadow-depth) * .34)),
+    0 10px 26px rgba(0,0,0,calc(var(--vie-surface-shadow-depth) * .30)),
+    0 26px 60px rgba(0,0,0,calc(var(--vie-surface-shadow-depth) * .36)),
+    inset 0 0 0 1px rgba(255,255,255,.05);
+  --vie-press-inset:inset 0 1px 3px rgba(0,0,0,.30),inset 0 -1px 3px rgba(0,0,0,.30),inset 1px 0 3px rgba(0,0,0,.28),inset -1px 0 3px rgba(0,0,0,.28);
+  --vie-press-glow-1:calc(.08 + var(--vie-glow-strength) * .14);
+  --vie-press-glow-2:calc(.05 + var(--vie-glow-strength) * .10);
+  --vie-press-highlight:rgba(255,255,255,.14);
   --vie-sheet: #14171d;
   --vie-group: var(--vie-step-2);
   --vie-control-ink: var(--vie-glow-tonal-ink);
@@ -83,6 +98,16 @@ html[data-page-scheme="dark"] {
 
 html[data-page-scheme="light"] {
   color-scheme: light;
+  --vie-glow-strength:var(--vie-glow-strength-light,.85);
+  --vie-surface-shadow:
+    0 1px 2px rgba(30,52,88,calc(var(--vie-surface-shadow-depth) * .12)),
+    0 8px 22px rgba(30,52,88,calc(var(--vie-surface-shadow-depth) * .10)),
+    0 24px 52px rgba(30,52,88,calc(var(--vie-surface-shadow-depth) * .09)),
+    inset 0 1px 0 rgba(255,255,255,.72);
+  --vie-press-inset:inset 0 1px 3px rgba(38,58,92,.10),inset 0 -1px 3px rgba(38,58,92,.10),inset 1px 0 3px rgba(38,58,92,.09),inset -1px 0 3px rgba(38,58,92,.09);
+  --vie-press-glow-1:calc(.05 + var(--vie-glow-strength) * .10);
+  --vie-press-glow-2:calc(.03 + var(--vie-glow-strength) * .06);
+  --vie-press-highlight:rgba(255,255,255,.24);
   --vie-sheet: #f3f6fc;
   --vie-group: #fff;
   --vie-control-ink: #3971d0;
@@ -94,7 +119,6 @@ html[data-page-scheme="light"] {
     inset 0 1px 0 rgba(255,255,255,.65),
     0 0 0 1px rgba(15,23,42,calc(var(--vie-shadow-depth) * .11));
   --vie-press-color:color-mix(in srgb,white 84%,var(--vie-inset));
-  --vie-press-inset:inset 0 2px 4px rgba(15,23,42,.13);
   --vie-rim: rgba(255,255,255,.92);
   --vie-step-1: #e9eef6;
   --vie-inset: #e2e9f4;
@@ -162,12 +186,13 @@ html[data-capsule-theme="proglow"] {
   --vie-pro-rim-alpha: calc(var(--vie-glow-strength) * 0.26);
   --vie-pro-halo-alpha: calc(var(--vie-glow-strength) * 0.22);
   --vie-pro-glow-image:
-    radial-gradient(ellipse 86% 78% at 50% 112%, rgba(var(--vie-glow-rgb), var(--vie-pro-alpha)) 0%, rgba(var(--vie-glow-rgb), var(--vie-pro-mid-alpha)) 46%, transparent 86%),
+    radial-gradient(ellipse 86% 78% at 50% 112%, rgba(var(--vie-glow-rgb), var(--vie-pro-alpha)) 0%, rgba(var(--vie-glow-sec-rgb), var(--vie-pro-mid-alpha)) 46%, transparent 86%),
     linear-gradient(180deg, var(--vie-pro-top), transparent 36%);
   --vie-capsule-glow:
     inset 0 1px 1px var(--vie-pro-top),
     inset 0 -1px 8px rgba(var(--vie-glow-rim-rgb), var(--vie-pro-rim-alpha)),
-    0 2px 10px rgba(var(--vie-glow-rgb), var(--vie-pro-halo-alpha));
+    0 2px 10px rgba(var(--vie-glow-rgb), var(--vie-pro-halo-alpha)),
+    0 9px 24px rgba(var(--vie-glow-sec-rgb), calc(var(--vie-pro-halo-alpha) * .42));
 }
 
 /* 标准细滚条只用于不识别 WebKit 滚条选择器的浏览器。 */
@@ -234,20 +259,36 @@ html[data-capsule-theme="proglow"] .vie-ambient {
 html[data-capsule-theme="proglow"][data-page-scheme="dark"] .vie-ambient {
   background-color:#06090e;
   background-image:
-    radial-gradient(ellipse 62% 48% at 8% 14%, rgba(var(--vie-glow-rgb), .18), transparent 62%),
-    radial-gradient(ellipse 56% 46% at 86% 12%, rgba(36, 92, 170, .20), transparent 64%),
-    radial-gradient(ellipse 50% 48% at 74% 86%, rgba(95, 73, 180, .17), transparent 64%),
-    radial-gradient(ellipse 54% 44% at 18% 96%, rgba(22, 108, 128, .17), transparent 66%),
-    linear-gradient(118deg, transparent 12%, rgba(76, 130, 200, .07) 32%, transparent 48%, rgba(104, 96, 190, .08) 70%, transparent 90%);
+    radial-gradient(ellipse 94% 84% at 50% 16%,
+      rgba(var(--vie-glow-rgb), .20) 0%,
+      rgba(var(--vie-glow-rgb), .13) 20%,
+      rgba(var(--vie-glow-sec-rgb), .075) 42%,
+      rgba(var(--vie-glow-rgb), .032) 64%,
+      rgba(var(--vie-glow-sec-rgb), .012) 82%,
+      transparent 100%),
+    radial-gradient(ellipse 90% 80% at 50% 104%,
+      rgba(var(--vie-glow-sec-rgb), .16) 0%,
+      rgba(var(--vie-glow-rgb), .09) 24%,
+      rgba(var(--vie-glow-sec-rgb), .04) 48%,
+      rgba(var(--vie-glow-rgb), .014) 72%,
+      transparent 100%);
 }
 html[data-capsule-theme="proglow"][data-page-scheme="light"] .vie-ambient {
   background-color:#eef3fa;
   background-image:
-    radial-gradient(ellipse 54% 46% at 6% 8%, rgba(var(--vie-glow-rgb), .32), transparent 62%),
-    radial-gradient(ellipse 52% 46% at 88% 10%, rgba(126, 178, 244, .34), transparent 64%),
-    radial-gradient(ellipse 54% 50% at 80% 86%, rgba(178, 152, 240, .28), transparent 66%),
-    radial-gradient(ellipse 58% 46% at 18% 94%, rgba(255, 228, 198, .34), transparent 66%),
-    radial-gradient(ellipse 48% 38% at 50% 48%, rgba(136, 226, 214, .24), transparent 70%);
+    radial-gradient(ellipse 94% 84% at 50% 16%,
+      rgba(var(--vie-glow-rgb), .34) 0%,
+      rgba(var(--vie-glow-rgb), .22) 20%,
+      rgba(var(--vie-glow-sec-rgb), .13) 42%,
+      rgba(var(--vie-glow-rgb), .055) 64%,
+      rgba(var(--vie-glow-sec-rgb), .018) 82%,
+      transparent 100%),
+    radial-gradient(ellipse 92% 82% at 50% 104%,
+      rgba(var(--vie-glow-sec-rgb), .30) 0%,
+      rgba(var(--vie-glow-rgb), .17) 22%,
+      rgba(var(--vie-glow-sec-rgb), .08) 46%,
+      rgba(var(--vie-glow-rgb), .028) 70%,
+      transparent 100%);
 }
 html[data-capsule-theme="proglow"] .vie-ambient::before {
   content:""; position:absolute; inset:0; pointer-events:none; mix-blend-mode:soft-light; opacity:.7;
@@ -372,8 +413,8 @@ html[data-capsule-theme="proglow"][data-bg-style="mist"][data-page-scheme="light
       rgba(190,222,250,.32) 300.5deg 360deg),
     linear-gradient(114deg, transparent 17%, rgba(56,232,255,.34) 22.6%, rgba(90,167,255,.24) 23.4%, rgba(180,140,255,.20) 24.2%, rgba(255,126,200,.18) 25%, rgba(255,216,117,.14) 25.7%, transparent 27.5%, transparent 42.5%, rgba(56,232,255,.24) 48.8%, rgba(90,167,255,.18) 49.6%, rgba(180,140,255,.16) 50.4%, rgba(255,255,255,.52) 51%, transparent 52.8%, transparent 68.5%, rgba(180,140,255,.22) 74.8%, rgba(255,126,200,.18) 75.6%, rgba(255,216,117,.12) 76.3%, transparent 78.6%),
     linear-gradient(62deg, transparent 27%, rgba(90,167,255,.24) 33.8%, rgba(56,232,255,.28) 35.2%, rgba(180,140,255,.20) 36%, transparent 38.2%, transparent 61%, rgba(255,126,200,.20) 69%, rgba(255,216,117,.14) 70.1%, transparent 73%),
-    radial-gradient(ellipse 44% 32% at 14% 84%, rgba(216,238,255,.62), transparent 70%),
-    radial-gradient(ellipse 38% 28% at 86% 76%, rgba(240,249,255,.56), transparent 72%);
+    radial-gradient(ellipse 92% 82% at 50% 16%, rgba(var(--vie-glow-rgb),.16) 0%, rgba(var(--vie-glow-rgb),.065) 34%, rgba(var(--vie-glow-sec-rgb),.022) 60%, transparent 100%),
+    radial-gradient(ellipse 88% 78% at 50% 104%, rgba(var(--vie-glow-sec-rgb),.17) 0%, rgba(var(--vie-glow-rgb),.055) 42%, transparent 100%);
 }
 html[data-capsule-theme="proglow"][data-bg-style="mist"][data-page-scheme="dark"] .vie-ambient {
   background-color:#05070b;
@@ -473,8 +514,8 @@ html[data-capsule-theme="proglow"][data-bg-style="mist"][data-page-scheme="dark"
       rgba(8,12,20,.08) 300deg 360deg),
     linear-gradient(114deg, transparent 18%, rgba(86,170,235,.09) 23.2%, rgba(124,108,210,.07) 24.2%, transparent 25.4%, transparent 43%, rgba(56,190,210,.08) 49.6%, transparent 51.6%, transparent 69%, rgba(180,128,226,.07) 75.8%, transparent 78.2%),
     linear-gradient(62deg, transparent 28%, rgba(70,122,200,.08) 35.4%, transparent 37.4%, transparent 62%, rgba(160,96,204,.07) 70%, transparent 72.6%),
-    radial-gradient(ellipse 46% 34% at 14% 84%, rgba(24,56,96,.09), transparent 70%),
-    radial-gradient(ellipse 40% 30% at 86% 76%, rgba(38,54,104,.07), transparent 72%);
+    radial-gradient(ellipse 92% 82% at 50% 16%, rgba(var(--vie-glow-rgb),.11) 0%, rgba(var(--vie-glow-rgb),.052) 32%, rgba(var(--vie-glow-sec-rgb),.026) 58%, transparent 100%),
+    radial-gradient(ellipse 88% 78% at 50% 104%, rgba(var(--vie-glow-sec-rgb),.075) 0%, rgba(var(--vie-glow-rgb),.028) 40%, transparent 100%);
 }
 html[data-capsule-theme="proglow"][data-bg-style="mist"][data-page-scheme="dark"] .vie-ambient::before {opacity:.04;}
 html[data-capsule-theme="proglow"][data-bg-style="grid"][data-page-scheme="light"] .vie-ambient {
@@ -482,16 +523,34 @@ html[data-capsule-theme="proglow"][data-bg-style="grid"][data-page-scheme="light
   background-image:
     repeating-linear-gradient(to right, rgba(37, 65, 112, .055) 0 1px, transparent 1px 32px),
     repeating-linear-gradient(to bottom, rgba(37, 65, 112, .055) 0 1px, transparent 1px 32px),
-    radial-gradient(ellipse 56% 48% at 14% 10%, rgba(var(--vie-glow-rgb), .24), transparent 66%),
-    radial-gradient(ellipse 54% 48% at 88% 90%, rgba(166, 190, 240, .28), transparent 68%);
+    radial-gradient(ellipse 94% 84% at 50% 16%,
+      rgba(var(--vie-glow-rgb), .28) 0%,
+      rgba(var(--vie-glow-rgb), .16) 24%,
+      rgba(var(--vie-glow-sec-rgb), .085) 48%,
+      rgba(var(--vie-glow-rgb), .03) 70%,
+      transparent 100%),
+    radial-gradient(ellipse 90% 80% at 50% 104%,
+      rgba(var(--vie-glow-sec-rgb), .24) 0%,
+      rgba(var(--vie-glow-rgb), .11) 28%,
+      rgba(var(--vie-glow-sec-rgb), .045) 54%,
+      transparent 100%);
 }
 html[data-capsule-theme="proglow"][data-bg-style="grid"][data-page-scheme="dark"] .vie-ambient {
   background-color:#090d14;
   background-image:
     repeating-linear-gradient(to right, rgba(160, 190, 255, .05) 0 1px, transparent 1px 32px),
     repeating-linear-gradient(to bottom, rgba(160, 190, 255, .05) 0 1px, transparent 1px 32px),
-    radial-gradient(ellipse 56% 48% at 14% 10%, rgba(var(--vie-glow-rgb), .17), transparent 66%),
-    radial-gradient(ellipse 54% 48% at 88% 90%, rgba(56, 84, 146, .20), transparent 68%);
+    radial-gradient(ellipse 94% 84% at 50% 16%,
+      rgba(var(--vie-glow-rgb), .16) 0%,
+      rgba(var(--vie-glow-rgb), .095) 24%,
+      rgba(var(--vie-glow-sec-rgb), .05) 48%,
+      rgba(var(--vie-glow-rgb), .018) 70%,
+      transparent 100%),
+    radial-gradient(ellipse 90% 80% at 50% 104%,
+      rgba(var(--vie-glow-sec-rgb), .115) 0%,
+      rgba(var(--vie-glow-rgb), .055) 28%,
+      rgba(var(--vie-glow-sec-rgb), .022) 54%,
+      transparent 100%);
 }
 html[data-capsule-theme="proglow"][data-bg-style="plain"] .vie-ambient {background-image:none; background-color:var(--vie-bg);}
 html[data-capsule-theme="proglow"][data-bg-style="plain"] .vie-ambient::before {display:none;}
@@ -511,14 +570,14 @@ html[data-capsule-theme="proglow"][data-bg-style="plain"] .vie-ambient::before {
   border-radius: 20px;
   border: 1px solid var(--vie-border);
   background-color: var(--vie-surface);
-  box-shadow: var(--vie-shadow);
+  box-shadow: var(--vie-surface-shadow);
 }
 
 /* 玻璃只模糊背后的画面。控件与阅读层复用高光，不叠加滤镜。 */
 html[data-capsule-theme="proglow"] {
   --vie-press-light:calc(var(--vie-glow-strength) * .38);
   --vie-lens:
-    radial-gradient(ellipse 75% 100% at 50% 123%, rgba(var(--vie-glow-rgb), var(--vie-pro-alpha)) 0%, rgba(var(--vie-glow-rgb), var(--vie-pro-mid-alpha)) 48%, transparent 86%),
+    radial-gradient(ellipse 88% 108% at 50% 118%, rgba(var(--vie-glow-rgb), var(--vie-pro-alpha)) 0%, rgba(var(--vie-glow-sec-rgb), var(--vie-pro-mid-alpha)) 46%, rgba(var(--vie-glow-rgb), calc(var(--vie-pro-mid-alpha) * .35)) 68%, transparent 92%),
     linear-gradient(165deg, var(--vie-pro-top), transparent 42%);
   --vie-edge: inset 0 1px 0 var(--vie-rim), inset 0 -1px 1px rgba(var(--vie-glow-rim-rgb), var(--vie-pro-rim-alpha));
   --vie-specular: linear-gradient(132deg,rgba(255,255,255,.62),transparent 16%,transparent 68%,rgba(var(--vie-glow-rim-rgb),.38) 86%,rgba(255,255,255,.45));
@@ -528,7 +587,7 @@ html[data-capsule-theme="proglow"] .vie-surface {
   background-image:linear-gradient(145deg,rgba(var(--vie-glow-rim-rgb),.07),transparent 32%);
   backdrop-filter:blur(var(--vie-glass-blur)) saturate(1.35);
   border-color:rgba(255,255,255,.16);
-  box-shadow:var(--vie-edge),var(--vie-shadow);
+  box-shadow:var(--vie-edge),var(--vie-surface-shadow);
 }
 html[data-capsule-theme="proglow"] :is(.vie-hero-bar,.vie-settings-dialog) {
   background-image:var(--vie-lens);
@@ -540,18 +599,6 @@ html[data-capsule-theme="proglow"] .vie-pool-card {
 html[data-capsule-theme="proglow"] .vie-switch-track::after {
   background:linear-gradient(160deg,white 30%,#e0e9f9);
   box-shadow:0 1px 4px #071a3840,inset 0 1px white;
-}
-
-/* 一像素方向性反光只绘在边缘，避免扭曲内容或妨碍点击。 */
-@supports (mask-composite:exclude) {
-  html[data-capsule-theme="proglow"] .vie-settings-dialog {
-    position:relative;
-  }
-  html[data-capsule-theme="proglow"] .vie-settings-dialog::before {
-    content:"";position:absolute;inset:-1px;padding:1px;border-radius:inherit;pointer-events:none;
-    background:var(--vie-specular);mask:linear-gradient(white 0 0) content-box,linear-gradient(white 0 0);
-    mask-composite:exclude;
-  }
 }
 
 /* 顶栏（>=1180px 强制整洁单排不折行） */
@@ -719,6 +766,7 @@ html[data-capsule-theme="proglow"] .vie-switch-track::after {
 .vie-chip-pill:hover {color:var(--vie-ink);background-color:var(--vie-hover);}
 /* 紧凑通栏进度条 */
 .vie-results-panel {
+  position: relative;
   min-height: 0;
 }
 
@@ -2042,6 +2090,7 @@ html[data-capsule-theme="proglow"] .vie-group {
   padding: 10px 16px;
   border-radius: 14px;
   background-color: var(--vie-fill-1);
+  box-shadow: var(--vie-surface-shadow);
   color: var(--vie-muted);
   font-size: 11.5px;
   line-height: 1.5;
@@ -2320,12 +2369,12 @@ html[data-page-scheme="light"] .vie-lightbox::backdrop { background: rgba(21, 35
 
 /* 浅色：原生为扁平实色，Pro 为磨砂玻璃；拉开层次 */
 html[data-page-scheme="light"][data-capsule-theme="native"] .vie-surface:where(:not(.vie-settings-dialog)) {
-  background-color: #fff; border-color: rgba(15, 23, 42, .12); box-shadow: 0 1px 2px rgba(15, 23, 42, .06); backdrop-filter: none;
+  background-color: #fff; border-color: rgba(15, 23, 42, .12); box-shadow: var(--vie-surface-shadow); backdrop-filter: none;
 }
 html[data-page-scheme="light"][data-capsule-theme="proglow"] .vie-surface:where(:not(.vie-settings-dialog)) {
   background-color: rgba(255, 255, 255, .46); border-color: rgba(255, 255, 255, .86);
   backdrop-filter:blur(var(--vie-glass-blur)) saturate(1.42);
-  box-shadow: 0 12px 34px rgba(31, 64, 128, .13), inset 0 1px 0 rgba(255, 255, 255, .95);
+  box-shadow: var(--vie-capsule-glow), var(--vie-surface-shadow);
 }
 html[data-page-scheme="light"] .vie-rec-tier {color:var(--vie-control-ink);font-weight:700;}
 html[data-page-scheme="light"] .vie-rec-card { background: #fff; border-color: rgba(15, 23, 42, .12); }
@@ -2413,9 +2462,9 @@ html[data-kbd-nav="1"] .vie-switch input:focus-visible + .vie-switch-track {
 .vie-transcript > .vie-empty-state { flex: 1 1 auto; display: grid; place-items: center; min-height: 210px; }
 
 /* Pro 辉光：仅外凸控制件与悬浮承载壳；内容承托槽不在选择列表内。 */
-html[data-capsule-theme="proglow"] :is(.vie-topbar.vie-surface,.vie-hero-bar.vie-surface,.vie-progress-strip.vie-surface) {
+html[data-capsule-theme="proglow"] :is(.vie-topbar.vie-surface,.vie-hero-bar.vie-surface,.vie-progress-strip.vie-surface,.vie-results-panel.vie-surface) {
   background-image: var(--vie-lens);
-  box-shadow: var(--vie-capsule-glow), var(--vie-edge), var(--vie-shadow);
+  box-shadow: var(--vie-capsule-glow), var(--vie-edge), var(--vie-surface-shadow);
   border-color: rgba(var(--vie-glow-rgb), .18);
 }
 html[data-capsule-theme="proglow"] :is(.vie-soft-btn,.vie-accent-btn,.vie-icon-control,#pasteVideo):not(:disabled,.is-disabled,[aria-disabled="true"]) {
@@ -2449,10 +2498,9 @@ html[data-press-style="glow-inset"] :is(.vie-primary-btn,.vie-soft-btn,.vie-acce
   translate: 0 1px;
   scale: .97;
   --vie-control-shadow:
-    inset 0 3px 7px rgba(0,0,0,.34),
-    inset 0 1px 2px rgba(0,0,0,.24),
-    0 0 0 1px rgba(var(--vie-glow-rgb), calc(.20 + var(--vie-glow-strength) * .25)),
-    0 0 12px rgba(var(--vie-glow-rgb), calc(.22 + var(--vie-glow-strength) * .32));
+    var(--vie-press-inset),
+    0 0 10px rgba(var(--vie-glow-rgb), var(--vie-press-glow-1)),
+    0 0 20px rgba(var(--vie-glow-rgb), var(--vie-press-glow-2));
   box-shadow: var(--vie-control-shadow);
   filter: none;
   transition: none;
@@ -2461,18 +2509,18 @@ html[data-press-style="inset"] :is(.vie-primary-btn,.vie-soft-btn,.vie-accent-bt
   translate: 0 1px;
   scale: .97;
   background-image: none;
-  --vie-control-shadow: inset 0 3px 7px rgba(0,0,0,.42), inset 0 1px 2px rgba(0,0,0,.32), inset 0 -1px 0 rgba(255,255,255,.06);
+  --vie-control-shadow: var(--vie-press-inset);
   box-shadow: var(--vie-control-shadow);
   filter: none;
   transition: none;
 }
 html[data-press-style="glow"] :is(.vie-primary-btn,.vie-soft-btn,.vie-accent-btn,.vie-icon-control,#pasteVideo,.vie-seg-ctrl button,.vie-chip-pill,.vie-step-btn,.vie-dd-btn,.vie-cue-star):not(:disabled,.is-disabled,[aria-disabled="true"]):is(:active,.is-pressed) {
+  translate: none;
   scale: .98;
   --vie-control-shadow:
-    0 0 0 1px rgba(var(--vie-glow-rgb), .46),
-    0 0 14px rgba(var(--vie-glow-rgb), calc(.30 + var(--vie-glow-strength) * .30)),
-    0 0 26px rgba(var(--vie-glow-rgb), calc(.14 + var(--vie-glow-strength) * .18)),
-    inset 0 0 10px rgba(var(--vie-glow-rgb), calc(.18 + var(--vie-glow-strength) * .22));
+    0 0 10px rgba(var(--vie-glow-rgb), calc(.20 + var(--vie-glow-strength) * .22)),
+    0 0 22px rgba(var(--vie-glow-rgb), calc(.10 + var(--vie-glow-strength) * .14)),
+    inset 0 1px 0 var(--vie-press-highlight);
   box-shadow: var(--vie-control-shadow);
   filter: none;
   transition: none;
@@ -2504,7 +2552,7 @@ html[data-kbd-nav="1"] .vie-switch input:focus-visible + .vie-switch-track {
   box-shadow:var(--vie-ring),var(--vie-inset-shadow);
 }
 
-/* ===== 0.1.2-alpha.7 方案一背景细节 / 全站外凸壳彩虹边 / 凸唇碟形槽 / 五组克制动效 ===== */
+/* ===== 0.1.2-alpha.8 方案一背景与光效精修 / 全站外凸壳彩虹边 / 外柔内锐槽 / 深浅分治按压 ===== */
 @property --vie-prism-angle { syntax:"<angle>"; inherits:true; initial-value:118deg; }
 
 /* Pro 1px 玻璃彩虹折射边：沿用蓝/绿/黄/红主辉光，只把 1px 外缘做成更克制的棱镜折光。 */
@@ -2513,37 +2561,39 @@ html[data-capsule-theme="proglow"] {
   --vie-prism-alpha:calc(var(--vie-glow-strength) * var(--vie-prism-factor));
   --vie-prism-edge:
     conic-gradient(from var(--vie-prism-angle) at 50% 50%,
-      rgb(56 232 255) 0deg 52deg,
-      rgb(90 167 255) 52deg 112deg,
-      rgb(180 140 255) 112deg 174deg,
-      rgb(255 126 200) 174deg 232deg,
-      rgb(255 216 117) 232deg 292deg,
-      rgb(232 248 255) 292deg 324deg,
-      rgb(56 232 255) 324deg 360deg);
+      rgb(var(--vie-glow-rgb)) 0deg 46deg,
+      rgb(90 167 255) 46deg 104deg,
+      rgb(180 140 255) 104deg 160deg,
+      rgb(255 126 200) 160deg 212deg,
+      rgb(var(--vie-glow-sec-rgb)) 212deg 276deg,
+      rgb(232 248 255) 276deg 320deg,
+      rgb(var(--vie-glow-rgb)) 320deg 360deg);
 }
 html[data-capsule-theme="proglow"][data-page-scheme="light"] { --vie-prism-factor:.32; }
 html[data-capsule-theme="proglow"][data-page-scheme="dark"] { --vie-prism-factor:.24; }
-html[data-capsule-theme="proglow"] :is(.vie-topbar.vie-surface,.vie-hero-bar.vie-surface,.vie-progress-strip.vie-surface,.vie-settings-dialog) { position:relative; }
+html[data-capsule-theme="proglow"] :is(.vie-topbar.vie-surface,.vie-hero-bar.vie-surface,.vie-progress-strip.vie-surface,.vie-results-panel.vie-surface,.vie-settings-dialog) { position:relative; }
 @supports (mask-composite:exclude) or (-webkit-mask-composite:xor) {
-  html[data-capsule-theme="proglow"] :is(.vie-settings-dialog,#library,.vie-topbar.vie-surface,.vie-hero-bar.vie-surface,.vie-progress-strip.vie-surface)::before {
+  html[data-capsule-theme="proglow"] :is(.vie-settings-dialog,#library,.vie-topbar.vie-surface,.vie-hero-bar.vie-surface,.vie-progress-strip.vie-surface,.vie-results-panel.vie-surface)::before {
     content:""; position:absolute; inset:0; padding:1px; border-radius:inherit; pointer-events:none; z-index:2;
     background:var(--vie-prism-edge);
-    -webkit-mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);
+    -webkit-mask-image:linear-gradient(#000 0 0),linear-gradient(#000 0 0);
+    -webkit-mask-clip:content-box,border-box;
     -webkit-mask-composite:xor;
-    mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);
+    mask-image:linear-gradient(#000 0 0),linear-gradient(#000 0 0);
+    mask-clip:content-box,border-box;
     mask-composite:exclude;
     opacity:var(--vie-prism-alpha);
     transition:opacity 240ms ease;
   }
-  html[data-capsule-theme="native"] :is(.vie-settings-dialog,#library,.vie-topbar.vie-surface,.vie-hero-bar.vie-surface,.vie-progress-strip.vie-surface)::before {
+  html[data-capsule-theme="native"] :is(.vie-settings-dialog,#library,.vie-topbar.vie-surface,.vie-hero-bar.vie-surface,.vie-progress-strip.vie-surface,.vie-results-panel.vie-surface)::before {
     content:none; opacity:0; background:none;
   }
 }
 @keyframes vie-prism-sweep { from { --vie-prism-angle:118deg; } to { --vie-prism-angle:478deg; } }
 @keyframes vie-prism-breathe { 0%,100% { opacity:calc(var(--vie-prism-alpha) * .52); } 50% { opacity:var(--vie-prism-alpha); } }
 @supports (mask-composite:exclude) or (-webkit-mask-composite:xor) {
-  html[data-capsule-theme="proglow"].vie-prism-sweep :is(.vie-settings-dialog,#library,.vie-topbar.vie-surface,.vie-hero-bar.vie-surface,.vie-progress-strip.vie-surface)::before,
-  html[data-capsule-theme="proglow"] :is(.vie-settings-dialog,#library,.vie-topbar.vie-surface,.vie-hero-bar.vie-surface,.vie-progress-strip.vie-surface):hover::before {
+  html[data-capsule-theme="proglow"].vie-prism-sweep :is(.vie-settings-dialog,#library,.vie-topbar.vie-surface,.vie-hero-bar.vie-surface,.vie-progress-strip.vie-surface,.vie-results-panel.vie-surface)::before,
+  html[data-capsule-theme="proglow"] :is(.vie-settings-dialog,#library,.vie-topbar.vie-surface,.vie-hero-bar.vie-surface,.vie-progress-strip.vie-surface,.vie-results-panel.vie-surface):hover::before {
     animation:vie-prism-sweep 300ms cubic-bezier(.22,.61,.36,1) both;
   }
   html[data-capsule-theme="proglow"] .vie-app:has(#stopBtn:not([hidden])) .vie-progress-strip.vie-surface::before {
@@ -2554,28 +2604,28 @@ html[data-capsule-theme="proglow"] :is(.vie-topbar.vie-surface,.vie-hero-bar.vie
 /* 同心圆角内容槽：24px 外托 + 18px 内槽，超椭圆渐进增强。 */
 html[data-page-scheme="light"] {
   --vie-well-fill:linear-gradient(180deg,#e5edf8 0%,#eef4fc 46%,#e3ebf6 100%);
-  --vie-well-rim:linear-gradient(180deg,#ffffff 0%,rgba(255,255,255,.94) 36%,#c4d3e8 72%,#aebfd7 100%);
   --vie-well-halo:rgba(255,255,255,.96);
-  --vie-well-lift:0 8px 20px rgba(42,68,112,.15),0 2px 5px rgba(15,23,42,.10);
-  --vie-well-sink:inset 0 6px 12px rgba(35,57,94,.16),inset 4px 0 8px -3px rgba(35,57,94,.12),inset -4px 0 8px -3px rgba(35,57,94,.12),inset 0 -6px 10px rgba(255,255,255,.78);
+  --vie-well-edge:#aebfd7;
+  --vie-well-outer:0 0 4px rgba(255,255,255,.88),0 2px 10px rgba(255,255,255,.78),0 8px 22px rgba(255,255,255,.56),0 18px 40px rgba(255,255,255,.34);
+  --vie-well-inset:inset 0 1px 3px rgba(35,57,94,.12),inset 0 -1px 3px rgba(35,57,94,.10),inset 1px 0 3px rgba(35,57,94,.09),inset -1px 0 3px rgba(35,57,94,.09);
 }
 html[data-page-scheme="dark"] {
   --vie-well-fill:linear-gradient(180deg,#090d14 0%,#0c111a 48%,#080c12 100%);
-  --vie-well-rim:linear-gradient(180deg,rgba(153,172,204,.62) 0%,rgba(82,99,130,.44) 34%,rgba(36,45,63,.64) 68%,rgba(7,10,16,.94) 100%);
   --vie-well-halo:rgba(166,204,255,.14);
-  --vie-well-lift:0 10px 24px rgba(0,0,0,.46),0 2px 5px rgba(0,0,0,.34);
-  --vie-well-sink:inset 0 6px 14px rgba(0,0,0,.62),inset 4px 0 9px -3px rgba(0,0,0,.46),inset -4px 0 9px -3px rgba(0,0,0,.46),inset 0 -5px 10px rgba(255,255,255,.045);
+  --vie-well-edge:rgba(138,158,190,.34);
+  --vie-well-outer:0 0 4px rgba(210,226,248,.14),0 2px 10px rgba(210,226,248,.10),0 8px 22px rgba(190,210,240,.07),0 18px 40px rgba(180,200,235,.045);
+  --vie-well-inset:inset 0 1px 3px rgba(0,0,0,.40),inset 0 -1px 3px rgba(0,0,0,.32),inset 1px 0 3px rgba(0,0,0,.30),inset -1px 0 3px rgba(0,0,0,.30);
 }
 .vie-results-panel { border-radius:24px; }
 :is(.vie-screen,.vie-empty-state,.vie-subtitles-box,.vie-log-box,.vie-markdown-pre,.vie-frame-note) {
-  border:3px solid transparent; border-radius:18px;
-  background:var(--vie-well-fill) padding-box,var(--vie-well-rim) border-box;
-  box-shadow:var(--vie-well-lift),var(--vie-well-sink);
+  border:1px solid var(--vie-well-edge); border-radius:18px;
+  background-color:transparent; background-image:var(--vie-well-fill); background-clip:border-box;
+  box-shadow:var(--vie-well-outer),var(--vie-well-inset);
   backdrop-filter:none; -webkit-backdrop-filter:none;
 }
 .vie-screen:not(:has(#frameImage:not([hidden]))),
 .vie-transcript > .vie-empty-state {
-  background:radial-gradient(ellipse 60% 54% at 50% 44%,var(--vie-well-halo) 0%,rgba(255,255,255,0) 72%) padding-box,var(--vie-well-fill) padding-box,var(--vie-well-rim) border-box;
+  background-image:radial-gradient(ellipse 60% 54% at 50% 44%,var(--vie-well-halo) 0%,rgba(255,255,255,0) 72%),var(--vie-well-fill);
 }
 @supports (corner-shape:superellipse(2)) {
   :is(.vie-results-panel,.vie-screen,.vie-empty-state,.vie-subtitles-box,.vie-log-box,.vie-markdown-pre,.vie-frame-note) { corner-shape:superellipse(2); }
@@ -2599,9 +2649,11 @@ html[data-page-scheme="dark"] {
 .vie-seg-ctrl.has-seg-indicator > button { position:relative; z-index:1; }
 .vie-seg-indicator {
   position:absolute; left:0; top:0; width:0; height:0; z-index:0; display:block; pointer-events:none; border-radius:999px;
-  background-color:var(--vie-surface-raised); border:1px solid var(--vie-border); box-shadow:var(--vie-btn-shadow);
+  background-color:var(--vie-surface-raised); border:1px solid var(--vie-border);
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.55),var(--vie-btn-shadow);
   opacity:0; transition:translate 240ms cubic-bezier(.2,1.28,.32,1),width 240ms cubic-bezier(.2,1.28,.32,1),height 180ms ease,opacity 140ms ease;
 }
+html[data-page-scheme="dark"] .vie-seg-indicator { box-shadow:inset 0 1px 0 rgba(255,255,255,.10),var(--vie-btn-shadow); }
 .vie-seg-ctrl.is-indicator-ready .vie-seg-indicator { opacity:1; }
 html[data-capsule-theme="proglow"] .vie-seg-indicator {
   background-color:var(--vie-surface-raised); background-image:var(--vie-pro-glow-image);
@@ -2610,6 +2662,7 @@ html[data-capsule-theme="proglow"] .vie-seg-indicator {
 html .vie-seg-ctrl.has-seg-indicator > button.is-active:not(:active,.is-pressed,[aria-disabled="true"]) {
   background-color:transparent; background-image:none; border-color:transparent; box-shadow:none;
 }
+html .vie-seg-ctrl.has-seg-indicator:has(> button.is-active:is(:active,.is-pressed)) > .vie-seg-indicator { opacity:0; transition-duration:0s; }
 html[data-kbd-nav="1"] .vie-seg-ctrl.has-seg-indicator > button.is-active:focus-visible { box-shadow:var(--vie-ring); }
 
 /* (d) 主按钮镜面单次斜扫，复制成功与步进数字克制轻回弹。 */
@@ -2644,8 +2697,8 @@ body, .vie-ambient { transition:background-color 260ms ease,color 260ms ease,opa
 @media (prefers-reduced-motion:reduce) {
   :is(#settingsModal,#settingsModal .vie-settings-dialog,#library,#quickPopover,.vie-dd-menu,#vieTooltip,body,.vie-ambient,.vie-ambient-ghost,.vie-surface,.vie-group,.vie-seg-indicator) { transition:none !important; }
   #runBtn::before, #copyMdBtn.is-copied .vie-copy-label, #copyMdBtn.is-copied svg, #copySubBtn.is-copied::before, .vie-step-val.is-stepped, :is(#tabFrames,#tabComments,#tabMarkdown,.vie-settings-pane):not([hidden]), .vie-app:has(#stopBtn:not([hidden])) #healthPill.is-ok .vie-status-dot { animation:none !important; }
-  html[data-capsule-theme="proglow"].vie-prism-sweep :is(.vie-settings-dialog,#library,.vie-topbar.vie-surface,.vie-hero-bar.vie-surface,.vie-progress-strip.vie-surface)::before,
-  html[data-capsule-theme="proglow"] :is(.vie-settings-dialog,#library,.vie-topbar.vie-surface,.vie-hero-bar.vie-surface,.vie-progress-strip.vie-surface):hover::before,
+  html[data-capsule-theme="proglow"].vie-prism-sweep :is(.vie-settings-dialog,#library,.vie-topbar.vie-surface,.vie-hero-bar.vie-surface,.vie-progress-strip.vie-surface,.vie-results-panel.vie-surface)::before,
+  html[data-capsule-theme="proglow"] :is(.vie-settings-dialog,#library,.vie-topbar.vie-surface,.vie-hero-bar.vie-surface,.vie-progress-strip.vie-surface,.vie-results-panel.vie-surface):hover::before,
   html[data-capsule-theme="proglow"] .vie-app:has(#stopBtn:not([hidden])) .vie-progress-strip.vie-surface::before { animation:none !important; }
 }
 @media (prefers-reduced-motion:reduce) {

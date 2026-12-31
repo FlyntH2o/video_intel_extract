@@ -41,7 +41,9 @@
     ocrThreads: 4,
     vlmBatches: 16,
     glassBlur: 20,
-    glowStrength: 60,
+    glowStrengthLight: 85,
+    glowStrengthDark: 50,
+    surfaceShadowDepth: 100,
     shadowDepth: 60,
   };
 
@@ -56,7 +58,9 @@
     ocrThreads: { min: 1, max: 12, step: 1, decimals: 0, el: 'valOcrThreads' },
     vlmBatches: { min: 4, max: 40, step: 1, decimals: 0, el: 'valVlmBatches' },
     glassBlur: { min: 0, max: 36, step: 2, decimals: 0, el: 'valGlassBlur' },
-    glowStrength: { min: 0, max: 100, step: 10, decimals: 0, el: 'valGlowStrength' },
+    glowStrengthLight: { min: 0, max: 100, step: 10, decimals: 0, el: 'valGlowStrengthLight' },
+    glowStrengthDark: { min: 0, max: 100, step: 10, decimals: 0, el: 'valGlowStrengthDark' },
+    surfaceShadowDepth: { min: 0, max: 100, step: 10, decimals: 0, el: 'valSurfaceShadowDepth' },
     shadowDepth: { min: 0, max: 100, step: 10, decimals: 0, el: 'valShadowDepth' },
   };
 
@@ -191,8 +195,12 @@
       }
       if (p.preset === 'custom') state.preset = 'custom';
       if (p.params && typeof p.params === 'object') {
+        const legacyRaw = p.params.glowStrength;
+        const legacyGlow = legacyRaw === undefined || legacyRaw === null || legacyRaw === '' ? NaN : Number(legacyRaw);
         for (const [k, spec] of Object.entries(PARAM_SPECS)) {
-          const val = Number(p.params[k]);
+          const raw = p.params[k];
+          let val = raw === undefined || raw === null || raw === '' ? NaN : Number(raw);
+          if ((k === 'glowStrengthLight' || k === 'glowStrengthDark') && !Number.isFinite(val) && Number.isFinite(legacyGlow)) val = legacyGlow;
           if (Number.isFinite(val)) {
             state.params[k] = Number(Math.max(spec.min, Math.min(spec.max, val)).toFixed(spec.decimals));
           }
@@ -293,7 +301,9 @@
     }
     const root = document.documentElement;
     root.style.setProperty('--vie-glass-blur', state.params.glassBlur + 'px');
-    root.style.setProperty('--vie-glow-strength', state.params.glowStrength / 100);
+    root.style.setProperty('--vie-glow-strength-light', state.params.glowStrengthLight / 100);
+    root.style.setProperty('--vie-glow-strength-dark', state.params.glowStrengthDark / 100);
+    root.style.setProperty('--vie-surface-shadow-depth', state.params.surfaceShadowDepth / 100);
     root.style.setProperty('--vie-shadow-depth', state.params.shadowDepth / 100);
     updateStatusPills();
   }

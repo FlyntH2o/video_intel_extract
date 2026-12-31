@@ -94,6 +94,61 @@ def box_shadow_layers(shadow):
     return re.findall(r"rgba?\([^)]*\)\s+[^,]+?(?=,\s*rgba?\(|$)", shadow)
 
 
+SHADOW_COLOR_RE = re.compile(r"rgba?\([^)]*\)|color\(srgb[^)]*\)")
+HEX_COLOR_RE = re.compile(r"#([0-9a-fA-F]{6})\b")
+
+
+def split_css_layers(value):
+    layers, depth, start = [], 0, 0
+    for i, char in enumerate(value):
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+        elif char == "," and depth == 0:
+            layers.append(value[start:i].strip())
+            start = i + 1
+    layers.append(value[start:].strip())
+    return [layer for layer in layers if layer]
+
+
+def parse_box_shadow(shadow):
+    if not shadow or shadow == "none":
+        return []
+    parsed = []
+    for part in split_css_layers(shadow):
+        match = SHADOW_COLOR_RE.search(part)
+        if not match:
+            continue
+        color = match.group(0)
+        rgba_match = RGBA_RE.fullmatch(color)
+        if rgba_match:
+            rgba = (int(rgba_match.group(1)), int(rgba_match.group(2)), int(rgba_match.group(3)),
+                    float(rgba_match.group(4)) if rgba_match.group(4) is not None else 1.0)
+        else:
+            srgb_match = SRGB_RE.fullmatch(color)
+            if not srgb_match:
+                continue
+            rgba = tuple(int(round(float(srgb_match.group(i)) * 255)) for i in (1, 2, 3)) + (1.0,)
+        nums = [float(n) for n in re.findall(r"-?\d+(?:\.\d+)?", part.replace(color, " "))]
+        parsed.append({"inset": "inset" in part, "rgba": rgba, "nums": nums, "raw": part.strip()})
+    return parsed
+
+
+def contrast_ratio(first, second):
+    a, b = relative_luminance(first), relative_luminance(second)
+    return (max(a, b) + 0.05) / (min(a, b) + 0.05)
+
+
+def parse_any_color(value):
+    value = value.strip()
+    match = HEX_COLOR_RE.fullmatch(value)
+    if match:
+        raw = match.group(1)
+        return tuple(int(raw[i:i + 2], 16) for i in (0, 2, 4))
+    return parse_css_color(value)
+
+
 class BrowserReview(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -118,7 +173,7 @@ class BrowserReview(unittest.TestCase):
         if path in ("", "app.js", "app.css"):
             route.fulfill(path=WEB / (path or "index.html"))
         elif path == "api/health":
-            route.fulfill(json={"ok": True, "version": "0.1.2-alpha.7", "ytdlp_available": True, "ocr_backend": "rapidocr", "ocr_device": "DirectML GPU"})
+            route.fulfill(json={"ok": True, "version": "0.1.2-alpha.8", "ytdlp_available": True, "ocr_backend": "rapidocr", "ocr_device": "DirectML GPU"})
         elif path == "api/pool":
             route.fulfill(json={"ok": True, "nodes": [], "available_count": 1, "vision_available_count": 1})
         elif path == "api/extract":
@@ -219,7 +274,7 @@ class BrowserReview(unittest.TestCase):
         from threading import Thread
         import mimetypes
         old, down, count = True, False, 1
-        version = '0.1.2-alpha.7'
+        version = '0.1.2-alpha.8'
         old_worker = b"""self.oninstall=e=>e.waitUntil(caches.open('vie-shell-alpha10-v1')
           .then(c=>c.put('/',new Response('stale alpha.10'))));
           self.onactivate=e=>e.waitUntil(self.clients.claim());"""
@@ -287,7 +342,7 @@ class BrowserReview(unittest.TestCase):
                 for page in pages:
                     self.assertEqual(page.evaluate('window.checks')[2]['percent'],42)
                 self.assertFalse([k for k in a.evaluate('caches.keys()') if k.startswith('vie-shell-')])
-                self.assertIn("vie-shell-0.1.2-alpha7-v1", a.request.get(base + "sw.js").text())
+                self.assertIn("vie-shell-0.1.2-alpha8-v1", a.request.get(base + "sw.js").text())
                 a.fill('#videoUrlInput','保留输入')
                 b.reload()
                 b.click('#openLibrary')
@@ -822,8 +877,8 @@ class BrowserReview(unittest.TestCase):
         p.locator("#quickPopover button", has_text="精细").click()
         p.click("#openSettingsBtn")
         settings = p.locator(".vie-settings-body")
-        self.assertEqual(p.locator(".vie-stepper").count(), 12)
-        self.assertEqual(p.locator(".vie-stepper > .vie-step-wheel").count(), 12)
+        self.assertEqual(p.locator(".vie-stepper").count(), 14)
+        self.assertEqual(p.locator(".vie-stepper > .vie-step-wheel").count(), 14)
         p.click("[data-settings-tab=vision]")
         p.click("[data-vlm-source=pool]")
         wrap = p.locator('[data-param="vlmBatches"]')
@@ -996,7 +1051,7 @@ class BrowserReview(unittest.TestCase):
         panel=p.locator('[data-settings-pane=appearance]')
         p.click("#openSettingsBtn")
         p.click('[data-settings-tab=appearance]')
-        self.assertEqual(panel.locator(".vie-stepper").count(),3)
+        self.assertEqual(panel.locator(".vie-stepper").count(),5)
         panel.locator('[data-scheme=light]').click()
         panel.locator('[data-texture=native]').click()
         panel.locator('[data-glow=amber]').click()
@@ -1004,8 +1059,11 @@ class BrowserReview(unittest.TestCase):
         p.uncheck("#progressShineToggle")
         panel.locator('[data-status-choice=instant]').click()
         panel.locator('[data-pull-choice=always]').click()
-        for key in ("glassBlur","glowStrength","shadowDepth"):
-            panel.locator(f'[data-param={key}] [data-dir="1"]').click()
+        for key, direction, times in (("glassBlur", 1, 1), ("glowStrengthLight", 1, 1),
+                                      ("glowStrengthDark", 1, 1), ("surfaceShadowDepth", -1, 2),
+                                      ("shadowDepth", 1, 1)):
+            for _ in range(times):
+                panel.locator(f'[data-param={key}] [data-dir="{direction}"]').click()
         for attr,value in (("scheme","light"),("texture","native"),("glow","amber")):
             self.assertEqual(p.locator(f"#themeControls [data-{attr}={value}]").get_attribute("aria-pressed"),"true")
         p.add_init_script("""(() => {
@@ -1015,7 +1073,8 @@ class BrowserReview(unittest.TestCase):
             window.firstAppearance=[r.dataset.pageScheme,r.dataset.capsuleTheme,r.dataset.glowColor,
               r.dataset.pressStyle,r.dataset.progressShine,r.dataset.statusMotion,r.dataset.pullMode,
               r.style.getPropertyValue('--vie-glass-blur'),r.style.getPropertyValue('--vie-glow-strength'),
-              r.style.getPropertyValue('--vie-shadow-depth')];
+              r.style.getPropertyValue('--vie-glow-strength-light'),r.style.getPropertyValue('--vie-glow-strength-dark'),
+              r.style.getPropertyValue('--vie-surface-shadow-depth'),r.style.getPropertyValue('--vie-shadow-depth')];
             observer.disconnect();
           });
           observer.observe(document,{subtree:true,childList:true});
@@ -1023,15 +1082,19 @@ class BrowserReview(unittest.TestCase):
         p.reload()
         p.wait_for_selector("#startupCover",state="detached")
         self.assertEqual(p.evaluate("window.firstAppearance"),
-            ["light","native","amber","glow","off","instant","always","22px","0.7","0.7"])
+            ["light","native","amber","glow","off","instant","always","22px","","0.95","0.6","0.8","0.7"])
         p.mouse.move(0,0)
         self.assertEqual(p.locator("#toggleLogsBtn").evaluate("el=>getComputedStyle(el).opacity"),"1")
         p.click("#openSettingsBtn")
         p.click('[data-settings-tab=appearance]')
         self.assertFalse(p.is_checked("#progressShineToggle"))
-        self.assertEqual(panel.locator(".vie-step-val").all_text_contents(),["22","70","70"])
+        self.assertEqual(panel.locator(".vie-step-val").all_text_contents(),["22","95","60","80","70"])
         p.click("#resetParamsBtn")
-        self.assertEqual(panel.locator(".vie-step-val").all_text_contents(),["20","60","60"])
+        self.assertEqual(panel.locator(".vie-step-val").all_text_contents(),["20","85","50","100","60"])
+        reset_inline = p.evaluate("""() => { const s=document.documentElement.style;
+          return [s.getPropertyValue('--vie-glow-strength'),s.getPropertyValue('--vie-glow-strength-light'),
+            s.getPropertyValue('--vie-glow-strength-dark'),s.getPropertyValue('--vie-surface-shadow-depth')]; }""")
+        self.assertEqual(reset_inline, ["", "0.85", "0.5", "1"])
         self.assertTrue(p.is_checked("#progressShineToggle"))
         self.assertEqual(p.locator("html").get_attribute("data-pull-mode"),"hover")
         self.assertEqual(p.locator("html").get_attribute("data-page-scheme"),"dark")
@@ -1181,7 +1244,7 @@ class BrowserReview(unittest.TestCase):
                     p.locator(f"#themeControls [data-scheme={scheme}]").click()
                     p.locator(f"#themeControls [data-texture={texture}]").click()
                     p.locator(f"#themeControls [data-glow={glow}]").click()
-                    p.wait_for_timeout(150)
+                    p.wait_for_timeout(240)
                     info = self._alpha5_button_metrics(p)
                     self.assertEqual(info["bg"], list(normal), (scheme, texture, glow, info))
                     self.assertEqual(info["fg"], [255, 255, 255], (scheme, texture, glow, info))
@@ -1248,7 +1311,8 @@ class BrowserReview(unittest.TestCase):
             self.assertEqual(sig[style]["opacity"], "1")
         self.assertNotEqual(sig["mesh"]["image"], sig["mist"]["image"])
         self.assertNotEqual(sig["mist"]["image"], sig["grid"]["image"])
-        self.assertGreaterEqual(sig["mesh"]["image"].count("radial-gradient"), 5)
+        self.assertTrue(1 <= sig["mesh"]["image"].count("radial-gradient") <= 3, sig["mesh"]["image"][:500])
+        self.assertNotIn("repeating-linear-gradient", sig["mesh"]["image"])
         self.assertIn("repeating-linear-gradient", sig["grid"]["image"])
         self.assertEqual(sig["plain"]["image"], "none")
         self.assertEqual(sig["plain"]["color"], p.evaluate("getComputedStyle(document.body).backgroundColor"))
@@ -1400,7 +1464,7 @@ class BrowserReview(unittest.TestCase):
         self.assertIn("52, 168, 83", green)
         self.assertNotEqual(green, tiles["pro"])
         panel.locator("[data-scheme=light]").click()
-        p.wait_for_timeout(80)
+        p.wait_for_timeout(220)
         light = panel.evaluate("""() => { const q=s=>getComputedStyle(document.querySelector(s));
           return {pro:q('[data-settings-pane=appearance] [data-texture=proglow] .vie-theme-tile').backgroundImage,
             nat:q('[data-settings-pane=appearance] [data-texture=native] .vie-theme-tile').backgroundColor};}""")
@@ -1852,11 +1916,11 @@ class BrowserReview(unittest.TestCase):
 
     def test_alpha6_glow_wells_mist_ink_icons_copy(self):
         p = self.start(1440, 900)
-        self.assertEqual(p.inner_text("#versionBadge"), "0.1.2-alpha.7")
-        self.assertIn("0.1.2-alpha.7", p.title())
-        self.assertIn("vie-shell-0.1.2-alpha7-v1", (WEB / "sw.js").read_text(encoding="utf-8"))
+        self.assertEqual(p.inner_text("#versionBadge"), "0.1.2-alpha.8")
+        self.assertIn("0.1.2-alpha.8", p.title())
+        self.assertIn("vie-shell-0.1.2-alpha8-v1", (WEB / "sw.js").read_text(encoding="utf-8"))
 
-        # 1) 12 枚步进器（24 个加减按钮）全部为 24x24 居中路径
+        # 1) 14 枚步进器（28 个加减按钮）全部为 24x24 居中路径
         steppers = p.evaluate("""() => [...document.querySelectorAll('.vie-stepper')].map(w => ({
           param: w.dataset.param,
           buttons: [...w.querySelectorAll('.vie-step-btn')].map(b => {
@@ -1865,8 +1929,8 @@ class BrowserReview(unittest.TestCase):
               cap: svg.getAttribute('stroke-linecap'), join: svg.getAttribute('stroke-linejoin')};
           })
         }))""")
-        self.assertEqual(len(steppers), 12)
-        self.assertTrue({"vlmBatches", "glassBlur", "glowStrength", "shadowDepth"} <=
+        self.assertEqual(len(steppers), 14)
+        self.assertTrue({"vlmBatches", "glassBlur", "glowStrengthLight", "glowStrengthDark", "surfaceShadowDepth", "shadowDepth"} <=
                         {s["param"] for s in steppers})
         for stepper in steppers:
             self.assertEqual(len(stepper["buttons"]), 2, stepper)
@@ -1912,19 +1976,24 @@ class BrowserReview(unittest.TestCase):
         for scheme in ("dark", "light"):
             panel.locator(f'[data-scheme="{scheme}"]').click()
             panel.locator('[data-texture="proglow"]').click()
+            glow_key = "glowStrengthDark" if scheme == "dark" else "glowStrengthLight"
+            glow_val = "#valGlowStrengthDark" if scheme == "dark" else "#valGlowStrengthLight"
+            glow_default = "50" if scheme == "dark" else "85"
+            glow_low = "10" if scheme == "dark" else "35"
+            glow_steps = 4 if scheme == "dark" else 5
             for glow in ("blue", "green", "amber", "red"):
                 panel.locator(f'[data-glow="{glow}"]').click()
                 p.wait_for_timeout(30)
                 self.assertEqual(self._alpha6_glow_metrics(p, carriers[0])["theme"], GLOW_RGB[glow])
                 high = {sel: self._alpha6_glow_metrics(p, sel) for sel in carriers}
-                for _ in range(5):
-                    panel.locator('[data-param="glowStrength"] [data-dir="-1"]').click()
-                self.assertEqual(panel.locator("#valGlowStrength").inner_text(), "10")
+                for _ in range(glow_steps):
+                    panel.locator(f'[data-param="{glow_key}"] [data-dir="-1"]').click()
+                self.assertEqual(panel.locator(glow_val).inner_text(), glow_low)
                 p.wait_for_timeout(30)
                 low = {sel: self._alpha6_glow_metrics(p, sel) for sel in carriers}
-                for _ in range(5):
-                    panel.locator('[data-param="glowStrength"] [data-dir="1"]').click()
-                self.assertEqual(panel.locator("#valGlowStrength").inner_text(), "60")
+                for _ in range(glow_steps):
+                    panel.locator(f'[data-param="{glow_key}"] [data-dir="1"]').click()
+                self.assertEqual(panel.locator(glow_val).inner_text(), glow_default)
                 for sel in carriers:
                     self.assertTrue(high[sel]["has"], (scheme, glow, sel, high[sel]))
                     self.assertTrue(low[sel]["has"], (scheme, glow, sel, low[sel]))
@@ -1956,7 +2025,7 @@ class BrowserReview(unittest.TestCase):
         self.assertNotEqual(mesh["image"], mist_light["image"])
         self.assertIn("conic-gradient", mist_light["image"])
         self.assertNotIn("conic-gradient", mesh["image"])
-        self.assertGreaterEqual(mesh["image"].count("radial-gradient"), 5)
+        self.assertTrue(1 <= mesh["image"].count("radial-gradient") <= 3, mesh["image"][:500])
         self.assertEqual(mist_light["willChange"], "auto")
         thumb_light = p.evaluate("getComputedStyle(document.querySelector('.vie-bg-thumb.is-mist')).backgroundImage")
         self.assertIn("conic-gradient", thumb_light)
@@ -2076,76 +2145,105 @@ class BrowserReview(unittest.TestCase):
         panel = p.locator("[data-settings-pane=appearance]")
         p.wait_for_timeout(60)
         carriers = ["#runBtn", "#openSettingsBtn"]
-        shadows = {s: [] for s in carriers}
-        for tier in ("glow-inset", "inset", "glow"):
-            panel.locator(f'[data-press-choice="{tier}"]').click()
-            p.wait_for_timeout(50)
-            state = p.evaluate("""tier => {
-              const btn = document.querySelector('[data-press-choice="' + tier + '"]');
-              const c = getComputedStyle(btn);
-              return {style: document.documentElement.dataset.pressStyle, pressed: btn.classList.contains('is-pressed'),
-                shadow: c.boxShadow, filter: c.filter, transition: c.transitionDuration};
-            }""", tier)
-            self.assertEqual(state["style"], tier)
-            self.assertTrue(state["pressed"], (tier, state))
-            self.assertEqual(state["transition"], "0s", (tier, state))
-            pressed = self._alpha6_inject_pressed(p, carriers)
-            self.assertEqual(state["shadow"], pressed["#runBtn"]["shadow"], (tier, state, pressed["#runBtn"]))
-            self.assertEqual(state["shadow"], pressed["#openSettingsBtn"]["shadow"], (tier, state, pressed["#openSettingsBtn"]))
+        for scheme in ("dark", "light"):
+            panel.locator(f'[data-scheme="{scheme}"]').click()
+            p.wait_for_timeout(40)
+            shadows = {s: [] for s in carriers}
+            for tier in ("glow-inset", "inset", "glow"):
+                panel.locator(f'[data-press-choice="{tier}"]').click()
+                p.wait_for_timeout(50)
+                state = p.evaluate("""tier => {
+                  const btn = document.querySelector('[data-press-choice="' + tier + '"]');
+                  const c = getComputedStyle(btn);
+                  const ind = btn.closest('.vie-seg-ctrl').querySelector(':scope > .vie-seg-indicator');
+                  return {style: document.documentElement.dataset.pressStyle, pressed: btn.classList.contains('is-pressed'),
+                    shadow: c.boxShadow, filter: c.filter, transition: c.transitionDuration,
+                    indicator: parseFloat(getComputedStyle(ind).opacity)};
+                }""", tier)
+                self.assertEqual(state["style"], tier)
+                self.assertTrue(state["pressed"], (tier, state))
+                self.assertEqual(state["transition"], "0s", (tier, state))
+                self.assertLess(state["indicator"], 0.01, (scheme, tier, state))
+                pressed = self._alpha6_inject_pressed(p, carriers)
+                self.assertEqual(state["shadow"], pressed["#runBtn"]["shadow"], (tier, state, pressed["#runBtn"]))
+                self.assertEqual(state["shadow"], pressed["#openSettingsBtn"]["shadow"], (tier, state, pressed["#openSettingsBtn"]))
+                for sel in carriers:
+                    info = pressed[sel]
+                    self.assertIsNotNone(info, (tier, sel))
+                    self.assertEqual(info["filter"], "none", (tier, sel, info))
+                    self.assertEqual(info["theme"], "66, 133, 244", (tier, sel))
+                    shadow = info["shadow"]
+                    entries = css_rgba_entries(shadow)
+                    theme_entries = [a for a in entries if a[:3] == GLOW_RGB["blue"]]
+                    shadows[sel].append(shadow)
+                    layers = parse_box_shadow(shadow)
+                    inset_layers = [x for x in layers if x["inset"]]
+                    outer_layers = [x for x in layers if not x["inset"]]
+                    self.assertFalse([x for x in outer_layers if x["nums"][2] == 0], (scheme, tier, sel, shadow))
+                    if tier == "glow-inset":
+                        self.assertGreaterEqual(len(inset_layers), 4, (scheme, sel, shadow))
+                        self.assertTrue(any(x["nums"][0] != 0 for x in inset_layers), (scheme, sel, shadow))
+                        self.assertTrue(any(x["nums"][1] != 0 for x in inset_layers), (scheme, sel, shadow))
+                        self.assertTrue(outer_layers, (scheme, sel, shadow))
+                        self.assertTrue(all(x["rgba"][:3] == GLOW_RGB["blue"] for x in outer_layers), (scheme, sel, shadow))
+                        self.assertTrue(any(x["nums"][2] >= 10 and x["rgba"][3] > 0.02 for x in outer_layers), (scheme, sel, shadow))
+                        if scheme == "light":
+                            self.assertTrue(all(0.06 <= x["rgba"][3] <= 0.14 for x in inset_layers), (sel, shadow))
+                            self.assertTrue(all(x["rgba"][2] >= x["rgba"][0] and x["rgba"][0] > 20 for x in inset_layers), (sel, shadow))
+                        self.assertEqual(info["translate"], "0px 1px", (sel, info))
+                        self.assertEqual(info["scale"], "0.97", (sel, info))
+                    elif tier == "inset":
+                        self.assertTrue(all(x["inset"] for x in layers), (scheme, sel, shadow))
+                        self.assertGreaterEqual(len(layers), 4, (scheme, sel, shadow))
+                        self.assertTrue(any(x["nums"][0] != 0 for x in layers), (scheme, sel, shadow))
+                        self.assertTrue(any(x["nums"][1] != 0 for x in layers), (scheme, sel, shadow))
+                        self.assertFalse(theme_entries, (sel, shadow))
+                        if scheme == "light":
+                            self.assertTrue(all(0.06 <= x["rgba"][3] <= 0.14 for x in layers), (sel, shadow))
+                            self.assertTrue(all(x["rgba"][2] >= x["rgba"][0] and x["rgba"][0] > 20 for x in layers), (sel, shadow))
+                        self.assertEqual(info["backgroundImage"], "none", (sel, info))
+                        self.assertEqual(info["translate"], "0px 1px", (sel, info))
+                        self.assertEqual(info["scale"], "0.97", (sel, info))
+                    else:
+                        self.assertFalse([x for x in inset_layers if max(x["rgba"][:3]) < 100], (scheme, sel, shadow))
+                        self.assertLessEqual(len(inset_layers), 1, (scheme, sel, shadow))
+                        if inset_layers:
+                            top = inset_layers[0]
+                            self.assertTrue(all(channel >= 200 for channel in top["rgba"][:3]), (sel, top))
+                            self.assertLessEqual(top["rgba"][3], 0.30, (sel, top))
+                            self.assertEqual(top["nums"][:3], [0, 1, 0], (sel, top))
+                        self.assertGreaterEqual(len(outer_layers), 2, (scheme, sel, shadow))
+                        self.assertTrue(all(x["rgba"][:3] == GLOW_RGB["blue"] for x in outer_layers), (scheme, sel, shadow))
+                        self.assertTrue(all(x["nums"][2] >= 8 and x["rgba"][3] <= 0.55 for x in outer_layers), (scheme, sel, shadow))
+                        self.assertGreaterEqual(max(x["nums"][2] for x in outer_layers), 20, (scheme, sel, shadow))
+                        self.assertEqual(info["scale"], "0.98", (sel, info))
+                        self.assertEqual(info["translate"], "none", (sel, info))
+                    if sel == "#runBtn":
+                        self.assertEqual(info["color"], "rgb(255, 255, 255)", (tier, sel))
+                        self.assertEqual(info["backgroundImage"], "none", (tier, sel))
+                p.wait_for_timeout(420)
+                restored = p.evaluate("""tier => {
+                  const btn = document.querySelector('[data-press-choice="' + tier + '"]');
+                  return {pressed: btn.classList.contains('is-pressed'), shadow: getComputedStyle(btn).boxShadow};
+                }""", tier)
+                self.assertFalse(restored["pressed"], (tier, restored))
+                self.assertNotEqual(restored["shadow"], state["shadow"], tier)
             for sel in carriers:
-                info = pressed[sel]
-                self.assertIsNotNone(info, (tier, sel))
-                self.assertEqual(info["filter"], "none", (tier, sel, info))
-                self.assertEqual(info["theme"], "66, 133, 244", (tier, sel))
-                shadow = info["shadow"]
-                entries = css_rgba_entries(shadow)
-                theme_entries = [a for a in entries if a[:3] == GLOW_RGB["blue"]]
-                shadows[sel].append(shadow)
-                if tier == "glow-inset":
-                    self.assertIn("inset", shadow, (sel, shadow))
-                    self.assertTrue(theme_entries, (sel, shadow))
-                    self.assertTrue(any(a[3] > 0.1 for a in theme_entries), (sel, shadow))
-                    self.assertEqual(info["translate"], "0px 1px", (sel, info))
-                    self.assertEqual(info["scale"], "0.97", (sel, info))
-                elif tier == "inset":
-                    self.assertIn("inset", shadow, (sel, shadow))
-                    self.assertFalse(theme_entries, (sel, shadow))
-                    self.assertEqual(info["backgroundImage"], "none", (sel, info))
-                    layers = box_shadow_layers(shadow)
-                    self.assertTrue(layers, (sel, shadow))
-                    self.assertTrue(all("inset" in layer for layer in layers), (sel, shadow))
-                    self.assertEqual(info["translate"], "0px 1px", (sel, info))
-                    self.assertEqual(info["scale"], "0.97", (sel, info))
-                else:
-                    self.assertTrue(theme_entries, (sel, shadow))
-                    self.assertFalse([a for a in entries if a[:3] != GLOW_RGB["blue"]], (sel, shadow))
-                    self.assertEqual(info["scale"], "0.98", (sel, info))
-                    self.assertEqual(info["translate"], "none", (sel, info))
-                if sel == "#runBtn":
-                    self.assertEqual(info["color"], "rgb(255, 255, 255)", (tier, sel))
-                    self.assertEqual(info["backgroundImage"], "none", (tier, sel))
-            p.wait_for_timeout(420)
-            restored = p.evaluate("""tier => {
-              const btn = document.querySelector('[data-press-choice="' + tier + '"]');
-              return {pressed: btn.classList.contains('is-pressed'), shadow: getComputedStyle(btn).boxShadow};
-            }""", tier)
-            self.assertFalse(restored["pressed"], (tier, restored))
-            self.assertNotEqual(restored["shadow"], state["shadow"], tier)
-        for sel in carriers:
-            self.assertEqual(len(set(shadows[sel])), 3, (sel, shadows[sel]))
+                self.assertEqual(len(set(shadows[sel])), 3, (sel, shadows[sel]))
         self.assertFalse(self.errors, self.errors)
 
     def test_alpha6_wheel_isolation_ready(self):
         p = self.start(1440, 900)
+        self.assertEqual(p.locator(".vie-results-panel.vie-surface").evaluate("el=>getComputedStyle(el,'::before').animationName"), "none")
         p.locator("#openSettingsBtn").click()
         p.locator("[data-settings-tab=appearance]").click()
         body = p.locator(".vie-settings-body")
-        wrap = p.locator('[data-param="glowStrength"]')
+        wrap = p.locator('[data-param="glowStrengthDark"]')
         wrap.scroll_into_view_if_needed()
         p.wait_for_timeout(320)
         sizes = body.evaluate("el=>({scroll:el.scrollHeight, client:el.clientHeight})")
         self.assertGreater(sizes["scroll"], sizes["client"] + 80, sizes)
-        self.assertEqual(p.inner_text("#valGlowStrength"), "60")
+        self.assertEqual(p.inner_text("#valGlowStrengthDark"), "50")
         rest = wrap.evaluate("el=>getComputedStyle(el.querySelector('.vie-step-wheel')).color")
         box = wrap.bounding_box()
         p.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
@@ -2162,7 +2260,7 @@ class BrowserReview(unittest.TestCase):
         p.wait_for_timeout(90)
         scrolled = body.evaluate("el=>el.scrollTop")
         self.assertGreater(scrolled, early["scroll"] + 10, (early, scrolled))
-        self.assertEqual(wrap.evaluate("el=>el.querySelector('.vie-step-val').textContent"), "60")
+        self.assertEqual(wrap.evaluate("el=>el.querySelector('.vie-step-val').textContent"), "50")
         p.mouse.move(0, 0)
         p.wait_for_timeout(60)
         self.assertFalse(wrap.evaluate("el=>el.classList.contains('is-wheel-ready')"))
@@ -2187,19 +2285,19 @@ class BrowserReview(unittest.TestCase):
         before = body.evaluate("el=>el.scrollTop")
         first = synth()
         self.assertTrue(first["prevented"], first)
-        self.assertEqual(first["value"], "50", first)
+        self.assertEqual(first["value"], "40", first)
         during = synth()
         self.assertTrue(during["prevented"], during)
-        self.assertEqual(during["value"], "50", during)
+        self.assertEqual(during["value"], "40", during)
         p.mouse.wheel(0, 140)
         p.mouse.wheel(0, 140)
         p.wait_for_timeout(80)
         self.assertEqual(body.evaluate("el=>el.scrollTop"), before)
-        self.assertEqual(p.inner_text("#valGlowStrength"), "50")
+        self.assertEqual(p.inner_text("#valGlowStrengthDark"), "40")
         p.wait_for_timeout(240)
         wrap.evaluate("""el => { const b = el.querySelector('[data-dir="-1"]'); for (let i = 0; i < 8; i++) b.click(); }""")
         p.wait_for_timeout(60)
-        self.assertEqual(p.inner_text("#valGlowStrength"), "0")
+        self.assertEqual(p.inner_text("#valGlowStrengthDark"), "0")
         before_limit = body.evaluate("el=>el.scrollTop")
         at_limit = synth()
         self.assertTrue(at_limit["prevented"], at_limit)
@@ -2208,7 +2306,7 @@ class BrowserReview(unittest.TestCase):
         p.mouse.wheel(0, 140)
         p.wait_for_timeout(80)
         self.assertEqual(body.evaluate("el=>el.scrollTop"), before_limit)
-        self.assertEqual(p.inner_text("#valGlowStrength"), "0")
+        self.assertEqual(p.inner_text("#valGlowStrengthDark"), "0")
         p.mouse.move(0, 0)
         p.wait_for_timeout(40)
         self.assertFalse(wrap.evaluate("el=>el.classList.contains('is-wheel-ready')"))
@@ -2263,6 +2361,15 @@ class BrowserReview(unittest.TestCase):
         self.assertIn("-webkit-mask-composite:xor", css_norm)
         self.assertIn("mask-composite:exclude", css_norm)
         self.assertIn("@supports(corner-shape:superellipse(2))", css_norm)
+        self.assertIsNone(re.search(r"(?<![-\w])(?:-webkit-)?mask\s*:", css), "mask shorthand resets mask-composite")
+        for token in ("mask-image:", "mask-clip:content-box,border-box", "-webkit-mask-image:",
+                      "-webkit-mask-clip:content-box,border-box", "-webkit-mask-composite:xor"):
+            self.assertIn(token, css_norm)
+        supports_idx = css_norm.find("@supports(corner-shape:superellipse(2))")
+        base_css = css_norm[:supports_idx]
+        self.assertRegex(base_css, r"\.vie-results-panel\{[^}]*border-radius:24px")
+        self.assertRegex(base_css, r":is\(\.vie-screen,[^{]*\)\{[^}]*border-radius:18px")
+        self.assertIn("vie-results-panel.vie-surface", css_norm)
         self.assertRegex(css, r"\.vie-bg-thumb\.is-mist[^\n]*conic-gradient[^\n]*#38e8ff")
 
         def set_theme(scheme, bg, texture="proglow", glow="blue"):
@@ -2315,9 +2422,12 @@ class BrowserReview(unittest.TestCase):
         dark_grid = ambient()
         self.assertEqual(dark_grid["color"], "rgb(9, 13, 20)")
         self.assertGreaterEqual(dark_grid["image"].count("repeating-linear-gradient"), 2)
+        self.assertTrue(1 <= dark_grid["image"].count("radial-gradient") <= 3, dark_grid["image"][:500])
         self.assertEqual(dark_grid["afterContent"], "none")
+        mean_grid, channels = bg_mean()
+        self.assertLessEqual(mean_grid, 34.0, (mean_grid, channels))
 
-        # 深色极光柔网：光斑 <= .20，微颗粒噪点只降色带、不混入网格或点阵
+        # 深色极光柔网：超大舞台柔光，微颗粒噪点只降色带、不混入网格或点阵
         set_theme("dark", "mesh")
         dark_mesh = ambient()
         self.assertEqual(dark_mesh["color"], "rgb(6, 9, 14)")
@@ -2328,7 +2438,7 @@ class BrowserReview(unittest.TestCase):
         self.assertLessEqual(dark_mesh["afterOpacity"], 0.08)
         self.assertIn("data:image/svg+xml", dark_mesh["afterImage"])
         mean_mesh, channels = bg_mean()
-        self.assertLessEqual(mean_mesh, 30.0, (mean_mesh, channels))
+        self.assertLessEqual(mean_mesh, 34.0, (mean_mesh, channels))
 
         # 浅色冰川浅雾：保留 #eaf2fc 亮白冰面，棱线和高角度折光带拉出五色棱镜彩虹
         set_theme("light", "mist")
@@ -2343,7 +2453,7 @@ class BrowserReview(unittest.TestCase):
         mean_light, channels = bg_mean()
         self.assertGreater(mean_light, 210.0, (mean_light, channels))
 
-        # 空态内容槽：外托 24px + 内槽 18px 同心，3px 透明边双层 background-clip 凸唇，四边多层 inset + 外凸投影
+        # 空态内容槽：外托 24px + 内槽 18px 同心，1px 利落内口 + 多层递增模糊白圈 + 四边均匀内凹
         well_selectors = [".vie-screen", ".vie-transcript > .vie-empty-state", ".vie-subtitles-box",
                           ".vie-log-box", ".vie-markdown-pre", ".vie-frame-note"]
         def wells():
@@ -2357,15 +2467,25 @@ class BrowserReview(unittest.TestCase):
         supports_curves = p.evaluate("CSS.supports('corner-shape: superellipse(2)')")
         inner = wells()
         for w in inner:
-            self.assertIn(w["border"], ("3px", "4px"), w)
-            self.assertIn(w["borderColor"], ("rgba(0, 0, 0, 0)", "transparent"), w)
+            self.assertEqual(w["border"], "1px", w)
+            self.assertNotIn(w["borderColor"], ("rgba(0, 0, 0, 0)", "transparent"), w)
             self.assertEqual(w["radius"], "18px", w)
             self.assertEqual(w["backdrop"], "none", w)
             self.assertEqual(w["clip"], "none", w)
             self.assertEqual(w["filter"], "none", w)
-            layers = box_shadow_layers(w["shadow"])
-            self.assertGreaterEqual(sum("inset" in layer for layer in layers), 4, (w["sel"], w["shadow"]))
-            self.assertTrue(any("inset" not in layer for layer in layers), (w["sel"], w["shadow"]))
+            layers = parse_box_shadow(w["shadow"])
+            insets = [layer for layer in layers if layer["inset"]]
+            outers = [layer for layer in layers if not layer["inset"]]
+            self.assertGreaterEqual(len(insets), 4, (w["sel"], w["shadow"]))
+            self.assertGreaterEqual(len(outers), 3, (w["sel"], w["shadow"]))
+            self.assertTrue(any(layer["nums"][0] != 0 for layer in insets), (w["sel"], insets))
+            self.assertTrue(any(layer["nums"][1] != 0 for layer in insets), (w["sel"], insets))
+            blurs = sorted(layer["nums"][2] for layer in outers)
+            self.assertTrue(all(blur > 0 for blur in blurs), (w["sel"], blurs))
+            self.assertGreaterEqual(len(set(blurs)), 3, (w["sel"], blurs))
+            self.assertGreater(blurs[-1], blurs[0] * 2, (w["sel"], blurs))
+            for layer in layers:
+                self.assertNotEqual(layer["rgba"][:3], GLOW_RGB["blue"], (w["sel"], layer))
             if supports_curves:
                 self.assertEqual(w["corner"], "superellipse(2)", w)
         by_sel = {w["sel"]: w for w in inner}
@@ -2376,36 +2496,39 @@ class BrowserReview(unittest.TestCase):
         self.assertEqual(by_sel[".vie-subtitles-box"]["before"], "none")
         self.assertEqual(by_sel[".vie-subtitles-box"]["overflowY"], "auto")
         panel_shell = p.evaluate("""() => { const e = document.querySelector('.vie-results-panel'), c = getComputedStyle(e);
-          return {radius: c.borderTopLeftRadius, corner: c.cornerShape, bg: c.backdropFilter}; }""")
+          return {radius: c.borderTopLeftRadius, corner: c.cornerShape, bg: c.backdropFilter, position: c.position}; }""")
         self.assertEqual(panel_shell["radius"], "24px")
+        self.assertEqual(panel_shell["position"], "relative")
         if supports_curves:
             self.assertEqual(panel_shell["corner"], "superellipse(2)")
 
-        # Pro 1px 玻璃彩虹折射边：设置弹窗、队列弹窗、顶栏/输入/进度壳全覆盖，强度跟随 --vie-glow-strength 且弱于主辉光
+        # Pro 1px 玻璃彩虹折射边：设置弹窗、队列弹窗、顶栏/输入/进度/主结果壳全覆盖，强度随当前模式光效联动且弱于主辉光
         p.locator("#openSettingsBtn").click()
         p.locator("[data-settings-tab=appearance]").click()
         p.wait_for_timeout(280)
-        prism_sels = [".vie-settings-dialog", "#library", ".vie-topbar.vie-surface", ".vie-hero-bar.vie-surface", ".vie-progress-strip.vie-surface"]
+        prism_sels = [".vie-settings-dialog", "#library", ".vie-topbar.vie-surface", ".vie-hero-bar.vie-surface", ".vie-progress-strip.vie-surface", ".vie-results-panel.vie-surface"]
         pro = self._alpha7_prism_metrics(p, prism_sels)
         for sel, info in pro.items():
             self.assertIsNotNone(info, sel)
             self.assertEqual(info["content"], '""', (sel, info))
             self.assertIn("conic-gradient", info["image"], (sel, info))
-            self.assertIn("exclude", info["mask"], (sel, info))
-            self.assertIn("exclude", info["webkit"], (sel, info))
+            for key, value in (("mask", info["mask"]), ("webkit", info["webkit"])):
+                self.assertTrue("exclude" in value or "xor" in value, (sel, key, info))
+                self.assertNotIn("add", value, (sel, key, info))
             self.assertEqual(info["padding"], "1px", (sel, info))
             self.assertGreater(float(info["opacity"]), 0.0, (sel, info))
         hi = float(pro[".vie-topbar.vie-surface"]["opacity"])
-        self.assertLessEqual(hi, 0.6 * 0.32 + 0.002, pro[".vie-topbar.vie-surface"])
+        self.assertLessEqual(hi, 0.85 * 0.32 + 0.002, pro[".vie-topbar.vie-surface"])
         panel = p.locator("[data-settings-pane=appearance]")
-        for _ in range(5):
-            panel.locator('[data-param="glowStrength"] [data-dir="-1"]').click()
+        for _ in range(6):
+            panel.locator('[data-param="glowStrengthLight"] [data-dir="-1"]').click()
         p.wait_for_timeout(40)
+        self.assertEqual(panel.locator("#valGlowStrengthLight").inner_text(), "25")
         low = float(self._alpha7_prism_metrics(p, [".vie-topbar.vie-surface"])[".vie-topbar.vie-surface"]["opacity"])
         self.assertGreater(low, 0.0)
         self.assertLess(low, hi * 0.4, (low, hi))
-        for _ in range(5):
-            panel.locator('[data-param="glowStrength"] [data-dir="1"]').click()
+        for _ in range(6):
+            panel.locator('[data-param="glowStrengthLight"] [data-dir="1"]').click()
         panel.locator('[data-glow="blue"]').click()
         p.wait_for_timeout(40)
 
@@ -2427,7 +2550,8 @@ class BrowserReview(unittest.TestCase):
         lib = self._alpha7_prism_metrics(p, ["#library"])["#library"]
         self.assertEqual(lib["content"], '""')
         self.assertIn("conic-gradient", lib["image"])
-        self.assertIn("exclude", lib["mask"])
+        self.assertTrue("exclude" in lib["mask"] or "xor" in lib["mask"])
+        self.assertNotIn("add", lib["mask"])
         p.locator("#libClose").click()
         p.wait_for_timeout(100)
 
@@ -2451,7 +2575,7 @@ class BrowserReview(unittest.TestCase):
         self.assertNotIn("radial-gradient", subs["before"]["bg"])
         self.assertEqual(subs["before"]["before"], "none")
         self.assertEqual(subs["before"]["backdrop"], "none")
-        self.assertEqual(subs["before"]["border"], "3px")
+        self.assertEqual(subs["before"]["border"], "1px")
         self.assertEqual(subs["after"]["border"], subs["before"]["border"])
         self.assertEqual(subs["after"]["shadow"], subs["before"]["shadow"])
         self.assertEqual(subs["after"]["bg"], subs["before"]["bg"])
@@ -2493,6 +2617,7 @@ class BrowserReview(unittest.TestCase):
 
         # 自由静止：非悬停/非切换时 Pro 棱镜边零常驻动画；悬停与主按钮触发单次扫光
         self.assertEqual(p.locator(".vie-topbar").evaluate("el=>getComputedStyle(el,'::before').animationName"), "none")
+        self.assertEqual(p.locator(".vie-results-panel.vie-surface").evaluate("el=>getComputedStyle(el,'::before').animationName"), "none")
         self.assertEqual(p.locator("#runBtn").evaluate("el=>getComputedStyle(el,'::before').animationName"), "none")
         p.locator(".vie-topbar").hover(position={"x": 6, "y": 6})
         self.assertEqual(p.locator(".vie-topbar").evaluate("el=>getComputedStyle(el,'::before').animationName"), "vie-prism-sweep")
@@ -2540,17 +2665,17 @@ class BrowserReview(unittest.TestCase):
 
         # 棱镜边不抢主辉光，且随光效强度实时联动
         hi = float(self._alpha7_prism_metrics(p, [".vie-topbar.vie-surface"])[".vie-topbar.vie-surface"]["opacity"])
-        for _ in range(5):
-            panel.locator('[data-param="glowStrength"] [data-dir="-1"]').click()
+        for _ in range(4):
+            panel.locator('[data-param="glowStrengthDark"] [data-dir="-1"]').click()
         p.wait_for_timeout(40)
-        self.assertEqual(p.locator("#valGlowStrength").inner_text(), "10")
-        self.assertTrue(p.locator("#valGlowStrength").evaluate("el=>el.classList.contains('is-stepped')"))
-        self.assertEqual(p.locator("#valGlowStrength").evaluate("el=>getComputedStyle(el).animationName"), "vie-step-pop")
+        self.assertEqual(p.locator("#valGlowStrengthDark").inner_text(), "10")
+        self.assertTrue(p.locator("#valGlowStrengthDark").evaluate("el=>el.classList.contains('is-stepped')"))
+        self.assertEqual(p.locator("#valGlowStrengthDark").evaluate("el=>getComputedStyle(el).animationName"), "vie-step-pop")
         lo = float(self._alpha7_prism_metrics(p, [".vie-topbar.vie-surface"])[".vie-topbar.vie-surface"]["opacity"])
         self.assertGreater(lo, 0.0)
         self.assertLess(lo, hi * 0.4, (lo, hi))
-        for _ in range(5):
-            panel.locator('[data-param="glowStrength"] [data-dir="1"]').click()
+        for _ in range(4):
+            panel.locator('[data-param="glowStrengthDark"] [data-dir="1"]').click()
         panel.locator('[data-glow="blue"]').click()
         p.wait_for_timeout(320)
         self.assertIn("@media (prefers-reduced-motion:reduce)", css)
@@ -2679,6 +2804,145 @@ class BrowserReview(unittest.TestCase):
         pm.wait_for_timeout(330)
         check_rows(self._alpha7_seg_align(pm), "mobile mist switch")
         self.assertEqual(pm.evaluate("Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth)"), 0)
+        self.assertFalse(self.errors, self.errors)
+
+    def test_alpha8_split_glow_surface_theme_lights(self):
+        p = self.start(1440, 900)
+        # 旧偏好只有一个 glowStrength 时，浅/深两档都以它为初始回退；新字段各自独立持久化。
+        p.evaluate("""() => localStorage.setItem('vie_prefs_v1', JSON.stringify({
+          scheme:'light', texture:'proglow', bgStyle:'mesh', glow:'blue', params:{glowStrength:40}}))""")
+        p.reload()
+        p.wait_for_selector("#startupCover", state="detached")
+        p.locator("#openSettingsBtn").click()
+        p.locator("[data-settings-tab=appearance]").click()
+        panel = p.locator('[data-settings-pane=appearance]')
+        p.wait_for_timeout(80)
+        self.assertEqual(panel.locator("#valGlowStrengthLight").inner_text(), "40")
+        self.assertEqual(panel.locator("#valGlowStrengthDark").inner_text(), "40")
+        inline = p.evaluate("""() => { const s=document.documentElement.style;
+          return {old:s.getPropertyValue('--vie-glow-strength'), light:s.getPropertyValue('--vie-glow-strength-light'),
+            dark:s.getPropertyValue('--vie-glow-strength-dark')}; }""")
+        self.assertEqual(inline, {"old": "", "light": "0.4", "dark": "0.4"})
+        self.assertEqual(p.evaluate("getComputedStyle(document.documentElement).getPropertyValue('--vie-glow-strength').trim()"), "0.4")
+        for _ in range(3):
+            panel.locator('[data-param="glowStrengthLight"] [data-dir="1"]').click()
+        for _ in range(2):
+            panel.locator('[data-param="glowStrengthDark"] [data-dir="-1"]').click()
+        self.assertEqual(panel.locator("#valGlowStrengthLight").inner_text(), "70")
+        self.assertEqual(panel.locator("#valGlowStrengthDark").inner_text(), "20")
+        self.assertEqual(p.evaluate("getComputedStyle(document.documentElement).getPropertyValue('--vie-glow-strength').trim()"), "0.7")
+        panel.locator('[data-scheme="dark"]').click()
+        p.wait_for_timeout(40)
+        self.assertEqual(p.evaluate("getComputedStyle(document.documentElement).getPropertyValue('--vie-glow-strength').trim()"), "0.2")
+        self.assertEqual(panel.locator("#valGlowStrengthLight").inner_text(), "70")
+        panel.locator('[data-scheme="light"]').click()
+        p.wait_for_timeout(40)
+        self.assertEqual(p.evaluate("getComputedStyle(document.documentElement).getPropertyValue('--vie-glow-strength').trim()"), "0.7")
+        stored = p.evaluate("JSON.parse(localStorage.getItem('vie_prefs_v1'))")
+        self.assertEqual(stored["params"]["glowStrengthLight"], 70)
+        self.assertEqual(stored["params"]["glowStrengthDark"], 20)
+        self.assertNotIn("glowStrength", stored["params"])
+        p.reload()
+        p.wait_for_selector("#startupCover", state="detached")
+        p.locator("#openSettingsBtn").click()
+        p.locator("[data-settings-tab=appearance]").click()
+        p.wait_for_timeout(60)
+        self.assertEqual(panel.locator("#valGlowStrengthLight").inner_text(), "70")
+        self.assertEqual(panel.locator("#valGlowStrengthDark").inner_text(), "20")
+        self.assertEqual(p.evaluate("document.documentElement.style.getPropertyValue('--vie-glow-strength')"), "")
+        self.assertEqual(p.evaluate("getComputedStyle(document.documentElement).getPropertyValue('--vie-glow-strength').trim()"), "0.7")
+        panel.locator('[data-scheme="dark"]').click()
+        p.wait_for_timeout(40)
+        self.assertEqual(p.evaluate("getComputedStyle(document.documentElement).getPropertyValue('--vie-glow-strength').trim()"), "0.2")
+        panel.locator('[data-scheme="light"]').click()
+        p.wait_for_timeout(40)
+
+        # 界面阴影强度独立于浮窗投影：三个主面板与免责声明在浅/深都随它真实变化。
+        p.click('#resetParamsBtn')
+        p.wait_for_timeout(40)
+        self.assertEqual(panel.locator("#valGlowStrengthLight").inner_text(), "85")
+        self.assertEqual(panel.locator("#valGlowStrengthDark").inner_text(), "50")
+        self.assertEqual(panel.locator("#valSurfaceShadowDepth").inner_text(), "100")
+        self.assertEqual(panel.locator("#valShadowDepth").inner_text(), "60")
+        surface_sels = [".vie-topbar", ".vie-hero-bar", ".vie-results-panel", ".vie-disclaimer"]
+        def surface_shadows():
+            return p.evaluate("""sels => sels.map(s => getComputedStyle(document.querySelector(s)).boxShadow)""", surface_sels)
+        for scheme in ("light", "dark"):
+            panel.locator(f'[data-scheme="{scheme}"]').click()
+            p.wait_for_timeout(40)
+            hi = surface_shadows()
+            for sel, shadow in zip(surface_sels, hi):
+                self.assertGreaterEqual(len(parse_box_shadow(shadow)), 3, (scheme, sel, shadow))
+            for _ in range(3):
+                panel.locator('[data-param="surfaceShadowDepth"] [data-dir="-1"]').click()
+            self.assertEqual(panel.locator("#valSurfaceShadowDepth").inner_text(), "70")
+            self.assertEqual(panel.locator("#valShadowDepth").inner_text(), "60")
+            p.wait_for_timeout(260)
+            lo = surface_shadows()
+            for sel, old, new in zip(surface_sels, hi, lo):
+                self.assertNotEqual(old, new, (scheme, sel, old, new))
+            for _ in range(2):
+                panel.locator('[data-param="shadowDepth"] [data-dir="-1"]').click()
+            self.assertEqual(panel.locator("#valShadowDepth").inner_text(), "40")
+            self.assertEqual(surface_shadows(), lo, scheme)
+            for _ in range(2):
+                panel.locator('[data-param="shadowDepth"] [data-dir="1"]').click()
+            for _ in range(3):
+                panel.locator('[data-param="surfaceShadowDepth"] [data-dir="1"]').click()
+            self.assertEqual(surface_shadows(), hi, scheme)
+
+        # 四主题色：全局舞台柔光、主结果面板底部光效与折射边均随主题通道变化；浅/深对比度均 >= 4.5。
+        p.click('#resetParamsBtn')
+        p.wait_for_timeout(40)
+        ambient_sigs, panel_shadow_sigs = {}, {}
+        for scheme in ("light", "dark"):
+            panel.locator(f'[data-scheme="{scheme}"]').click()
+            panel.locator('[data-texture="proglow"]').click()
+            panel.locator('[data-bg-choice="mesh"]').click()
+            for glow, theme in GLOW_RGB.items():
+                panel.locator(f'[data-glow="{glow}"]').click()
+                p.wait_for_timeout(40)
+                data = p.evaluate("""() => {
+                  const a=document.querySelector('.vie-ambient'), panel=document.querySelector('.vie-results-panel');
+                  const root=getComputedStyle(document.documentElement), btn=getComputedStyle(document.querySelector('#runBtn')), body=getComputedStyle(document.body);
+                  return {ambient:getComputedStyle(a).backgroundImage, sec:root.getPropertyValue('--vie-glow-sec-rgb').trim(),
+                    panelImage:getComputedStyle(panel).backgroundImage, panelShadow:getComputedStyle(panel).boxShadow,
+                    primaryBg:btn.backgroundColor, primaryFg:btn.color, bodyBg:body.backgroundColor, bodyFg:body.color};
+                }""")
+                sec = tuple(int(x.strip()) for x in data["sec"].split(","))
+                self.assertEqual(len(sec), 3)
+                self.assertNotEqual(sec, theme)
+                amb_colors = [entry[:3] for entry in css_rgba_entries(data["ambient"])]
+                self.assertIn(theme, amb_colors, (scheme, glow, data["ambient"][:600]))
+                self.assertIn(sec, amb_colors, (scheme, glow, data["ambient"][:600]))
+                panel_colors = [entry[:3] for entry in css_rgba_entries(data["panelImage"] + " | " + data["panelShadow"])]
+                self.assertIn(theme, panel_colors, (scheme, glow, data["panelImage"][:600], data["panelShadow"]))
+                self.assertIn("radial-gradient", data["panelImage"], (scheme, glow))
+                self.assertGreaterEqual(contrast_ratio(parse_css_color(data["primaryFg"]), parse_css_color(data["primaryBg"])), 4.5,
+                                        (scheme, glow, data["primaryFg"], data["primaryBg"]))
+                self.assertGreaterEqual(contrast_ratio(parse_css_color(data["bodyFg"]), parse_css_color(data["bodyBg"])), 4.5,
+                                        (scheme, glow, data["bodyFg"], data["bodyBg"]))
+                ambient_sigs[(scheme, glow)] = data["ambient"]
+                panel_shadow_sigs[(scheme, glow)] = data["panelShadow"]
+        for scheme in ("light", "dark"):
+            self.assertEqual(len({ambient_sigs[(scheme, glow)] for glow in GLOW_RGB}), 4, scheme)
+            self.assertEqual(len({panel_shadow_sigs[(scheme, glow)] for glow in GLOW_RGB}), 4, scheme)
+
+        # 隐藏 .vie-app 后的纯背景均亮：深色 mist <= 30/255，默认深色光效 50% 的 mesh/grid <= 34/255。
+        panel.locator('[data-scheme="dark"]').click()
+        panel.locator('[data-texture="proglow"]').click()
+        def bg_mean():
+            p.evaluate("document.querySelector('.vie-app').style.visibility='hidden'")
+            p.wait_for_timeout(30)
+            image = Image.open(BytesIO(p.screenshot())).convert("RGB")
+            mean = ImageStat.Stat(image).mean
+            p.evaluate("document.querySelector('.vie-app').style.visibility=''")
+            return sum(mean) / 3.0, mean
+        for bg, limit in (("mist", 30.0), ("mesh", 34.0), ("grid", 34.0)):
+            panel.locator(f'[data-bg-choice="{bg}"]').click()
+            p.wait_for_timeout(360)
+            mean, channels = bg_mean()
+            self.assertLessEqual(mean, limit, (bg, mean, channels))
         self.assertFalse(self.errors, self.errors)
 
     def test_vision(self):
