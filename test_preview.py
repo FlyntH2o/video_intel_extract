@@ -88,7 +88,7 @@ class Preview(unittest.TestCase):
                 self.assertIn("manifest+json", headers["Content-Type"])
                 self.assertEqual(json.loads(data)["share_target"]["method"],"GET")
             if path == "/sw.js":
-                self.assertIn(b"vie-shell-0.1.2-v2", data)
+                self.assertIn(b"vie-shell-0.1.2-v3", data)
             if path.endswith("health"):
                 self.assertIn("ocr_device", json.loads(data))
                 self.assertEqual(json.loads(data)["version"], "0.1.2")
@@ -234,6 +234,16 @@ class Preview(unittest.TestCase):
         self.assertEqual(f["subtitle_text"],"这是画面字幕")
         self.assertEqual(f["screen_text"],"山")
         self.assertEqual(video._clean_screen("t | R2 | A股 | 1 | —"),"R2 | A股")
+
+    def test_bilibili_player_buttons_stay_out_of_hard_subtitles(self):
+        boxes = ("发送", "稿件举报", "精件举报", "弹幕礼仪", "发一条友善的…",
+                 "发一条友善的弹幕 发送 · 弹幕礼仪", "请把这段视频发送给我")
+        frame = {"ocr_boxes_detail": [
+            dict(source_height=1080, x_min=.28, x_max=.72, y_min=.86, y_max=.92,
+                 score=.95, text=text) for text in boxes
+        ]}
+        self.assertTrue(video.split_ocr_subtitle_and_screen([frame]))
+        self.assertEqual(frame["subtitle_text"], boxes[-1])
 
     def test_sub_band_tightened_and_pos_msec(self):
         # yc=0.76 (between 0.74 and 0.82) must stay in screen_text under default (0.82, 0.98)

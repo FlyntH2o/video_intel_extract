@@ -62,6 +62,7 @@ class BrowserReview(unittest.TestCase):
     def setUpClass(cls):
         cls.pw = sync_playwright().start()
         cls.browser = cls.pw.chromium.launch(channel="chrome", headless=True,
+                                              ignore_default_args=["--hide-scrollbars"],
                                               args=["--disable-background-networking"])
         cls.report = []
 
@@ -156,7 +157,7 @@ class BrowserReview(unittest.TestCase):
         self.assertTrue(info["controlsFit"], info)
         self.assertFalse(info["overlap"], info)
         self.assertTrue(info["below" if width < 500 else "side"], info)
-        self.assertLessEqual(info["log"], 48)
+        self.assertLessEqual(info["log"], 78)
         if width < 500:
             self.assertFalse(info["short"], info)
         self.report.append([key, info["log"], info["x"], info["flags"]])
@@ -249,7 +250,7 @@ class BrowserReview(unittest.TestCase):
                 for page in pages:
                     self.assertEqual(page.evaluate('window.checks')[2]['percent'],42)
                 self.assertFalse([k for k in a.evaluate('caches.keys()') if k.startswith('vie-shell-')])
-                self.assertIn("vie-shell-0.1.2-v2", a.request.get(base + "sw.js").text())
+                self.assertIn("vie-shell-0.1.2-v3", a.request.get(base + "sw.js").text())
                 a.fill('#videoUrlInput','保留输入')
                 b.reload()
                 b.click('#openLibrary')
@@ -341,6 +342,8 @@ class BrowserReview(unittest.TestCase):
                         self.assertEqual(p.get_attribute("html","data-capsule-theme"),theme)
                         self.check_layout(p,w,key)
                         p.click('#openLibrary')
+                        self.assertEqual(p.locator('#library').evaluate(
+                            "d=>getComputedStyle(d,'::backdrop').backgroundColor"), "rgba(0, 0, 0, 0)")
                         self.assertTrue(p.locator('#library').evaluate("""d=>{
                           const y=[...document.querySelectorAll('.vie-topbar-actions > button')]
                             .filter(b=>b.getClientRects().length).map(b=>b.getBoundingClientRect().top+b.offsetHeight/2);
@@ -367,7 +370,7 @@ class BrowserReview(unittest.TestCase):
                             self.capture(p,key+"-review")
                             self.touch(p)
                         else:
-                            for btn in ["#runBtn","#pillOcr","[data-tab=comments]","#toggleLogsBtn","#nextFrame","#subMoreBtn","#copyMdBtn"]:
+                            for btn in ["#runBtn","#pillOcr","[data-tab=comments]","#nextFrame","#subMoreBtn","#copyMdBtn"]:
                                 self.press(p,btn)
                             self.press(p,"#prevFrame",True)
                             p.locator("#openSettingsBtn").click()
@@ -414,6 +417,10 @@ class BrowserReview(unittest.TestCase):
                     }"""),key)
                     p.locator("#openSettingsBtn").click()
                     d=p.locator(".vie-settings-dialog")
+                    self.assertEqual(p.locator("#settingsModal").evaluate(
+                        "el=>getComputedStyle(el).backgroundColor"), "rgba(0, 0, 0, 0)")
+                    self.assertRegex(d.evaluate("el=>getComputedStyle(el).boxShadow"), r"0px (22|26)px (60|72)px")
+                    self.assertTrue(p.locator(".vie-app").evaluate("el=>el.inert"))
                     p.mouse.move(1,1)
                     self.assertEqual(p.locator("[data-settings-tab]:visible").count(),5)
                     self.assertEqual(d.bounding_box()["width"],820 if w>760 else 374)
@@ -583,6 +590,15 @@ class BrowserReview(unittest.TestCase):
         self.data = sample_result(frames=416)
         self.run_job(p)
         self.assertEqual(p.inner_text("#metricFrames"), "416")
+        prev = p.locator("#prevFrame")
+        self.assertTrue(prev.is_disabled())
+        self.assertTrue(prev.evaluate("""el=>{
+          const s=getComputedStyle(el);
+          return s.borderTopStyle==='solid' && s.borderTopColor!=='rgba(0, 0, 0, 0)' &&
+            s.backgroundColor!=='rgba(0, 0, 0, 0)' && s.boxShadow==='none';
+        }"""))
+        self.assertEqual(p.locator(".vie-sub-line[aria-current]").evaluate(
+            "el=>getComputedStyle(el).boxShadow"), "none")
         self.assertIn("分组", p.locator("#cueGroup .vie-dd-btn").inner_text())
         self.assertLessEqual(p.locator(".vie-frame-mark").count(), 16)
         rail = p.locator("#frameRail")
@@ -612,6 +628,9 @@ class BrowserReview(unittest.TestCase):
         p.check("#onlyKeyCues")
         self.assertEqual(p.locator("[data-cue]:visible").count(), 1)
         self.assertEqual(p.locator(".vie-key-badge:visible").inner_text(), "要点")
+        p.click("#copySubBtn")
+        p.wait_for_selector("#copySubBtn.is-copied")
+        self.assertEqual(p.evaluate("navigator.clipboard.readText()"), self.data["soft_subtitles"][0]["text"].strip())
         self.assertEqual(p.locator(".vie-frame-mark.is-key").count(), 1)
         pick_dd(p, "#cueGroup", 3)
         self.assertEqual(p.locator("[data-cue]:visible").count(), 1)
@@ -619,6 +638,7 @@ class BrowserReview(unittest.TestCase):
         self.assertEqual(first_star.get_attribute("aria-pressed"), "true")
         first_star.click()
         self.assertTrue(p.locator("#subtitlesEmpty").is_visible())
+        self.assertTrue(p.locator("#copySubBtn").is_disabled())
         p.uncheck("#onlyKeyCues")
         self.assertEqual(p.locator("[data-cue]:visible").count(), 20)
         self.assertFalse(self.errors, self.errors)
@@ -707,32 +727,110 @@ class BrowserReview(unittest.TestCase):
 
     def test_log(self):
         for w,h in [(1440,900),(390,844)]:
-            p=self.start(w,h)
+            p = self.start(w,h)
             self.run_job(p)
-            btn=p.locator("#toggleLogsBtn")
-            self.assertEqual(btn.locator("svg").count(),1)
-            self.assertEqual(btn.inner_text().strip(), "日志")
-            hint=p.locator(".vie-log-hint")
-            if w>500:
-                btn.hover()
-                self.assertEqual(hint.evaluate("n=>getComputedStyle(n).transitionDelay"),"0.35s")
-                p.wait_for_timeout(210)
-                self.assertEqual(hint.evaluate("n=>getComputedStyle(n).opacity"),"0")
-                p.wait_for_timeout(340)
-                self.assertEqual(hint.evaluate("n=>getComputedStyle(n).opacity"),"1")
-                self.assertIn("打开详细日志",hint.text_content())
-                self.capture(p,"hover")
-                p.mouse.move(1,1)
-                p.wait_for_timeout(180)
-                self.assertEqual(hint.evaluate("n=>getComputedStyle(n).opacity"),"0")
+            p.evaluate("window.scrollTo(0,0)")
+            btn = p.locator("#toggleLogsBtn")
+            box = p.locator("#logBox")
+            strip = p.locator(".vie-progress-strip")
+            hit = p.locator(".vie-progress-hit")
+            self.assertEqual(btn.get_attribute("aria-controls"), "logBox")
+            self.assertEqual(btn.text_content(), "点击展开详细日志")
+            self.assertTrue(box.is_hidden())
+            self.assertTrue(box.evaluate("e=>e.inert"))
+            if w > 500:
+                elapsed = strip.evaluate("""el=>new Promise(resolve=>{
+                  const start=performance.now();
+                  const observe=new MutationObserver(()=>{
+                    if (!el.classList.contains('is-log-hover')) return;
+                    observe.disconnect();
+                    resolve(performance.now()-start);
+                  });
+                  observe.observe(el,{attributes:true,attributeFilter:['class']});
+                  el.dispatchEvent(new PointerEvent('pointerenter',{pointerType:'mouse'}));
+                })""")
+                self.assertGreaterEqual(elapsed, 159)
+                self.assertLess(elapsed, 300)
+                strip.dispatch_event("pointerleave", {"pointerType": "mouse"})
+                self.assertFalse(strip.evaluate("e=>e.classList.contains('is-log-hover')"))
+                hit.hover()
+                p.wait_for_function("getComputedStyle(document.getElementById('toggleLogsBtn')).opacity==='1'")
                 btn.click()
             else:
+                self.assertEqual(btn.evaluate("e=>getComputedStyle(e).opacity"), "1")
                 btn.tap()
-            self.assertTrue(p.locator("#logDialog").is_visible())
-            self.assertIn("7/16",p.inner_text("#logBox"))
+            p.wait_for_selector("#logBox")
+            self.assertEqual(btn.get_attribute("aria-expanded"), "true")
+            self.assertEqual(btn.text_content(), "点击收起详细日志")
+            self.assertIn("7/16", box.inner_text())
+            self.assertTrue(box.evaluate("e=>e.closest('.vie-progress-strip')!==null"))
+            self.assertEqual(p.locator("#logDialog,.vie-log-hint").count(), 0)
+            self.assertEqual(p.evaluate("window.scrollY"), 0)
+            hit.click()
+            p.wait_for_selector("#logBox", state="hidden")
+            self.assertEqual(btn.get_attribute("aria-expanded"), "false")
+            btn.focus()
+            p.keyboard.press("Enter")
+            p.wait_for_selector("#logBox")
+            btn.focus()
             p.keyboard.press("Escape")
-            self.assertFalse(p.locator("#logDialog").is_visible())
+            p.wait_for_selector("#logBox",state="hidden")
+            self.assertFalse(self.errors, self.errors)
             p.context.close()
+
+    def test_audit_wheel_and_quick_preferences(self):
+        p = self.start(1440,900)
+        p.click("#pillQuality")
+        p.locator("#quickPopover button", has_text="480p").click()
+        p.click("#pillPreset")
+        p.locator("#quickPopover button", has_text="精细").click()
+        p.click("#openSettingsBtn")
+        settings = p.locator(".vie-settings-body")
+        self.assertEqual(p.locator(".vie-stepper").count(), 9)
+        self.assertEqual(p.locator(".vie-stepper > .vie-step-wheel").count(), 9)
+        p.click("[data-settings-tab=vision]")
+        p.click("[data-vlm-source=pool]")
+        wrap = p.locator('[data-param="vlmBatches"]')
+        wrap.scroll_into_view_if_needed()
+        before = settings.evaluate("el=>el.scrollTop")
+        burst = wrap.evaluate("""el=>{
+          const wheel = dy=>el.dispatchEvent(new WheelEvent('wheel',{deltaY:dy,bubbles:true,cancelable:true}));
+          return {prevented:[wheel(-1),wheel(-300),wheel(-3000)].every(v=>!v),
+            value:el.querySelector('.vie-step-val').textContent, active:el.classList.contains('is-wheel-active'),
+            color:getComputedStyle(el.querySelector('.vie-step-wheel')).color};
+        }""")
+        self.assertTrue(burst["prevented"] and burst["active"], burst)
+        self.assertEqual(burst["value"], "17")
+        self.assertNotEqual(burst["color"], settings.evaluate("""el=>{
+          const sample=el.querySelector('[data-param="fps"] .vie-step-wheel');
+          return getComputedStyle(sample).color;
+        }"""))
+        p.wait_for_timeout(110)
+        wrap.dispatch_event("wheel", {"deltaY": -120, "bubbles": True, "cancelable": True})
+        self.assertEqual(p.inner_text("#valVlmBatches"), "18")
+        self.assertEqual(settings.evaluate("el=>el.scrollTop"), before)
+        p.wait_for_function("!document.querySelector('[data-param=vlmBatches]').classList.contains('is-wheel-active')")
+        p.reload()
+        p.wait_for_selector("#startupCover", state="detached")
+        self.assertEqual(p.inner_text("#pillQualityText"), "480p")
+        self.assertEqual(p.inner_text("#pillPresetText"), "精细")
+        p.click("#openSettingsBtn")
+        p.click("[data-settings-tab=vision]")
+        self.assertEqual(p.inner_text("#valVlmBatches"), "18")
+        p.mouse.click(3,3)
+        self.assertTrue(p.locator("#settingsModal").is_hidden())
+        self.assertFalse(p.locator(".vie-app").evaluate("el=>el.inert"))
+        p.click("#openLibrary")
+        p.mouse.click(3,3)
+        self.assertTrue(p.locator("#library").is_hidden())
+        p.fill("#videoUrlInput", "BV1JE411F741")
+        self.run_job(p)
+        self.assertEqual(self.submitted["max_vlm_batches"], 18)
+        p.click("#openSettingsBtn")
+        p.click("#resetParamsBtn")
+        p.click("[data-settings-tab=vision]")
+        self.assertEqual(p.locator("#valVlmBatches").text_content(), "16")
+        self.assertFalse(self.errors, self.errors)
 
     def test_vision(self):
         p=self.start(1280,800)

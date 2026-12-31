@@ -39,6 +39,7 @@
     commentLimit: 25,
     subReplyLimit: 20,
     ocrThreads: 4,
+    vlmBatches: 16,
   };
 
   const PARAM_SPECS = {
@@ -50,6 +51,7 @@
     commentLimit: { min: 5, max: 50, step: 5, decimals: 0, el: 'valCommentLimit' },
     subReplyLimit: { min: 0, max: 100, step: 5, decimals: 0, el: 'valSubReplyLimit' },
     ocrThreads: { min: 1, max: 12, step: 1, decimals: 0, el: 'valOcrThreads' },
+    vlmBatches: { min: 4, max: 40, step: 1, decimals: 0, el: 'valVlmBatches' },
   };
 
   const PREFS_STORAGE_KEY = 'vie_prefs_v1';
@@ -166,6 +168,7 @@
         document.querySelectorAll('[data-bili-cdn]').forEach((b) => setChoice(b, b.dataset.biliCdn === p.biliCdn));
         if ($('biliThreadsWrap')) $('biliThreadsWrap').hidden = p.biliCdn === 'native';
       }
+      if (p.preset === 'custom') state.preset = 'custom';
       if (p.params && typeof p.params === 'object') {
         for (const [k, spec] of Object.entries(PARAM_SPECS)) {
           const val = Number(p.params[k]);
@@ -398,6 +401,7 @@
             renderPresetUI(it.val);
           }
         }
+        savePreferences();
         closeQuickPopover();
       });
       return btn;
@@ -1016,23 +1020,37 @@
     document.querySelectorAll('.vie-seg-ctrl button, .vie-browser-btn').forEach(button => {
       setChoice(button, button.classList.contains('is-active'));
     });
+    const wheelIcon = $('stepWheelIcon').content;
+    let nextWheelAt = 0;
     document.querySelectorAll('.vie-stepper').forEach((wrap) => {
       const key = wrap.dataset.param;
       const spec = PARAM_SPECS[key];
       if (!spec) return;
+      wrap.append(wheelIcon.cloneNode(true));
+      let highlightTimer;
+      const step = (direction) => {
+        const next = state.params[key] + direction * spec.step;
+        const clamped = Math.max(spec.min, Math.min(spec.max, next));
+        const value = Number(clamped.toFixed(spec.decimals));
+        if (state.params[key] === value) return;
+        state.params[key] = value;
+        renderParams();
+        if (['fps', 'diff', 'blur', 'batchSize'].includes(key)) renderPresetUI(detectPreset());
+        savePreferences();
+      };
       wrap.querySelectorAll('.vie-step-btn').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          const dir = Number(btn.dataset.dir || 0);
-          const next = state.params[key] + dir * spec.step;
-          const clamped = Math.max(spec.min, Math.min(spec.max, next));
-          state.params[key] = Number(clamped.toFixed(spec.decimals));
-          renderParams();
-          if (['fps', 'diff', 'blur', 'batchSize'].includes(key)) {
-            renderPresetUI(detectPreset());
-          }
-          savePreferences();
-        });
+        btn.addEventListener('click', () => step(Number(btn.dataset.dir)));
       });
+      wrap.addEventListener('wheel', (event) => {
+        event.preventDefault();
+        const now = performance.now();
+        if (!event.deltaY || event.ctrlKey || now < nextWheelAt) return;
+        nextWheelAt = now + 100;
+        step(event.deltaY < 0 ? 1 : -1);
+        wrap.classList.add('is-wheel-active');
+        clearTimeout(highlightTimer);
+        highlightTimer = setTimeout(() => wrap.classList.remove('is-wheel-active'), 180);
+      }, { passive: false });
     });
 
     $('resetParamsBtn').addEventListener('click', () => {
@@ -1100,9 +1118,9 @@
 
   // 状态条保留一行，日志正文只在打开时构建，不抢用户查看旧记录的滚动位置。
   let taskLogs = [], localLogs = [], latestStatus = '';
-  function renderLogDialog() {
+  function renderLogBox() {
     const box = $('logBox');
-    if (!$('logDialog').open) return;
+    if (box.inert) return;
     const follow = box.scrollHeight - box.scrollTop - box.clientHeight < 12;
     const lines = [...taskLogs, ...localLogs].sort((a,b) => a.ts.localeCompare(b.ts));
     if (!lines.length) {
@@ -1131,7 +1149,7 @@
     if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
       line.animate([{opacity:0.35, transform:'translateY(4px)'},{opacity:1,transform:'none'}], {duration:160});
     }
-    renderLogDialog();
+    renderLogBox();
   }
 
   function appendLogs(logs) {
@@ -1141,7 +1159,7 @@
     taskLogs = logs;
     if (!changed) return;
     const text = cleanLogMessage(last.message);
-    if (latestStatus === text) renderLogDialog();
+    if (latestStatus === text) renderLogBox();
     else showStatus(text);
   }
 
@@ -1152,22 +1170,35 @@
   }
 
   function bindLogs() {
-    const dialog = $('logDialog');
+    const strip = document.querySelector('.vie-progress-strip');
     const btn = $('toggleLogsBtn');
-    btn.onclick = () => {
-      dialog.showModal();
-      btn.setAttribute('aria-expanded','true');
-      renderLogDialog();
-      $('logBox').scrollTop = $('logBox').scrollHeight;
-    };
-    $('closeLogsBtn').onclick = () => dialog.close();
-    dialog.addEventListener('click', e => {
-      const r = dialog.getBoundingClientRect();
-      if (e.target === dialog && (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom)) dialog.close();
+    const box = $('logBox');
+    let hoverTimer;
+    strip.addEventListener('pointerenter', (event) => {
+      if (event.pointerType !== 'mouse') return;
+      clearTimeout(hoverTimer);
+      hoverTimer = setTimeout(() => strip.classList.add('is-log-hover'), 160);
     });
-    dialog.addEventListener('close', () => {
-      btn.setAttribute('aria-expanded','false');
-      btn.focus({preventScroll:true});
+    strip.addEventListener('pointerleave', () => {
+      clearTimeout(hoverTimer);
+      strip.classList.remove('is-log-hover');
+    });
+    function toggleLogs() {
+      const expanded = box.inert;
+      if (!expanded && box.contains(document.activeElement)) btn.focus({ preventScroll: true });
+      box.inert = !expanded;
+      strip.classList.toggle('is-log-open', expanded);
+      btn.setAttribute('aria-expanded', String(expanded));
+      btn.textContent = expanded ? '点击收起详细日志' : '点击展开详细日志';
+      if (expanded) renderLogBox();
+    }
+    btn.addEventListener('click', toggleLogs);
+    strip.querySelector('.vie-progress-hit').addEventListener('click', toggleLogs);
+    strip.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape' && !box.inert) {
+        event.preventDefault();
+        toggleLogs();
+      }
     });
   }
 
@@ -1481,6 +1512,10 @@
     showFrame(Math.max(index, 0));
   }
 
+  function cueIsStarred(cue) {
+    return cue.parts.some(({ key }) => review.starred.has(key));
+  }
+
   function updateCueMarks() {
     const box = $('subtitlesBox');
     const onlyKeys = $('onlyKeyCues').checked;
@@ -1489,7 +1524,7 @@
       const entry = box.children[i];
       const row = entry.firstElementChild;
       const star = entry.lastElementChild;
-      const marked = cue.parts.some(({ key }) => review.starred.has(key));
+      const marked = cueIsStarred(cue);
       row.classList.toggle('is-key', marked);
       row.querySelector('.vie-key-badge').hidden = !marked;
       star.setAttribute('aria-pressed', String(marked));
@@ -1499,6 +1534,7 @@
       entry.hidden = onlyKeys && !marked;
       if (!entry.hidden) visible++;
     });
+    $('copySubBtn').disabled = !visible;
     box.hidden = !visible;
     $('subtitlesEmpty').hidden = Boolean(visible);
     $('subtitlesEmpty').textContent = onlyKeys && review.captions.length
@@ -1538,7 +1574,6 @@
     review.active = null;
     review.captions = list;
     review.starts = list.map(s => Number(s.start_sec) || 0);
-    $('copySubBtn').disabled = !list.length;
     $('onlyKeyCues').disabled = !list.length;
     const para = state.subView === 'paragraph';
     box.classList.toggle('is-paragraph', para);
@@ -1667,8 +1702,9 @@
     box.addEventListener('click', e => {
       const star = e.target.closest('[data-star-cue]');
       if (star) {
-        const { parts } = review.captions[Number(star.dataset.starCue)];
-        const marked = parts.some(({ key }) => review.starred.has(key));
+        const cue = review.captions[Number(star.dataset.starCue)];
+        const marked = cueIsStarred(cue);
+        const { parts } = cue;
         for (const { key } of parts) {
           if (marked) review.starred.delete(key);
           else review.starred.add(key);
@@ -1691,9 +1727,9 @@
     });
     document.addEventListener('keydown', e => {
       if ($('lightbox').open || $('library').open || !review.frames.length || $('tabFrames').hidden || !$('settingsModal').hidden ||
-          $('logDialog').open || !$('quickPopover').hidden || e.isComposing || e.defaultPrevented ||
+          !$('quickPopover').hidden || e.isComposing || e.defaultPrevented ||
           e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || e.target.isContentEditable ||
-          e.target.closest('input,textarea,select,[data-input-mode]')) return;
+          e.target.closest('#logBox,input,textarea,select,[data-input-mode]')) return;
       if (e.key.toLowerCase() === 'f') {
         e.preventDefault();
         openLightbox();
@@ -2054,7 +2090,7 @@
         remove_watermarks: $('removeWatermarkToggle') ? $('removeWatermarkToggle').checked : true,
         corner_pixel_mask: $('cornerPixelMaskToggle') ? $('cornerPixelMaskToggle').checked : true,
         export_mode: state.exportMode,
-        max_vlm_batches: Math.min(40, Math.max(4, parseInt($('vlmBatchesInput')?.value, 10) || 16)),
+        max_vlm_batches: state.params.vlmBatches,
       };
 
       if (state.inputMode === 'url') {
@@ -2497,7 +2533,7 @@
 
       const prioIn = document.createElement('input');
       prioIn.type = 'number';
-      prioIn.className = 'vie-input';
+      prioIn.className = 'vie-input vie-pool-priority';
       prioIn.value = String(n.priority || 50);
       prioIn.min = '1';
       prioIn.max = '999';
@@ -2670,7 +2706,8 @@
     $('runHardResplitBtn').addEventListener('click', () => runReextractSubtitles('hard_resplit'));
     $('runPolishSubBtn').addEventListener('click', () => runReextractSubtitles('polish'));
     $('copySubBtn').addEventListener('click', async () => {
-      const text = getActiveSubtitles().map((s) => String(s.text || '').trim()).filter(Boolean).join('\n');
+      const subtitles = $('onlyKeyCues').checked ? review.captions.filter(cueIsStarred) : getActiveSubtitles();
+      const text = subtitles.map((s) => String(s.text || '').trim()).filter(Boolean).join('\n');
       if (!text) return;
       try {
         await navigator.clipboard.writeText(text);
@@ -3226,9 +3263,15 @@
   }
 
   function bindLibrary() {
+    const library = $('library');
     $('openLibrary').onclick = () => showLibrary('queue');
-    $('libClose').onclick = () => $('library').close();
-    $('library').onclose = () => {panel='';};
+    $('libClose').onclick = () => library.close();
+    library.onclose = () => {panel='';};
+    library.addEventListener('click', (e) => {
+      if (e.target !== library) return;
+      const r = library.getBoundingClientRect();
+      if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) library.close();
+    });
     document.querySelectorAll('[data-panel]').forEach(btn=>btn.onclick=()=>showLibrary(btn.dataset.panel));
     $('cueGroup').onchange = renderSubtitles;
     document.addEventListener('keydown',e=>{
@@ -3581,7 +3624,7 @@
     restoreSavedCookiePath();
     loadPreferences();
     renderParams();
-    renderPresetUI(detectPreset());
+    renderPresetUI(state.preset === 'custom' ? 'custom' : detectPreset());
     renderRecommendedModels();
     bindPressFeedback();
     bindReview();

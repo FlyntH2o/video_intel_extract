@@ -1090,6 +1090,10 @@ def _is_ui_chrome_text(txt: str) -> bool:
     s = str(txt or "").strip()
     if not s:
         return False
+    # 播放器底栏词只按完整按钮或按钮组合匹配，保留含相同词语的台词。
+    player_text = re.sub(r"[\s·|｜，、。…⋯]+", "", s)
+    if re.fullmatch(r"(?:发送|[稿精]件举报|弹幕礼仪|发一条友善的(?:弹幕)?)+", player_text):
+        return True
     hits = sum(1 for tok in _UI_CHROME_TOKENS if tok in s)
     if hits >= 2:
         return True
