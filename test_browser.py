@@ -173,7 +173,7 @@ class BrowserReview(unittest.TestCase):
         if path in ("", "app.js", "app.css"):
             route.fulfill(path=WEB / (path or "index.html"))
         elif path == "api/health":
-            route.fulfill(json={"ok": True, "version": "0.1.2-alpha.9", "ytdlp_available": True, "ocr_backend": "rapidocr", "ocr_device": "DirectML GPU"})
+            route.fulfill(json={"ok": True, "version": "0.1.2-beta.1", "ytdlp_available": True, "ocr_backend": "rapidocr", "ocr_device": "DirectML GPU"})
         elif path == "api/pool":
             route.fulfill(json={"ok": True, "nodes": [], "available_count": 1, "vision_available_count": 1})
         elif path == "api/extract":
@@ -274,7 +274,7 @@ class BrowserReview(unittest.TestCase):
         from threading import Thread
         import mimetypes
         old, down, count = True, False, 1
-        version = '0.1.2-alpha.9'
+        version = '0.1.2-beta.1'
         old_worker = b"""self.oninstall=e=>e.waitUntil(caches.open('vie-shell-alpha10-v1')
           .then(c=>c.put('/',new Response('stale alpha.10'))));
           self.onactivate=e=>e.waitUntil(self.clients.claim());"""
@@ -342,7 +342,7 @@ class BrowserReview(unittest.TestCase):
                 for page in pages:
                     self.assertEqual(page.evaluate('window.checks')[2]['percent'],42)
                 self.assertFalse([k for k in a.evaluate('caches.keys()') if k.startswith('vie-shell-')])
-                self.assertIn("vie-shell-0.1.2-alpha9-v1", a.request.get(base + "sw.js").text())
+                self.assertIn("vie-shell-0.1.2-beta1-v1", a.request.get(base + "sw.js").text())
                 a.fill('#videoUrlInput','保留输入')
                 b.reload()
                 b.click('#openLibrary')
@@ -1321,7 +1321,7 @@ class BrowserReview(unittest.TestCase):
         panel.locator("[data-scheme=dark]").click()
         panel.locator("[data-bg-choice=mesh]").click()
         p.wait_for_timeout(300)
-        self.assertEqual(p.evaluate("getComputedStyle(document.querySelector('.vie-ambient')).backgroundColor"), "rgb(7, 9, 14)")
+        self.assertEqual(p.evaluate("getComputedStyle(document.querySelector('.vie-ambient')).backgroundColor"), "rgb(22, 24, 29)")
         # 原生扁平模式必须回归干净素底
         panel.locator("[data-texture=native]").click()
         p.wait_for_timeout(280)
@@ -1915,9 +1915,9 @@ class BrowserReview(unittest.TestCase):
 
     def test_alpha6_glow_wells_mist_ink_icons_copy(self):
         p = self.start(1440, 900)
-        self.assertEqual(p.inner_text("#versionBadge"), "0.1.2-alpha.9")
-        self.assertIn("0.1.2-alpha.9", p.title())
-        self.assertIn("vie-shell-0.1.2-alpha9-v1", (WEB / "sw.js").read_text(encoding="utf-8"))
+        self.assertEqual(p.inner_text("#versionBadge"), "0.1.2-beta.1")
+        self.assertIn("0.1.2-beta.1", p.title())
+        self.assertIn("vie-shell-0.1.2-beta1-v1", (WEB / "sw.js").read_text(encoding="utf-8"))
 
         # 1) 14 枚步进器（28 个加减按钮）全部为 24x24 居中路径
         steppers = p.evaluate("""() => [...document.querySelectorAll('.vie-stepper')].map(w => ({
@@ -1975,9 +1975,11 @@ class BrowserReview(unittest.TestCase):
         p.locator("[data-settings-tab=appearance]").click()
         p.wait_for_timeout(80)
         panel = p.locator("[data-settings-pane=appearance]")
-        carriers = ["#openSettingsBtn", "#themeToggle", "#toggleLogsBtn", ".vie-settings-dialog"]
-        carriers[1] = '[data-settings-pane="appearance"] .vie-seg-ctrl .vie-seg-indicator'
+        indicator_sel = '[data-settings-pane="appearance"] .vie-seg-ctrl .vie-seg-indicator'
+        light_carriers = ["#openSettingsBtn", indicator_sel, "#toggleLogsBtn", ".vie-settings-dialog"]
+        dark_carriers = [".vie-topbar.vie-surface", indicator_sel, ".vie-results-panel.vie-surface", ".vie-settings-dialog"]
         for scheme in ("dark", "light"):
+            carriers = dark_carriers if scheme == "dark" else light_carriers
             panel.locator(f'[data-scheme="{scheme}"]').click()
             panel.locator('[data-texture="proglow"]').click()
             glow_key = "glowStrengthDark" if scheme == "dark" else "glowStrengthLight"
@@ -2006,6 +2008,7 @@ class BrowserReview(unittest.TestCase):
                     self.assertGreater(high[sel]["max"] - low[sel]["max"], 0.08, (scheme, glow, sel, low[sel], high[sel]))
                 p.wait_for_timeout(20)
         for scheme in ("dark", "light"):
+            carriers = dark_carriers if scheme == "dark" else light_carriers
             panel.locator(f'[data-scheme="{scheme}"]').click()
             panel.locator('[data-texture="native"]').click()
             p.wait_for_timeout(40)
@@ -2424,17 +2427,17 @@ class BrowserReview(unittest.TestCase):
         # 深色建筑极简只微压基底，网格完整保留
         set_theme("dark", "grid")
         dark_grid = ambient()
-        self.assertEqual(dark_grid["color"], "rgb(9, 13, 20)")
+        self.assertEqual(dark_grid["color"], "rgb(24, 27, 34)")
         self.assertGreaterEqual(dark_grid["image"].count("repeating-linear-gradient"), 2)
         self.assertTrue(1 <= dark_grid["image"].count("radial-gradient") <= 3, dark_grid["image"][:500])
         self.assertEqual(dark_grid["afterContent"], "none")
         mean_grid, channels = bg_mean()
-        self.assertLessEqual(mean_grid, 34.0, (mean_grid, channels))
+        self.assertLessEqual(mean_grid, 42.0, (mean_grid, channels))
 
         # 深色极光柔网：超大舞台柔光，微颗粒噪点只降色带、不混入网格或点阵
         set_theme("dark", "mesh")
         dark_mesh = ambient()
-        self.assertEqual(dark_mesh["color"], "rgb(7, 9, 14)")
+        self.assertEqual(dark_mesh["color"], "rgb(22, 24, 29)")
         self.assertLessEqual(dark_mesh["beforeOpacity"], 0.14)
         self.assertNotIn("repeating-linear-gradient", dark_mesh["image"])
         self.assertIn("radial-gradient", dark_mesh["image"])
@@ -2442,7 +2445,7 @@ class BrowserReview(unittest.TestCase):
         self.assertLessEqual(dark_mesh["afterOpacity"], 0.08)
         self.assertIn("data:image/svg+xml", dark_mesh["afterImage"])
         mean_mesh, channels = bg_mean()
-        self.assertLessEqual(mean_mesh, 34.0, (mean_mesh, channels))
+        self.assertLessEqual(mean_mesh, 42.0, (mean_mesh, channels))
 
         # 浅色冰川浅雾：保留 #eaf2fc 亮白冰面，棱线和高角度折光带拉出五色棱镜彩虹
         set_theme("light", "mist")
@@ -2932,17 +2935,19 @@ class BrowserReview(unittest.TestCase):
             self.assertEqual(len({ambient_sigs[(scheme, glow)] for glow in GLOW_RGB}), 4, scheme)
             self.assertEqual(len({panel_shadow_sigs[(scheme, glow)] for glow in GLOW_RGB}), 4, scheme)
 
-        # 隐藏 .vie-app 后的纯背景均亮：深色 mist <= 30/255，默认深色光效 50% 的 mesh/grid <= 34/255。
+        # 隐藏 .vie-app 后的纯背景均亮：深色 mist <= 30/255，默认深色光效 50% 的 mesh/grid <= 42/255。
         panel.locator('[data-scheme="dark"]').click()
         panel.locator('[data-texture="proglow"]').click()
         def bg_mean():
-            p.evaluate("document.querySelector('.vie-app').style.visibility='hidden'")
+            p.evaluate("""() => { document.querySelector('.vie-app').style.visibility='hidden';
+              const modal=document.getElementById('settingsModal'); if(modal) modal.style.visibility='hidden'; }""")
             p.wait_for_timeout(30)
             image = Image.open(BytesIO(p.screenshot())).convert("RGB")
             mean = ImageStat.Stat(image).mean
-            p.evaluate("document.querySelector('.vie-app').style.visibility=''")
+            p.evaluate("""() => { document.querySelector('.vie-app').style.visibility='';
+              const modal=document.getElementById('settingsModal'); if(modal) modal.style.visibility=''; }""")
             return sum(mean) / 3.0, mean
-        for bg, limit in (("mist", 30.0), ("mesh", 34.0), ("grid", 34.0)):
+        for bg, limit in (("mist", 30.0), ("mesh", 42.0), ("grid", 42.0)):
             panel.locator(f'[data-bg-choice="{bg}"]').click()
             p.wait_for_timeout(360)
             mean, channels = bg_mean()
@@ -2951,9 +2956,9 @@ class BrowserReview(unittest.TestCase):
 
     def test_alpha9_surgical_frontend_finish(self):
         p = self.start(1440, 900)
-        self.assertEqual(p.inner_text("#versionBadge"), "0.1.2-alpha.9")
-        self.assertIn("0.1.2-alpha.9", p.title())
-        self.assertIn("vie-shell-0.1.2-alpha9-v1", (WEB / "sw.js").read_text(encoding="utf-8"))
+        self.assertEqual(p.inner_text("#versionBadge"), "0.1.2-beta.1")
+        self.assertIn("0.1.2-beta.1", p.title())
+        self.assertIn("vie-shell-0.1.2-beta1-v1", (WEB / "sw.js").read_text(encoding="utf-8"))
 
         def bare_checkboxes():
             return p.evaluate("""() => [...document.querySelectorAll('input[type=checkbox]')]
@@ -3037,10 +3042,10 @@ class BrowserReview(unittest.TestCase):
           return {image:c.backgroundImage,bg:c.backgroundColor,backdrop:c.backdropFilter,shadow:c.boxShadow,
             subImage:sc.backgroundImage,subBg:sc.backgroundColor,subShadow:sc.boxShadow};
         }""")
-        self.assertEqual(after_job["bg"], "rgb(8, 11, 17)")
+        self.assertEqual(after_job["bg"], "rgb(18, 20, 24)")
         self.assertEqual(after_job["image"], "none")
         self.assertEqual(after_job["backdrop"], "none")
-        self.assertEqual(after_job["subBg"], "rgb(8, 11, 17)")
+        self.assertEqual(after_job["subBg"], "rgb(18, 20, 24)")
         self.assertEqual(after_job["subImage"], "none")
         for key in ("shadow", "subShadow"):
             hits = [a for a in css_rgba_entries(after_job[key] + " | " + after_job["subImage"]) if a[:3] == GLOW_RGB["blue"]]
@@ -3167,41 +3172,70 @@ class BrowserReview(unittest.TestCase):
         check_switches()
         dark_mesh = p.evaluate("""() => { const a=document.querySelector('.vie-ambient'), c=getComputedStyle(a);
           return {color:c.backgroundColor,image:c.backgroundImage}; }""")
-        self.assertEqual(dark_mesh["color"], "rgb(7, 9, 14)")
-        self.assertIn("36, 78, 196", dark_mesh["image"])
+        self.assertEqual(dark_mesh["color"], "rgb(22, 24, 29)")
         self.assertIn("66, 133, 244", dark_mesh["image"])
+        self.assertNotIn("36, 78, 196", dark_mesh["image"])
         self.assertNotIn("88, 198, 232", dark_mesh["image"])
         self.assertNotIn("repeating-linear-gradient", dark_mesh["image"])
         p.keyboard.press("Escape")
         p.wait_for_timeout(300)
-        p.evaluate("document.querySelector('.vie-app').style.visibility='hidden'")
+        p.evaluate("""() => { document.querySelector('.vie-app').style.visibility='hidden';
+          const toast=document.querySelector('#completedToast'); if(toast) toast.style.display='none'; }""")
         p.wait_for_timeout(60)
         shot = Image.open(BytesIO(p.screenshot())).convert("RGB")
         w, h = shot.size
-        cw = p.evaluate("document.documentElement.clientWidth")
         def patch_mean(x, y, r=20):
             return sum(ImageStat.Stat(shot.crop((x, y, x + r, y + r))).mean) / 3.0
-        corners = [patch_mean(0, 0), patch_mean(cw - 20, 0), patch_mean(0, h - 20), patch_mean(cw - 20, h - 20)]
-        center = patch_mean(w // 2 - 20, int(h * .34) - 20)
+        xs = [int(w * f) for f in (.06, .22, .38, .5, .62, .78, .94)]
+        top = [patch_mean(x - 10, 2, 20) for x in xs]
+        bottom = [patch_mean(x - 10, h - 22, 20) for x in xs]
         overall = sum(ImageStat.Stat(shot).mean) / 3.0
-        p.evaluate("document.querySelector('.vie-app').style.visibility=''")
-        self.assertLessEqual(overall, 32.0, overall)
-        self.assertLessEqual(max(corners), 18.0, corners)
-        self.assertGreater(center, max(corners) + 8.0, (center, corners))
+        p.evaluate("""() => { document.querySelector('.vie-app').style.visibility='';
+          const toast=document.querySelector('#completedToast'); if(toast) toast.style.display=''; }""")
+        self.assertLessEqual(overall, 42.0, overall)
+        self.assertGreater(sum(top) / len(top), sum(bottom) / len(bottom) + 0.8, (top, bottom))
+        self.assertLess(max(top) - min(top), 18.0, top)
+        for i in range(1, len(top) - 1):
+            neighbors = (top[i - 1] + top[i + 1]) / 2
+            self.assertLess(top[i], neighbors * 1.35 + 2.0, (i, top))
+
+        # 深色明暗极性按实际父容器不反转。
+        dark_pairs = [
+            ("#openSettingsBtn", ".vie-topbar"),
+            ("#copySubBtn", ".vie-results-panel"),
+            ("#subMoreBtn", ".vie-results-panel"),
+            ("#pasteVideo", "#inputPaneUrl"),
+            ("#themeControls .vie-seg-ctrl .vie-seg-indicator", "#themeControls .vie-seg-ctrl"),
+            (".vie-topbar.vie-surface", ".vie-screen"),
+        ]
+        levels = p.evaluate("""pairs => pairs.map(([child, parent]) => {
+          const c = document.querySelector(child);
+          const p = c ? (c.closest(parent) || document.querySelector(parent)) : null;
+          return {child, parent, childColor:c ? getComputedStyle(c).backgroundColor : null,
+            parentColor:p ? getComputedStyle(p).backgroundColor : null};
+        })""", dark_pairs)
+        for row in levels:
+            self.assertTrue(row["childColor"] and row["parentColor"], row)
+            child_rgb, parent_rgb = parse_css_color(row["childColor"]), parse_css_color(row["parentColor"])
+            self.assertGreater(relative_luminance(child_rgb), relative_luminance(parent_rgb), row)
 
         p.click("#openSettingsBtn")
         p.click("[data-settings-tab=appearance]")
         p.wait_for_timeout(80)
-        carriers = ["#openSettingsBtn", "#subMoreBtn", "#themeControls .vie-seg-ctrl .vie-seg-indicator"]
+        indicator_sel = '[data-settings-pane="appearance"] .vie-seg-ctrl .vie-seg-indicator'
+        glow_carriers = [indicator_sel, ".vie-settings-dialog"]
+        flat_carriers = ["#openSettingsBtn", "#subMoreBtn"]
         sec = (88, 198, 232)
-        high = {}
-        for sel in carriers:
+        for sel in flat_carriers:
             style = p.evaluate("""s => { const c=getComputedStyle(document.querySelector(s));
               return {bg:c.backgroundColor,shadow:c.boxShadow,image:c.backgroundImage}; }""", sel)
-            bg = parse_css_color(style["bg"])
-            self.assertTrue(all(channel <= 35 for channel in bg), (sel, bg))
-            fog = [e for e in css_rgba_entries(style["shadow"] + " | " + style["image"]) if e[:3] == sec]
+            self.assertEqual(parse_css_color(style["bg"]), (42, 47, 58), (sel, style))
+            self.assertEqual(style["image"], "none", (sel, style))
+            fog = [e for e in css_rgba_entries(style["shadow"] + " | " + style["image"])
+                   if e[:3] in (GLOW_RGB["blue"], sec)]
             self.assertFalse(fog, (sel, style))
+        high = {}
+        for sel in glow_carriers:
             high[sel] = self._alpha6_glow_metrics(p, sel)
             self.assertTrue(high[sel]["has"], (sel, high[sel]))
             self.assertGreater(high[sel]["max"], 0.0, (sel, high[sel]))
@@ -3209,7 +3243,7 @@ class BrowserReview(unittest.TestCase):
             panel.locator('[data-param="glowStrengthDark"] [data-dir="-1"]').click()
         self.assertEqual(panel.locator("#valGlowStrengthDark").inner_text(), "10")
         p.wait_for_timeout(40)
-        for sel in carriers:
+        for sel in glow_carriers:
             low = self._alpha6_glow_metrics(p, sel)
             self.assertTrue(low["has"], (sel, low))
             self.assertGreater(low["max"], 0.0, (sel, low))
@@ -3218,7 +3252,7 @@ class BrowserReview(unittest.TestCase):
             panel.locator('[data-param="glowStrengthDark"] [data-dir="1"]').click()
         panel.locator('[data-texture="native"]').click()
         p.wait_for_timeout(60)
-        for sel in carriers:
+        for sel in flat_carriers + glow_carriers:
             self.assertFalse(self._alpha6_glow_metrics(p, sel)["has"], sel)
         panel.locator('[data-texture="proglow"]').click()
         panel.locator('[data-scheme="light"]').click()
@@ -3238,6 +3272,95 @@ class BrowserReview(unittest.TestCase):
         self.assertEqual(light_mesh["color"], "rgb(242, 245, 251)")
         alphas = [a[3] for a in css_rgba_entries(light_mesh["image"])]
         self.assertTrue(alphas and max(alphas) <= .18 + 1e-6, (alphas, light_mesh))
+        self.assertFalse(self.errors, self.errors)
+
+    def test_beta1_dark_polarity_segment_snap_and_wide_toolbar(self):
+        p = self.start(1440, 900)
+        self.run_job(p)
+        p.wait_for_function("!document.querySelector('#copySubBtn').disabled && !document.querySelector('#subMoreBtn').disabled")
+        p.wait_for_timeout(400)
+
+        # 1) 深色明暗极性：按实际父容器逐对校验相对亮度，凸起控制必须亮于其容器。
+        pairs = [
+            ("#openSettingsBtn", ".vie-topbar"),
+            ("#copySubBtn", ".vie-results-panel"),
+            ("#subMoreBtn", ".vie-results-panel"),
+            ("#pasteVideo", "#inputPaneUrl"),
+            ("#themeControls .vie-seg-ctrl .vie-seg-indicator", "#themeControls .vie-seg-ctrl"),
+            (".vie-topbar.vie-surface", ".vie-screen"),
+        ]
+        levels = p.evaluate("""pairs => pairs.map(([child, parent]) => {
+          const c = document.querySelector(child);
+          const p = c ? (c.closest(parent) || document.querySelector(parent)) : null;
+          return {child, parent, childColor:c ? getComputedStyle(c).backgroundColor : null,
+            parentColor:p ? getComputedStyle(p).backgroundColor : null};
+        })""", pairs)
+        for row in levels:
+            self.assertTrue(row["childColor"] and row["parentColor"], row)
+            child_rgb, parent_rgb = parse_css_color(row["childColor"]), parse_css_color(row["parentColor"])
+            self.assertGreater(relative_luminance(child_rgb), relative_luminance(parent_rgb), row)
+
+        # 2) 切到隐藏外观页的瞬间，滑块必须先瞬移贴合；可见态切选项仍保留 240ms 平滑滑动。
+        p.click("#openSettingsBtn")
+        p.locator("[data-settings-tab=appearance]").click()
+        snap_js = """() => {
+          const pane = document.querySelector('[data-settings-pane="appearance"]');
+          const seg = pane.querySelector('.vie-seg-ctrl');
+          const ind = seg.querySelector(':scope > .vie-seg-indicator');
+          const active = seg.querySelector(':scope > button.is-active');
+          const a = active.getBoundingClientRect(), i = ind.getBoundingClientRect();
+          return {dx:Math.abs(i.left - a.left), dy:Math.abs(i.top - a.top),
+            dw:Math.abs(i.width - a.width), dh:Math.abs(i.height - a.height),
+            opacity:parseFloat(getComputedStyle(ind).opacity)};
+        }"""
+        snap = p.evaluate(snap_js)
+        self.assertLessEqual(snap["dx"], 1.1, snap)
+        self.assertLessEqual(snap["dy"], 1.1, snap)
+        self.assertLessEqual(snap["dw"], 1.1, snap)
+        self.assertLessEqual(snap["dh"], 1.1, snap)
+        self.assertGreaterEqual(snap["opacity"], .99, snap)
+        p.wait_for_timeout(30)
+        seg = p.locator('[data-settings-pane="appearance"] .vie-seg-ctrl').first
+        seg.locator('[data-scheme="light"]').click()
+        smooth = p.evaluate("""() => {
+          const seg = document.querySelector('[data-settings-pane="appearance"] .vie-seg-ctrl');
+          const ind = seg.querySelector(':scope > .vie-seg-indicator');
+          return {transition:getComputedStyle(ind).transitionDuration};
+        }""")
+        self.assertIn("0.24s", smooth["transition"], smooth)
+        p.wait_for_timeout(340)
+        moved = p.evaluate(snap_js)
+        self.assertLessEqual(moved["dx"], 1.1, moved)
+        self.assertLessEqual(moved["dw"], 1.1, moved)
+        seg.locator('[data-scheme="dark"]').click()
+        p.wait_for_timeout(300)
+        p.keyboard.press("Escape")
+        p.wait_for_timeout(160)
+
+        # 3) 宽屏 1280x800 与 1440x900 跑完任务（含 原始/整理）后，字幕工具栏单排零折行。
+        for w, h in ((1280, 800), (1440, 900)):
+            p.set_viewport_size({"width": w, "height": h})
+            p.wait_for_timeout(160)
+            self.run_job(p)
+            p.wait_for_timeout(160)
+            info = p.evaluate("""() => {
+              const tb = document.querySelector('.vie-sub-toolbar-single');
+              const version = document.querySelector('#subVersionCtrl');
+              const box = tb.getBoundingClientRect();
+              const controls = [...tb.querySelectorAll('button,.vie-key-filter,.vie-sub-toolbar-sep')]
+                .filter(n => n.getClientRects().length && getComputedStyle(n).display !== 'none' && getComputedStyle(n).visibility !== 'hidden')
+                .map(n => n.getBoundingClientRect());
+              const centers = controls.map(r => (r.top + r.bottom) / 2);
+              return {versionVisible:!version.hidden && version.getClientRects().length > 0,
+                wrap:getComputedStyle(tb).flexWrap, dev:Math.max(...centers) - Math.min(...centers),
+                fit:controls.every(r => r.left >= box.left - 1 && r.right <= box.right + 1),
+                x:Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth)};
+            }""")
+            self.assertTrue(info["versionVisible"], (w, h, info))
+            self.assertEqual(info["wrap"], "nowrap", (w, h, info))
+            self.assertLessEqual(info["dev"], 4.0, (w, h, info))
+            self.assertTrue(info["fit"], (w, h, info))
+            self.assertEqual(info["x"], 0, (w, h, info))
         self.assertFalse(self.errors, self.errors)
 
     def test_vision(self):

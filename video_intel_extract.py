@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-视频内容多模态提取工具（本地优先、省词元原型 0.1.2-alpha.9）
+视频内容多模态提取工具（本地优先、省词元原型 0.1.2-beta.1）
 管线流程：
 1. 低帧率扫描 + 像素差值/感知哈希去重 + 大跳变区间二分补帧 + 稳定性/清晰度过滤
 2. 本地离线 RapidOCR 提取画面文字，按文本相似度去重
@@ -37,7 +37,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-APP_VERSION = "0.1.2-alpha.9"
+APP_VERSION = "0.1.2-beta.1"
 MODELS_DIR = Path(__file__).resolve().parent / "models"
 
 

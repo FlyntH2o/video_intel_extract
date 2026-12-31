@@ -886,18 +886,32 @@
 
   function initSegmentedIndicators() {
     const segs = [...document.querySelectorAll('.vie-seg-ctrl')];
+    const visibleStates = new WeakMap();
     const sync = (seg) => {
       const ind = seg.querySelector(':scope > .vie-seg-indicator');
       const active = seg.querySelector(':scope > button.is-active');
       if (!ind) return;
-      if (!active || !active.getClientRects().length) {
+      const previous = visibleStates.get(seg);
+      const activeVisible = !!(active && seg.getClientRects().length && active.getClientRects().length);
+      const width = activeVisible ? active.offsetWidth : 0;
+      const height = activeVisible ? active.offsetHeight : 0;
+      if (!active || !activeVisible || !width || !height) {
         ind.style.opacity = '0';
+        visibleStates.set(seg, { visible: false, width: 0 });
         return;
       }
+      const unsynced = !previous || !previous.visible || previous.width === 0 ||
+        !ind.style.width || parseFloat(ind.style.width) === 0;
       ind.style.removeProperty('opacity');
-      ind.style.width = active.offsetWidth + 'px';
-      ind.style.height = active.offsetHeight + 'px';
+      if (unsynced) ind.style.transition = 'none';
+      ind.style.width = width + 'px';
+      ind.style.height = height + 'px';
       ind.style.translate = active.offsetLeft + 'px ' + active.offsetTop + 'px';
+      if (unsynced) {
+        void ind.offsetWidth;
+        requestAnimationFrame(() => ind.style.removeProperty('transition'));
+      }
+      visibleStates.set(seg, { visible: true, width });
     };
     const all = () => segs.forEach(sync);
     segs.forEach((seg) => {
