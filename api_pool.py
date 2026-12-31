@@ -541,11 +541,19 @@ class ApiPoolClient:
             "Content-Type": "application/json",
             "Accept": "application/json",
         }
+        secret_names = {"authorization", "x-goog-api-key"}
+        secret_headers: dict[str, str] = {}
+        for name, value in (headers_extra or {}).items():
+            # 鉴权头走 unredirected，重定向时不会泄露给第三方域名。
+            if name.lower() in secret_names:
+                secret_headers[name] = value
+            else:
+                headers[name] = value
         req = Request(url, data=body, headers=headers, method="POST")
-        if headers_extra:
-            headers.update(headers_extra)
         if api_key and use_bearer:
-            req.add_unredirected_header("Authorization", f"Bearer {api_key}")
+            secret_headers["Authorization"] = f"Bearer {api_key}"
+        for name, value in secret_headers.items():
+            req.add_unredirected_header(name, value)
         with urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="ignore")
             return json.loads(raw) if raw.strip() else {}

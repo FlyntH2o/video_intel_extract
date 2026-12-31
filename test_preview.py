@@ -819,6 +819,31 @@ class Preview(unittest.TestCase):
             self.assertIn(noise[0], full)
             self.assertIn("环比", full)
 
+    def test_google_key_header_really_sent(self):
+        key = "k-" + secrets.token_hex(8)
+        client = pool.ApiPoolClient(config_data={})
+        seen = []
+
+        class Resp(io.BytesIO):
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+
+        def fake_urlopen(req, timeout=None):
+            seen.append(req)
+            return Resp(b"{}")
+
+        with patch.object(pool, "urlopen", fake_urlopen):
+            client._http_post_json("https://example.invalid/x", key, {"a": 1}, use_bearer=False,
+                                   headers_extra={"x-goog-api-key": key, "X-Trace": "1"})
+            client._http_post_json("https://example.invalid/x", key, {"a": 1})
+        google, bearer = seen
+        self.assertEqual(google.unredirected_hdrs.get("X-goog-api-key"), key)
+        self.assertNotIn("X-goog-api-key", google.headers)
+        self.assertNotIn("Authorization", google.unredirected_hdrs)
+        self.assertEqual(google.headers.get("X-trace"), "1")
+        self.assertEqual(bearer.unredirected_hdrs.get("Authorization"), "Bearer " + key)
+
+
 if __name__=="__main__":
     unittest.main()
 
