@@ -47,6 +47,16 @@ def sample_result(frames=16, count=60):
 
 
 @unittest.skipUnless(sync_playwright, "浏览器验收需已有 Playwright 与 Chrome")
+
+def dd_value(p,sel):
+    return p.evaluate("s=>document.querySelector(s).value",sel)
+
+def pick_dd(p,sel,value):
+    label=p.evaluate("([s,v])=>document.querySelector(s).options.find(o=>o.value===v).label",[sel,str(value)])
+    p.locator(sel+" .vie-dd-btn").click()
+    p.locator(sel+" .vie-dd-opt",has_text=label).first.click()
+
+
 class BrowserReview(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -70,7 +80,7 @@ class BrowserReview(unittest.TestCase):
         if path in ("", "app.js", "app.css"):
             route.fulfill(path=WEB / (path or "index.html"))
         elif path == "api/health":
-            route.fulfill(json={"ok": True, "version": "0.1.1", "ytdlp_available": True, "ocr_backend": "rapidocr", "ocr_device": "DirectML GPU"})
+            route.fulfill(json={"ok": True, "version": "0.1.2", "ytdlp_available": True, "ocr_backend": "rapidocr", "ocr_device": "DirectML GPU"})
         elif path == "api/pool":
             route.fulfill(json={"ok": True, "nodes": [], "available_count": 1, "vision_available_count": 1})
         elif path == "api/extract":
@@ -130,7 +140,7 @@ class BrowserReview(unittest.TestCase):
           function boxSize(n){return n.getBoundingClientRect()}
           const centers = [...document.querySelectorAll('.vie-sub-toolbar-single button,#cueGroup')]
             .filter(n=>n.getClientRects().length).map(n=>boxSize(n).top+boxSize(n).height/2);
-          return {row:Math.max(...centers)-Math.min(...centers),x:document.documentElement.scrollWidth-innerWidth,overflow,short,log:log.height,
+          return {row:Math.max(...centers)-Math.min(...centers),x:Math.max(0,document.documentElement.scrollWidth-document.documentElement.clientWidth),overflow,short,log:log.height,
             side:screen.right<=subs.left,below:box('#frameRail').bottom<=subs.top, flags:box('#frameRail').width};
         }""")
         self.capture(p, key)
@@ -163,7 +173,7 @@ class BrowserReview(unittest.TestCase):
         from threading import Thread
         import mimetypes
         old, down, count = True, False, 1
-        version = '0.1.1'
+        version = '0.1.2'
         old_worker = b"""self.oninstall=e=>e.waitUntil(caches.open('vie-shell-alpha10-v1')
           .then(c=>c.put('/',new Response('stale alpha.10'))));
           self.onactivate=e=>e.waitUntil(self.clients.claim());"""
@@ -284,7 +294,7 @@ class BrowserReview(unittest.TestCase):
             p.locator('#hits mark').first.click()
             p.wait_for_selector('#subtitlesBox mark')
             for size in (1,3,5,10):
-                p.select_option('#cueGroup',str(size))
+                pick_dd(p,'#cueGroup',str(size))
                 self.assertEqual(p.locator('[data-cue]').count(),60//size)
                 self.assertIn('片段 60',p.inner_text('#subtitlesBox'))
             p.locator('[data-cue="1"]').click()
@@ -428,7 +438,7 @@ class BrowserReview(unittest.TestCase):
                           const unique=sel=>new Set(shown(sel).map(n=>JSON.stringify(signature(n)))).size;
                           return {overflow,overlap:overlap.length,out:out.length,dialog:b(dialog).bottom<=innerHeight&&b(dialog).top>=0,
                             active:unique('.vie-seg-ctrl button.is-active'),tracks:unique('.vie-seg-ctrl'),steps:unique('.vie-stepper'),
-                            h:shown('.vie-seg-ctrl,.vie-stepper').map(n=>b(n).height),x:document.documentElement.scrollWidth-innerWidth,
+                            h:shown('.vie-seg-ctrl,.vie-stepper').map(n=>b(n).height),x:Math.max(0,document.documentElement.scrollWidth-document.documentElement.clientWidth),
                             stray:/vie-(choice|thread)/.test(pane.textContent)};
                         }""")
                         if os.getenv("VIE_TEST_SHOTS") and ((section=="video" and w in [390,1280])
@@ -456,9 +466,9 @@ class BrowserReview(unittest.TestCase):
         self.assertTrue(p.locator("#biliThreadsWrap").is_visible())
         p.locator("[data-param=fps] button").last.tap()
         self.assertEqual(p.inner_text("#valFps"),"1.5")
-        self.assertEqual(p.input_value("#ocrDevice"),"auto")
+        self.assertEqual(dd_value(p,'#ocrDevice'),"auto")
         self.assertFalse(p.is_checked("#ocrCls"))
-        p.select_option("#ocrDevice","cpu")
+        pick_dd(p,'#ocrDevice',"cpu")
         p.locator("label.vie-switch[for=ocrCls]").tap()
         p.locator('label.vie-switch[for=ocrToggle]').tap()
         self.assertTrue(p.locator("#ocrFields").is_hidden())
@@ -471,13 +481,13 @@ class BrowserReview(unittest.TestCase):
         self.assertEqual(p.inner_text("#valFps"),"1.5")
         self.assertTrue(p.locator("#ocrFields").is_hidden())
         self.assertTrue(p.is_checked("#ocrCls"))
-        self.assertEqual(p.input_value("#ocrDevice"),"cpu")
+        self.assertEqual(dd_value(p,'#ocrDevice'),"cpu")
         p.locator("#resetParamsBtn").tap()
         self.assertFalse(p.is_checked("#ocrCls"))
-        self.assertEqual(p.input_value("#ocrDevice"),"auto")
+        self.assertEqual(dd_value(p,'#ocrDevice'),"auto")
         self.assertEqual(p.inner_text("#valFps"),"1.0")
         self.assertTrue(p.locator("#ocrFields").is_visible())
-        p.select_option("#ocrDevice","gpu")
+        pick_dd(p,'#ocrDevice',"gpu")
         p.locator("label.vie-switch[for=ocrCls]").tap()
         p.keyboard.press("Escape")
         p.fill("#videoUrlInput", "BV1JE411F741")
@@ -522,7 +532,7 @@ class BrowserReview(unittest.TestCase):
         }""")
         p.wait_for_timeout(300)
         self.assertEqual(counts,[1])
-        self.assertNotIn("demo",p.input_value("#cookiesFileInput"))
+        self.assertNotIn("demo",dd_value(p,'#cookiesFileInput'))
         self.assertFalse(self.errors,self.errors)
 
     def test_seek(self):
@@ -651,7 +661,7 @@ class BrowserReview(unittest.TestCase):
         p.locator("#frameRail").press("End")
         self.assertEqual(p.locator("#frameSegments > span").count(),500)
         self.assertEqual(p.get_attribute("#frameRail","aria-valuenow"),"500")
-        self.assertTrue(p.evaluate("document.documentElement.scrollWidth===innerWidth"))
+        self.assertTrue(p.evaluate("document.documentElement.scrollWidth<=document.documentElement.clientWidth"))
         rail=p.locator("#frameRail")
         rail.scroll_into_view_if_needed()
         self.assertTrue(rail.evaluate("n=>n.scrollWidth===n.clientWidth"))

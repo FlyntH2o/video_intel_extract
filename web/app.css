@@ -1773,7 +1773,7 @@ html[data-capsule-theme="proglow"] .vie-group {
   .vie-surface {min-width:0;border-radius:16px}
   .vie-topbar {padding:10px 12px;display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:6px}
   .vie-brand {grid-column:1;flex-wrap:nowrap}
-  .vie-version-pill {display:none}
+  .vie-version-pill {font-size:10px;padding:1px 6px;white-space:nowrap}
   .vie-brand h1 {font-size:15px}
   .vie-topbar-controls {display:contents}
   #themeToggle {display:flex;grid-area:1/2;padding:6px 10px}
@@ -1984,6 +1984,7 @@ svg[stroke="currentColor"] { stroke-width: 1.6; stroke-linecap: round; stroke-li
 .vie-dd-opt:disabled { opacity: .42; cursor: not-allowed; }
 #cueGroup.vie-dd { width: auto; }
 #cueGroup .vie-dd-btn { min-height: 32px; padding: 0 8px; gap: 4px; }
+@media (max-width: 760px) { #cueGroup .vie-dd-btn { min-height: 36px; } }
 .vie-dd-compact { min-width: 84px; }
 .vie-pool-row-2 .vie-dd { width: 100%; }
 

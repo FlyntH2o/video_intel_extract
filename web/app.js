@@ -1831,6 +1831,8 @@
       $('runBtnLabel').textContent = '开始提取';
       $('stopBtn').hidden = true;
       $('stopBtn').disabled = false;
+      $('skipVlmBtn').hidden = true;
+      $('skipVlmBtn').disabled = false;
     }
 
     // 每次只保留一个进度请求，断线重查原任务，不重复提交。
@@ -1851,6 +1853,8 @@
         $('progressFill').parentElement.setAttribute('aria-valuenow', String(data.percent));
         appendLogs(data.logs);
         if (data.ocr_device) $('healthText').textContent = data.ocr_device;
+        $('skipVlmBtn').hidden = !(data.can_skip_vlm && data.status === 'running');
+        if (data.vlm_cooling_down) $('logStatus').textContent = '视觉模型冷却中，可跳过识图';
         if (data.status === 'done') {
           finish('', data.result?.timings?.total_sec);
           renderResults(data.result);
@@ -1938,6 +1942,7 @@
         remove_watermarks: $('removeWatermarkToggle') ? $('removeWatermarkToggle').checked : true,
         corner_pixel_mask: $('cornerPixelMaskToggle') ? $('cornerPixelMaskToggle').checked : true,
         export_mode: state.exportMode,
+        max_vlm_batches: Math.min(40, Math.max(4, parseInt($('vlmBatchesInput')?.value, 10) || 16)),
       };
 
       if (state.inputMode === 'url') {
@@ -3261,7 +3266,7 @@
       menu.classList.add('is-open');
       try { if (menu.hasAttribute('popover')) menu.showPopover(); } catch (_) { /* 已打开 */ }
       position();
-      openDropdown = { btn, menu };
+      openDropdown = { btn, menu, position };
       btn.setAttribute('aria-expanded', 'true');
       (menu.querySelector('[aria-selected=true]:not(:disabled)') || optionButtons()[0])?.focus({ preventScroll: true });
     }
@@ -3314,7 +3319,7 @@
     }, true);
     window.addEventListener('resize', () => closeOpenDropdown());
     window.addEventListener('scroll', (e) => {
-      if (openDropdown && !openDropdown.menu.contains(e.target)) closeOpenDropdown();
+      if (openDropdown && !openDropdown.menu.contains(e.target)) openDropdown.position();
     }, true);
   }
 
@@ -3484,6 +3489,21 @@
 
     $('runBtn').addEventListener('click', startExtract);
     $('stopBtn').addEventListener('click', cancelCurrentJob);
+    $('skipVlmBtn').addEventListener('click', async () => {
+      if (!state.currentJobId) return;
+      const btn = $('skipVlmBtn');
+      btn.disabled = true;
+      try {
+        const resp = await fetch(`/api/tasks/${state.currentJobId}/skip-vlm`, { method: 'POST' });
+        const d = await resp.json().catch(() => ({}));
+        if (!resp.ok || !d.ok) throw new Error(d.error || `跳过失败 (${resp.status})`);
+        btn.hidden = true;
+        appendLocalLog('已请求跳过识图');
+      } catch (err) {
+        setError(err.message);
+        btn.disabled = false;
+      }
+    });
     let copyTimer;
     $('copyMdBtn').addEventListener('click', async () => {
       if (!state.currentMarkdown) return;
