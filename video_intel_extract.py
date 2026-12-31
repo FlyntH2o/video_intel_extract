@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-视频内容多模态提取工具（本地优先、省词元原型 0.1.2-beta.1）
+视频内容多模态提取工具（本地优先、省词元原型 0.1.3-alpha.1）
 管线流程：
 1. 低帧率扫描 + 像素差值/感知哈希去重 + 大跳变区间二分补帧 + 稳定性/清晰度过滤
 2. 本地离线 RapidOCR 提取画面文字，按文本相似度去重
@@ -14,6 +14,7 @@ import argparse
 import base64
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -37,8 +38,9 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-APP_VERSION = "0.1.2-beta.1"
+APP_VERSION = "0.1.3-alpha.1"
 MODELS_DIR = Path(__file__).resolve().parent / "models"
+log = logging.getLogger("video_intel_extract")
 
 
 class JobCancelledError(Exception):
@@ -3993,6 +3995,7 @@ def run_pipeline(
 
 
 def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
     parser = argparse.ArgumentParser(description="视频帧差抽帧 + 本地 OCR + 拼图识图 + 时间戳合稿")
     parser.add_argument("video", type=Path, help="本地视频路径 (.mp4/.mkv/.webm)")
     parser.add_argument("--sub", type=Path, default=None, help="可选字幕文件 (.srt/.vtt/B站.json)")
@@ -4014,7 +4017,7 @@ def main() -> None:
     args = parser.parse_args()
 
     def _print_progress(event: dict[str, Any]) -> None:
-        print(f"[{event['percent']:3d}%] {event['message']}", flush=True)
+        log.info("[%3d%%] %s", event['percent'], event['message'])
 
     run_pipeline(
         video_path=args.video,

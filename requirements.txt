@@ -5,3 +5,4 @@ rapidocr>=3.0
 onnxruntime>=1.20
 openai>=1.40
 yt-dlp>=2025.1
+mcp>=2,<3

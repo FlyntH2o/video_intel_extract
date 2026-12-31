@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-视频内容多模态提取工具本地 Web 服务（0.1.2-beta.1）
+视频内容多模态提取工具本地 Web 服务（0.1.3-alpha.1）
 - 仅使用 Python 标准库（ThreadingHTTPServer），严格绑定 127.0.0.1
 - 支持链接直扒（yt-dlp＋B 站多 CDN＋多级树状热评）与本地视频/字幕上传双模式
 - 预留 POST /api/ingest/bilibili 接收队列，并支持 POST /api/ingest/bilibili/run 一键触发提取
@@ -17,6 +17,7 @@ import secrets
 from http.cookies import CookieError, SimpleCookie
 from urllib.parse import urlencode
 import json
+import logging
 import mimetypes
 import re
 import shutil
@@ -73,6 +74,7 @@ UPLOADS_DIR = RUNS_DIR / "_uploads"
 INGEST_DIR = BASE_DIR / "ingest_queue"
 POOL_CONFIG_PATH = BASE_DIR / "api_pool.local.json"
 _POOL_CLIENT = ApiPoolClient(config_path=POOL_CONFIG_PATH)
+log = logging.getLogger("video_intel_extract.server")
 
 _FAVICON_SVG = (
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
@@ -507,6 +509,76 @@ def _remote_result(value):
     return value
 
 
+def parse_common_params(body: dict[str, Any], remote: bool = False) -> dict[str, Any]:
+    """把请求体规整为任务参数；Web 与无头 MCP 入口共用。"""
+    vlm_enabled = bool(body.get("vlm_enabled", False))
+    raw_vlm_source = str(body.get("vlm_source") or "").strip().lower()
+    if raw_vlm_source in ALLOWED_VLM_SOURCES:
+        vlm_source = raw_vlm_source
+    elif _POOL_CLIENT.available_nodes(capability="vision"):
+        vlm_source = "pool"
+    elif vlm_enabled:
+        vlm_source = "manual"
+    else:
+        vlm_source = "off"
+    quality = str(body.get("quality") or "720p").strip().lower()
+    if quality not in ALLOWED_QUALITIES:
+        quality = "720p"
+    browser_cookies = str(body.get("browser_cookies") or "none").strip().lower()
+    if browser_cookies not in ALLOWED_COOKIES:
+        browser_cookies = "none"
+    bili_cdn = str(body.get("bili_cdn") or "overseas").strip().lower()
+    if bili_cdn not in ALLOWED_BILI_CDNS:
+        bili_cdn = "overseas"
+    cookies_file = str(body.get("cookies_file") or "").strip()
+    vlm_prompt_mode = str(body.get("vlm_prompt_mode") or "standard").strip().lower()
+    if vlm_prompt_mode not in ALLOWED_VLM_MODES:
+        vlm_prompt_mode = "standard"
+    comment_sort = str(body.get("comment_sort") or "hot").strip().lower()
+    if comment_sort not in ALLOWED_COMMENT_SORTS:
+        comment_sort = "hot"
+    subtitle_priority = str(body.get("subtitle_priority") or "hard_first").strip().lower()
+    if subtitle_priority not in ALLOWED_SUB_PRIORITIES:
+        subtitle_priority = "hard_first"
+    export_mode = str(body.get("export_mode") or "compact").strip().lower()
+    if export_mode not in ALLOWED_EXPORT_MODES:
+        export_mode = "compact"
+    return {
+        "remote": remote,
+        "fps": _clamp_float(body.get("fps"), 1.0, 0.2, 6.0),
+        "diff": _clamp_float(body.get("diff"), 0.12, 0.01, 0.8),
+        "blur": _clamp_float(body.get("blur"), 35.0, 0.0, 500.0),
+        "batch_size": _clamp_int(body.get("batch_size"), 4, 1, 9),
+        "max_vlm_batches": _clamp_int(body.get("max_vlm_batches"), 16, 4, 40),
+        "ocr_enabled": bool(body.get("ocr_enabled", True)),
+        "ocr_device": body.get("ocr_device") if body.get("ocr_device") in ("cpu", "gpu") else "auto",
+        "use_cls": body.get("use_cls") is True,
+        "ocr_threads": _clamp_int(body.get("ocr_threads"), 4, 0, 12),
+        "ocr_max_width": _clamp_int(body.get("ocr_max_width"), 1280, 640, 2560),
+        "fetch_comments": bool(body.get("fetch_comments", True)),
+        "comment_limit": _clamp_int(body.get("comment_limit"), 25, 1, 50),
+        "sub_reply_limit": _clamp_int(body.get("sub_reply_limit"), 20, 0, 100),
+        "comment_sort": comment_sort,
+        "quality": quality,
+        "bili_cdn": bili_cdn,
+        "bili_threads": _clamp_int(body.get("bili_threads"), 8, 1, 16),
+        "auto_cleanup_video": bool(body.get("auto_cleanup_video", True)),
+        "browser_cookies": browser_cookies,
+        "cookies_file": cookies_file,
+        "vlm_url": str(body.get("vlm_url") or "http://127.0.0.1:1234/v1").strip() if (vlm_source == "manual" or vlm_enabled) else "",
+        "vlm_key": str(body.get("vlm_key") or "lm-studio").strip(),
+        "vlm_model": str(body.get("vlm_model") or "qwen3.5-9b").strip(),
+        "vlm_prompt_mode": vlm_prompt_mode,
+        "vlm_no_think": bool(body.get("vlm_no_think", True)),
+        "vlm_source": vlm_source,
+        "subtitle_priority": subtitle_priority,
+        "dedup_rolling_subs": bool(body.get("dedup_rolling_subs", True)),
+        "remove_watermarks": bool(body.get("remove_watermarks", True)),
+        "corner_pixel_mask": bool(body.get("corner_pixel_mask", True)),
+        "export_mode": export_mode,
+    }
+
+
 class LocalHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
@@ -701,72 +773,7 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
         self._send_bytes(target.read_bytes(), mime, status=200)
 
     def _parse_common_params(self, body: dict[str, Any]) -> dict[str, Any]:
-        vlm_enabled = bool(body.get("vlm_enabled", False))
-        raw_vlm_source = str(body.get("vlm_source") or "").strip().lower()
-        if raw_vlm_source in ALLOWED_VLM_SOURCES:
-            vlm_source = raw_vlm_source
-        elif _POOL_CLIENT.available_nodes(capability="vision"):
-            vlm_source = "pool"
-        elif vlm_enabled:
-            vlm_source = "manual"
-        else:
-            vlm_source = "off"
-        quality = str(body.get("quality") or "720p").strip().lower()
-        if quality not in ALLOWED_QUALITIES:
-            quality = "720p"
-        browser_cookies = str(body.get("browser_cookies") or "none").strip().lower()
-        if browser_cookies not in ALLOWED_COOKIES:
-            browser_cookies = "none"
-        bili_cdn = str(body.get("bili_cdn") or "overseas").strip().lower()
-        if bili_cdn not in ALLOWED_BILI_CDNS:
-            bili_cdn = "overseas"
-        cookies_file = str(body.get("cookies_file") or "").strip()
-        vlm_prompt_mode = str(body.get("vlm_prompt_mode") or "standard").strip().lower()
-        if vlm_prompt_mode not in ALLOWED_VLM_MODES:
-            vlm_prompt_mode = "standard"
-        comment_sort = str(body.get("comment_sort") or "hot").strip().lower()
-        if comment_sort not in ALLOWED_COMMENT_SORTS:
-            comment_sort = "hot"
-        subtitle_priority = str(body.get("subtitle_priority") or "hard_first").strip().lower()
-        if subtitle_priority not in ALLOWED_SUB_PRIORITIES:
-            subtitle_priority = "hard_first"
-        export_mode = str(body.get("export_mode") or "compact").strip().lower()
-        if export_mode not in ALLOWED_EXPORT_MODES:
-            export_mode = "compact"
-        return {
-            "remote": self.remote,
-            "fps": _clamp_float(body.get("fps"), 1.0, 0.2, 6.0),
-            "diff": _clamp_float(body.get("diff"), 0.12, 0.01, 0.8),
-            "blur": _clamp_float(body.get("blur"), 35.0, 0.0, 500.0),
-            "batch_size": _clamp_int(body.get("batch_size"), 4, 1, 9),
-            "max_vlm_batches": _clamp_int(body.get("max_vlm_batches"), 16, 4, 40),
-            "ocr_enabled": bool(body.get("ocr_enabled", True)),
-            "ocr_device": body.get("ocr_device") if body.get("ocr_device") in ("cpu", "gpu") else "auto",
-            "use_cls": body.get("use_cls") is True,
-            "ocr_threads": _clamp_int(body.get("ocr_threads"), 4, 0, 12),
-            "ocr_max_width": _clamp_int(body.get("ocr_max_width"), 1280, 640, 2560),
-            "fetch_comments": bool(body.get("fetch_comments", True)),
-            "comment_limit": _clamp_int(body.get("comment_limit"), 25, 1, 50),
-            "sub_reply_limit": _clamp_int(body.get("sub_reply_limit"), 20, 0, 100),
-            "comment_sort": comment_sort,
-            "quality": quality,
-            "bili_cdn": bili_cdn,
-            "bili_threads": _clamp_int(body.get("bili_threads"), 8, 1, 16),
-            "auto_cleanup_video": bool(body.get("auto_cleanup_video", True)),
-            "browser_cookies": browser_cookies,
-            "cookies_file": cookies_file,
-            "vlm_url": str(body.get("vlm_url") or "http://127.0.0.1:1234/v1").strip() if (vlm_source == "manual" or vlm_enabled) else "",
-            "vlm_key": str(body.get("vlm_key") or "lm-studio").strip(),
-            "vlm_model": str(body.get("vlm_model") or "qwen3.5-9b").strip(),
-            "vlm_prompt_mode": vlm_prompt_mode,
-            "vlm_no_think": bool(body.get("vlm_no_think", True)),
-            "vlm_source": vlm_source,
-            "subtitle_priority": subtitle_priority,
-            "dedup_rolling_subs": bool(body.get("dedup_rolling_subs", True)),
-            "remove_watermarks": bool(body.get("remove_watermarks", True)),
-            "corner_pixel_mask": bool(body.get("corner_pixel_mask", True)),
-            "export_mode": export_mode,
-        }
+        return parse_common_params(body, self.remote)
 
     def _ocr_device(self):
         with _JOBS_LOCK:
@@ -1663,6 +1670,7 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
 
 
 def main() -> None:
+    logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(message)s")
     parser = argparse.ArgumentParser(description="视频内容多模态提取工具本地 Web 服务")
     parser.add_argument("--host", default="127.0.0.1", help="仅允许本机回环地址 127.0.0.1")
     parser.add_argument("--port", type=int, default=51620, help="监听端口，默认 51620（0 为自动分配）")
@@ -1678,7 +1686,7 @@ def main() -> None:
             token = secrets.token_urlsafe(32)
             if not sys.stdout.isatty():
                 parser.error("后台远程模式请使用 VIE_AUTH_TOKEN")
-            print("本次远程解锁令牌（仅显示一次）", token, flush=True)
+            log.warning("本次远程解锁令牌（仅显示一次） %s", token)
         if len(token) < 24 or not token.isascii() or not token.isprintable():
             parser.error("请使用至少 24 位随机 ASCII 令牌")
         os.environ.pop("VIE_AUTH_TOKEN", None)
@@ -1698,8 +1706,8 @@ def main() -> None:
     server.gate = AccessGate(token, args.allow_origin)
     server.ocr_device = default_ocr_device()
     bound_host, bound_port = server.server_address[:2]
-    print(f"video_intel_extract {APP_VERSION} listening on http://{bound_host}:{bound_port}", flush=True)
-    print(f"ocr_backend={OCR_BACKEND} ytdlp_available={YTDLP_AVAILABLE}", flush=True)
+    log.info("video_intel_extract %s listening on http://%s:%s", APP_VERSION, bound_host, bound_port)
+    log.info("ocr_backend=%s ytdlp_available=%s", OCR_BACKEND, YTDLP_AVAILABLE)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

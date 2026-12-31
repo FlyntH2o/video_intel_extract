@@ -6,7 +6,7 @@
 
 **本地优先、极度省词元的视频多模态省流工作台 —— 把长视频压成图文时间轴与精华热评**
 
-[![Version](https://img.shields.io/badge/Version-0.1.2--beta.1-6366f1?style=flat-square)](#快速开始)
+[![Version](https://img.shields.io/badge/Version-0.1.3--alpha.1-6366f1?style=flat-square)](#快速开始)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-38bdf8?style=flat-square)](#快速开始)
 [![Mode](https://img.shields.io/badge/Local--First-Zero%20Telemetry-10b981?style=flat-square)](#隐私与安全)
 [![Suite](https://img.shields.io/badge/HaGemini%20Suite-HaTLDW-818cf8?style=flat-square)](#致谢与免责声明)
@@ -93,6 +93,28 @@ python server.py --host 127.0.0.1 --port 51621
 打开浏览器访问 `http://127.0.0.1:51621` 即可使用。
 
 > 命令行也可直接运行 `video_intel_extract.py` 批量处理本地视频与外挂字幕。
+
+---
+
+## MCP 无头接入
+
+后端提供仅走 stdio 的 MCP v2 无头入口 `mcp_server.py`，只暴露 4 个全脱敏工具：`extract_video`（仅接受 http/https 链接或 B 站 BV 号）、`get_task_status`、`get_result_markdown`（默认 12,000 / 最大 30,000 字符游标分页）与 `search_library`。协议帧由官方 SDK 的 `stdio_server()` 在文件描述符层隔离，日志统一写入 `stderr`。
+
+在支持 MCP 的宿主中登记（`cwd` 设为项目根目录；若宿主不支持 `cwd`，把 `command` 换成项目内 `.venv\Scripts\python.exe` 的路径）：
+
+```json
+{
+  "mcpServers": {
+    "hatldw": {
+      "command": ".venv\\Scripts\\python.exe",
+      "args": ["mcp_server.py"],
+      "cwd": "."
+    }
+  }
+}
+```
+
+> 依赖见 `requirements.txt` 中的 `mcp>=2,<3`；离线单测运行 `.venv\Scripts\python.exe test_mcp.py`。
 
 ---
 
