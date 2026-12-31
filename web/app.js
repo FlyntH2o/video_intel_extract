@@ -1213,6 +1213,7 @@
     renderFrameRail([]);
     review.captions = [];
     review.starts = [];
+    resetCueStars();
     review.active = null;
     $('subStatusNote').textContent = '';
     const empty = $('framesEmpty');
@@ -1242,7 +1243,39 @@
   }
 
   // 命中帧按时间排序，进度条按帧等分。视频时间与界面序号分开处理。
-  const review = { frames: [], times: [], captions: [], starts: [], index: -1, active: null };
+  const review = { frames: [], times: [], captions: [], starts: [], index: -1, active: null, starred: new Set() };
+  const framePercent = i => (i + 0.5) * 100 / review.frames.length;
+
+  function resetCueStars() {
+    review.starred.clear();
+    $('onlyKeyCues').checked = false;
+    $('onlyKeyCues').disabled = true;
+  }
+
+  function renderFrameAnchors() {
+    const marks = new Map();
+    const frames = review.frames;
+    // At most one visual anchor and one starred anchor per interval; a star wins.
+    const addMark = (i, isKey) => {
+      const bucket = Math.floor(i * 16 / frames.length);
+      if (!marks.has(bucket) || (isKey && !marks.get(bucket).isKey)) marks.set(bucket, { i, isKey });
+    };
+    frames.forEach((frame, i) => {
+      if (frame.visual_desc?.trim()) addMark(i, false);
+    });
+    review.captions.forEach(cue => {
+      for (const { key, time } of cue.parts) {
+        if (frames.length && review.starred.has(key)) addMark(floorFrameIndex(review.times, time), true);
+      }
+    });
+    $('frameSegments').replaceChildren(...Array.from(marks.values(), ({ i, isKey }) => {
+      const mark = document.createElement('span');
+      mark.className = 'vie-frame-mark';
+      mark.classList.toggle('is-key', isKey);
+      mark.style.left = framePercent(i) + '%';
+      return mark;
+    }));
+  }
 
   function clockLabel(sec) {
     const n = Math.max(0, Math.floor(Number(sec) || 0));
@@ -1327,13 +1360,13 @@
 
   function highlightCaption(i, scroll = true) {
     const box = $('subtitlesBox');
-    const row = box.children[i];
+    const row = box.children[i]?.firstElementChild;
     if (row !== review.active) {
       review.active?.removeAttribute('aria-current');
       review.active = row || null;
       row?.setAttribute('aria-current', 'true');
     }
-    if (!row || !scroll || !box.clientHeight) return;
+    if (!row || row.closest('[hidden]') || !scroll || !box.clientHeight) return;
     // 仅移动字幕容器，不让主页面随拖动来回跳。
     const top = row.getBoundingClientRect().top - box.getBoundingClientRect().top;
     const dest = box.scrollTop + top - Math.max(0, (box.clientHeight - row.offsetHeight) / 2);
@@ -1347,11 +1380,8 @@
     const frame = frames[i];
     if (i !== review.index) {
       const rail = $('frameRail');
-      const nodes = $('frameSegments').children;
-      nodes[review.index]?.classList.remove('is-selected');
       review.index = i;
-      const segment = nodes[i];
-      segment.classList.add('is-selected');
+      $('frameSegments').style.setProperty('--frame-progress', framePercent(i) + '%');
       const time = clockLabel(times[i]);
       $('framePosition').textContent = '#' + (i + 1) + ' / ' + frames.length;
       $('frameTime').textContent = time;
@@ -1362,6 +1392,7 @@
       const image = $('frameImage');
       image.alt = '关键帧 ' + (i + 1) + '，' + time;
       image.hidden = false;
+      $('expandFrame').hidden = false;
       $('framePlaceholder').hidden = true;
       image.src = frame.frame_url;
       // 拆分结果为空时不能回退至含水印和碎片的原始 OCR。
@@ -1441,30 +1472,39 @@
     if (!frames.length) {
       $('frameImage').removeAttribute('src');
       $('frameImage').hidden = true;
+      $('expandFrame').hidden = true;
       switchFrameNoteTab('summary');
       $('framesEmpty').textContent = '未命中画面帧，可调低抽帧阈值后重试。';
       return;
     }
-    // 长片使用逐帧刻度，避免一次下载成百上千张原图。
-    const dense = frames.length > 36;
-    segments.classList.toggle('is-dense', dense);
-    segments.classList.toggle('is-packed', frames.length >= 120);
-    const frag = document.createDocumentFragment();
-    for (const frame of frames) {
-      const seg = document.createElement('span');
-      if (!dense) {
-        const thumb = document.createElement('img');
-        thumb.alt = '';
-        thumb.loading = 'lazy';
-        thumb.decoding = 'async';
-        thumb.src = frame.frame_url;
-        seg.append(thumb);
-      }
-      frag.append(seg);
-    }
-    segments.append(frag);
     $('frameRail').setAttribute('aria-valuemax', String(frames.length));
     showFrame(Math.max(index, 0));
+  }
+
+  function updateCueMarks() {
+    const box = $('subtitlesBox');
+    const onlyKeys = $('onlyKeyCues').checked;
+    let visible = 0;
+    review.captions.forEach((cue, i) => {
+      const entry = box.children[i];
+      const row = entry.firstElementChild;
+      const star = entry.lastElementChild;
+      const marked = cue.parts.some(({ key }) => review.starred.has(key));
+      row.classList.toggle('is-key', marked);
+      row.querySelector('.vie-key-badge').hidden = !marked;
+      star.setAttribute('aria-pressed', String(marked));
+      const label = (marked ? '取消星标' : '添加星标') + ' · ' + clockLabel(cue.start_sec);
+      star.setAttribute('aria-label', label);
+      star.title = label;
+      entry.hidden = onlyKeys && !marked;
+      if (!entry.hidden) visible++;
+    });
+    box.hidden = !visible;
+    $('subtitlesEmpty').hidden = Boolean(visible);
+    $('subtitlesEmpty').textContent = onlyKeys && review.captions.length
+      ? '当前字幕没有星标要点。' : state.subSource === 'hard'
+        ? '暂无硬字幕，可重新提取或调整字幕区域。' : '暂无软字幕，可重提或切换至硬字幕。';
+    renderFrameAnchors();
   }
 
   function renderSubtitles() {
@@ -1482,26 +1522,30 @@
       document.querySelectorAll('[data-sub-version]').forEach((b) => setChoice(b, b.dataset.subVersion === 'raw'));
     }
 
+    const source = state.subVersion === 'polished' && hasPolished ? 'polished' : state.subSource;
     const cues = getActiveSubtitles().slice().sort((a,b) => a.start_sec - b.start_sec);
     const size = Number($('cueGroup').value);
     const list = [];
     for (let i=0; i<cues.length; i+=size) {
       const group = cues.slice(i,i+size);
-      list.push({...group[0], end_sec:group.at(-1).end_sec, text:group.map(c=>c.text).join(' ')});
+      const parts = group.map((cue, offset) => ({
+        key: source + ':' + (i + offset),
+        time: Number(cue.start_sec) || 0
+      }));
+      list.push({...group[0], end_sec:group.at(-1).end_sec, text:group.map(c=>c.text).join(' '), parts});
     }
     const box = $('subtitlesBox');
     review.active = null;
     review.captions = list;
     review.starts = list.map(s => Number(s.start_sec) || 0);
     $('copySubBtn').disabled = !list.length;
-    box.hidden = !list.length;
-    $('subtitlesEmpty').hidden = !!list.length;
-    $('subtitlesEmpty').textContent = state.subSource === 'hard'
-      ? '暂无硬字幕，可重新提取或调整字幕区域。' : '暂无软字幕，可重提或切换至硬字幕。';
+    $('onlyKeyCues').disabled = !list.length;
     const para = state.subView === 'paragraph';
     box.classList.toggle('is-paragraph', para);
     const frag = document.createDocumentFragment();
     list.forEach((s,i) => {
+      const entry = document.createElement(para ? 'span' : 'div');
+      entry.className = 'vie-sub-entry';
       const row = document.createElement(para ? 'span' : 'button');
       row.className = 'vie-sub-line';
       row.dataset.cue = String(i);
@@ -1524,10 +1568,32 @@
       const txt = document.createElement('span');
       txt.textContent = String(s.text || '').trim();
       row.append(txt);
-      frag.append(row);
+      const badge = document.createElement('span');
+      badge.className = 'vie-key-badge';
+      badge.textContent = '要点';
+      row.append(badge);
+      const star = document.createElement('button');
+      star.type = 'button';
+      star.className = 'vie-cue-star';
+      star.dataset.starCue = String(i);
+      const icon = document.createElementNS(SVG_NS, 'svg');
+      icon.setAttribute('viewBox', '0 0 16 16');
+      icon.setAttribute('width', '16');
+      icon.setAttribute('height', '16');
+      icon.setAttribute('stroke', 'currentColor');
+      icon.setAttribute('stroke-width', '1.75');
+      icon.setAttribute('fill', 'none');
+      icon.setAttribute('aria-hidden', 'true');
+      const path = document.createElementNS(SVG_NS, 'path');
+      path.setAttribute('d', 'M8 1.8l1.8 3.8 4.2.5-3 3 .7 4.1L8 11.3l-3.7 1.9.7-4.1-3-3 4.2-.5z');
+      icon.append(path);
+      star.append(icon);
+      entry.append(row, star);
+      frag.append(entry);
       if (para) frag.append(' ');
     });
     box.replaceChildren(frag);
+    updateCueMarks();
     if (review.index >= 0) highlightCaption(nearestCaptionWithin(review.starts, review.times[review.index], list, 4.0));
   }
 
@@ -1535,15 +1601,40 @@
     const rail = $('frameRail');
     const hint = $('frameHint');
     const box = $('subtitlesBox');
-    let dragging = null;
+    const hintImage = $('frameHintImage');
+    let dragging = null, previewIndex = -1, previewTimer;
+    function hidePreview() {
+      hint.hidden = true;
+      hintImage.hidden = true;
+      previewIndex = -1;
+      clearTimeout(previewTimer);
+    }
+    hintImage.onload = () => { hintImage.hidden = hint.hidden; };
+    hintImage.onerror = () => { hintImage.hidden = true; };
     function locate(e) {
       const rect = $('frameSegments').getBoundingClientRect();
       if (!rect.width || !review.frames.length) return;
       const i = Math.max(0, Math.min(review.frames.length - 1,
         e.clientX < rect.left + 1 ? 0 : e.clientX >= rect.right - 1 ? review.frames.length - 1 :
         Math.floor((e.clientX - rect.left) / rect.width * review.frames.length)));
-      hint.textContent = '#' + (i + 1) + ' · ' + clockLabel(review.times[i]);
-      hint.hidden = false;
+      if (previewIndex !== i || hint.hidden) {
+        previewIndex = i;
+        $('frameHintTime').textContent = '#' + (i + 1) + ' · ' + clockLabel(review.times[i]);
+        hint.hidden = false;
+        hintImage.hidden = true;
+        clearTimeout(previewTimer);
+        previewTimer = setTimeout(() => {
+          const url = review.frames[i]?.frame_url;
+          if (!url || hint.hidden) return;
+          if (hintImage.getAttribute('src') === url && hintImage.complete && hintImage.naturalWidth) {
+            hintImage.hidden = false;
+          } else {
+            hintImage.src = url;
+          }
+        }, 80);
+      }
+      const left = rect.width * framePercent(i) / 100 - hint.offsetWidth / 2;
+      hint.style.left = Math.max(0, Math.min(rect.width - hint.offsetWidth, left)) + 'px';
       if (dragging === e.pointerId && i !== review.index) showFrame(i);
     }
     rail.addEventListener('pointerdown', e => {
@@ -1554,12 +1645,12 @@
       locate(e);
     });
     rail.addEventListener('pointermove', locate);
-    rail.addEventListener('pointerleave', () => { if (dragging === null) hint.hidden = true; });
+    rail.addEventListener('pointerleave', () => { if (dragging === null) hidePreview(); });
     for (const type of ['pointerup','lostpointercapture','pointercancel']) {
       rail.addEventListener(type, e => {
         if (e.pointerId !== dragging) return;
         dragging = null;
-        hint.hidden = true;
+        hidePreview();
       });
     }
     $('prevFrame').onclick = () => showFrame(review.index - 1);
@@ -1567,10 +1658,25 @@
     $('frameImage').onerror = () => {
       if (!$('frameImage').hasAttribute('src')) return;
       $('frameImage').hidden = true;
+      $('expandFrame').hidden = true;
       $('framePlaceholder').hidden = false;
       $('framesEmpty').textContent = '这张帧图未能载入，请切换画面。';
     };
+    const filter = $('onlyKeyCues');
+    filter.addEventListener('change', updateCueMarks);
     box.addEventListener('click', e => {
+      const star = e.target.closest('[data-star-cue]');
+      if (star) {
+        const { parts } = review.captions[Number(star.dataset.starCue)];
+        const marked = parts.some(({ key }) => review.starred.has(key));
+        for (const { key } of parts) {
+          if (marked) review.starred.delete(key);
+          else review.starred.add(key);
+        }
+        updateCueMarks();
+        if (filter.checked && marked) filter.focus({ preventScroll: true });
+        return;
+      }
       const row = e.target.closest('[data-cue]');
       if (!row) return;
       const i = Number(row.dataset.cue);
@@ -1584,10 +1690,15 @@
       }
     });
     document.addEventListener('keydown', e => {
-      if ($('library').open || !review.frames.length || $('tabFrames').hidden || !$('settingsModal').hidden ||
+      if ($('lightbox').open || $('library').open || !review.frames.length || $('tabFrames').hidden || !$('settingsModal').hidden ||
           $('logDialog').open || !$('quickPopover').hidden || e.isComposing || e.defaultPrevented ||
           e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || e.target.isContentEditable ||
           e.target.closest('input,textarea,select,[data-input-mode]')) return;
+      if (e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        openLightbox();
+        return;
+      }
       let next;
       if (e.key === 'ArrowLeft') next = review.index - 1;
       else if (e.key === 'ArrowRight') next = review.index + 1;
@@ -1764,6 +1875,7 @@
 
   function renderResults(result) {
     state.currentResult = result;
+    resetCueStars();
     const commentsArr = Array.isArray(result.comments) ? result.comments : [];
     const softArr = Array.isArray(result.soft_subtitles) ? result.soft_subtitles : [];
     const hardArr = Array.isArray(result.hard_subtitles) ? result.hard_subtitles : [];
@@ -2049,8 +2161,9 @@
       }
       text.textContent = data.ocr_device || data.ocr_backend;
       pill.title = (data.ocr_backend || '在线') + ' · ' + (data.ytdlp_available ? 'yt-dlp 就绪' : 'yt-dlp 未装') + ' · 点击重新检测';
-      if (recovered || !poolSynced) loadPoolConfig(poolReady);
+      const pool = recovered || !poolSynced ? loadPoolConfig(poolReady) : null;
       if (recovered || data.active_jobs || watched.size || panel === 'queue') updateQueue();
+      return pool;
     } catch {
       online = poolSynced = false;
       failures++;
@@ -2085,7 +2198,7 @@
       });
       navigator.serviceWorker.register('/sw.js',{updateViaCache:'none'}).catch(()=>{});
     }
-    checkHealth();
+    return checkHealth();
   }
 
   function restoreSavedCookiePath() {
@@ -3189,14 +3302,15 @@
     if (label) btn.setAttribute('aria-label', label);
     const txt = document.createElement('span');
     txt.className = 'vie-dd-text';
-    txt.textContent = cur ? cur.label : '';
+    const prefix = host.dataset.prefix || '';
+    txt.textContent = cur ? prefix + cur.label : '';
     const chev = document.createElementNS(SVG_NS, 'svg');
     chev.setAttribute('viewBox', '0 0 24 24');
     chev.setAttribute('width', '14');
     chev.setAttribute('height', '14');
     chev.setAttribute('fill', 'none');
     chev.setAttribute('stroke', 'currentColor');
-    chev.setAttribute('stroke-width', '1.6');
+    chev.setAttribute('stroke-width', '1.9');
     chev.setAttribute('aria-hidden', 'true');
     chev.classList.add('vie-dd-chev');
     const chevPath = document.createElementNS(SVG_NS, 'path');
@@ -3217,7 +3331,7 @@
         const o = items.find((x) => x.value === String(v));
         if (!o) return;
         cur = o;
-        txt.textContent = o.label;
+        txt.textContent = prefix + o.label;
       },
     });
     Object.defineProperty(host, 'selectedOptions', { configurable: true, get: () => (cur ? [cur] : []) });
@@ -3226,7 +3340,7 @@
     function choose(o) {
       const changed = !cur || cur.value !== o.value;
       cur = o;
-      txt.textContent = o.label;
+      txt.textContent = prefix + o.label;
       closeOpenDropdown(true);
       if (changed) host.dispatchEvent(new Event('change', { bubbles: true }));
     }
@@ -3382,10 +3496,10 @@
   }
 
   function openLightbox() {
-    if (!review.frames.length || review.index < 0) return;
     const dlg = $('lightbox');
+    if ($('frameImage').hidden || review.index < 0 || dlg.open) return;
     lbSync();
-    if (!dlg.open) dlg.showModal();
+    dlg.showModal();
   }
 
   function bindLightbox() {
@@ -3396,6 +3510,7 @@
     img.setAttribute('role', 'button');
     img.title = '点击放大查看';
     img.addEventListener('click', openLightbox);
+    $('expandFrame').addEventListener('click', openLightbox);
     img.addEventListener('keydown', (e) => {
       if (e.key === 'Enter' || e.key === ' ') {
         e.preventDefault();
@@ -3457,7 +3572,7 @@
     dlg.addEventListener('close', () => {
       lightbox.drag = null;
       $('lbImage').removeAttribute('src');
-      $('frameImage').focus({ preventScroll: true });
+      if (document.activeElement === document.body && !img.hidden) img.focus({ preventScroll: true });
     });
   }
 
@@ -3518,9 +3633,8 @@
       }
     });
 
-    bindConnection();
+    bindConnection().finally(() => document.dispatchEvent(new Event('vie-shell-ready')));
   }
 
   init();
-  requestAnimationFrame(() => requestAnimationFrame(() => document.documentElement.classList.remove('vie-boot')));
 })();

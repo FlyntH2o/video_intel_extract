@@ -111,6 +111,7 @@ class BrowserReview(unittest.TestCase):
         page.goto(BASE + "?text=BV1JE411F741")
         page.wait_for_load_state("networkidle")
         page.wait_for_selector("#healthPill.is-ok")
+        page.wait_for_selector("#startupCover", state="detached")
         self.data = sample_result()
         return page
 
@@ -118,6 +119,8 @@ class BrowserReview(unittest.TestCase):
         p.locator("#runBtn").click()
         p.wait_for_function("document.querySelector('#progressPct').textContent==='43%'")
         self.assertIn("7/16", p.inner_text("#logStatus"))
+        self.assertEqual(p.locator("#progressFill").evaluate(
+            "el=>getComputedStyle(el,'::after').animationName"), "vie-progress-shine")
         p.wait_for_function("document.querySelector('#progressPct').textContent==='100%'")
         self.assertFalse(self.errors, self.errors)
 
@@ -138,15 +141,20 @@ class BrowserReview(unittest.TestCase):
             .filter(n=> n.getClientRects().length && Math.min(boxSize(n).width,boxSize(n).height)<35.99)
             .map(n=>n.id||String(n.className));
           function boxSize(n){return n.getBoundingClientRect()}
-          const centers = [...document.querySelectorAll('.vie-sub-toolbar-single button,#cueGroup')]
-            .filter(n=>n.getClientRects().length).map(n=>boxSize(n).top+boxSize(n).height/2);
-          return {row:Math.max(...centers)-Math.min(...centers),x:Math.max(0,document.documentElement.scrollWidth-document.documentElement.clientWidth),overflow,short,log:log.height,
+          const toolbar = box('.vie-sub-toolbar-single');
+          const controls = [...document.querySelectorAll('.vie-sub-toolbar-single button,.vie-key-filter')]
+            .filter(n=>n.getClientRects().length).map(boxSize);
+          const controlsFit = controls.every(r=>r.left>=toolbar.left-1 && r.right<=toolbar.right+1);
+          const overlap = controls.some((r,i)=>controls.slice(i+1).some(q=>
+            Math.min(r.right,q.right)-Math.max(r.left,q.left)>2 && Math.min(r.bottom,q.bottom)-Math.max(r.top,q.top)>2));
+          return {controlsFit,overlap,x:Math.max(0,document.documentElement.scrollWidth-document.documentElement.clientWidth),overflow,short,log:log.height,
             side:screen.right<=subs.left,below:box('#frameRail').bottom<=subs.top, flags:box('#frameRail').width};
         }""")
         self.capture(p, key)
         self.assertEqual(info["x"], 0, info)
         self.assertFalse(info["overflow"], info)
-        self.assertLessEqual(info["row"], 3, info)
+        self.assertTrue(info["controlsFit"], info)
+        self.assertFalse(info["overlap"], info)
         self.assertTrue(info["below" if width < 500 else "side"], info)
         self.assertLessEqual(info["log"], 48)
         if width < 500:
@@ -241,6 +249,7 @@ class BrowserReview(unittest.TestCase):
                 for page in pages:
                     self.assertEqual(page.evaluate('window.checks')[2]['percent'],42)
                 self.assertFalse([k for k in a.evaluate('caches.keys()') if k.startswith('vie-shell-')])
+                self.assertIn("vie-shell-0.1.2-v2", a.request.get(base + "sw.js").text())
                 a.fill('#videoUrlInput','保留输入')
                 b.reload()
                 b.click('#openLibrary')
@@ -314,7 +323,9 @@ class BrowserReview(unittest.TestCase):
             p = self.start(w,h)
             self.run_job(p)
             self.assertEqual(p.inner_text("#healthText"), "CPU 4×3")
-            self.assertEqual(p.locator("#frameSegments > span").count(),16)
+            self.assertGreater(p.locator("#frameSegments > .vie-frame-mark").count(), 0)
+            self.assertLessEqual(p.locator("#frameSegments > .vie-frame-mark").count(), 16)
+            self.assertEqual(p.locator("#frameSegments img").count(), 0)
             self.assertEqual(p.locator("[data-tab]").count(),3)
             for scheme in ("dark","light"):
                 for theme in ("native","proglow"):
@@ -535,6 +546,99 @@ class BrowserReview(unittest.TestCase):
         self.assertNotIn("demo",dd_value(p,'#cookiesFileInput'))
         self.assertFalse(self.errors,self.errors)
 
+    def test_startup_deadline(self):
+        for slow_health in (False, True):
+            with self.subTest(slow_health=slow_health):
+                p = self.browser.new_page(service_workers="block")
+                try:
+                    p.add_init_script("""(() => {
+                      localStorage.setItem('vie_prefs_v1', JSON.stringify({scheme:'light',texture:'native'}));
+                      const fetchNow = window.fetch;
+                      if (SLOW) window.fetch = (...args) => args[0] === '/api/health'
+                        ? new Promise(resolve=>setTimeout(()=>resolve(fetchNow(...args)),1200)) : fetchNow(...args);
+                      window.bootTimes = {};
+                      new MutationObserver(() => {
+                        const cover = document.querySelector('#startupCover');
+                        if (cover) bootTimes.cover ??= {
+                          light:document.documentElement.dataset.pageScheme === 'light',
+                          color:getComputedStyle(cover).backgroundColor
+                        };
+                        if (cover?.classList.contains('is-leaving')) bootTimes.reveal ??= performance.now();
+                        if (!cover && bootTimes.reveal) bootTimes.removed ??= performance.now();
+                      }).observe(document,{childList:true,subtree:true,attributes:true});
+                    })()""".replace("SLOW", json.dumps(slow_health)))
+                    p.route("**/*", self.mock)
+                    p.goto(BASE, wait_until="domcontentloaded")
+                    p.wait_for_function("window.bootTimes?.removed", timeout=2500)
+                    times = p.evaluate("window.bootTimes")
+                    self.assertTrue(times["cover"]["light"])
+                    self.assertGreaterEqual(times["reveal"], 440)
+                    self.assertLess(times["removed"], 1000 if slow_health else 950)
+                    self.assertFalse(p.locator(".vie-app").evaluate("el=>el.inert"))
+                finally:
+                    p.close()
+
+    def test_rework_controls(self):
+        p = self.start(1440, 900)
+        self.data = sample_result(frames=416)
+        self.run_job(p)
+        self.assertEqual(p.inner_text("#metricFrames"), "416")
+        self.assertIn("分组", p.locator("#cueGroup .vie-dd-btn").inner_text())
+        self.assertLessEqual(p.locator(".vie-frame-mark").count(), 16)
+        rail = p.locator("#frameRail")
+        rail.scroll_into_view_if_needed()
+        for edge in (1, -1):
+            box = rail.bounding_box()
+            p.mouse.move(box["x"] + (1 if edge == 1 else box["width"] - 1), box["y"] + 14)
+            p.wait_for_selector("#frameHintImage")
+            hint = p.locator("#frameHint").bounding_box()
+            self.assertGreaterEqual(hint["x"], box["x"] - 1)
+            self.assertLessEqual(hint["x"] + hint["width"], box["x"] + box["width"] + 1)
+        p.mouse.move(0, 0)
+        self.assertTrue(p.locator("#frameHint").is_hidden())
+
+        for trigger in ("#expandFrame", "#frameImage", None):
+            if trigger:
+                p.locator(trigger).click()
+            else:
+                p.keyboard.press("f")
+            p.wait_for_selector("#lightbox[open]")
+            p.keyboard.press("Escape")
+            self.assertFalse(p.locator("#lightbox").is_visible())
+
+        first_star = p.locator('[data-star-cue="0"]')
+        first_star.click()
+        self.assertEqual(first_star.get_attribute("aria-pressed"), "true")
+        p.check("#onlyKeyCues")
+        self.assertEqual(p.locator("[data-cue]:visible").count(), 1)
+        self.assertEqual(p.locator(".vie-key-badge:visible").inner_text(), "要点")
+        self.assertEqual(p.locator(".vie-frame-mark.is-key").count(), 1)
+        pick_dd(p, "#cueGroup", 3)
+        self.assertEqual(p.locator("[data-cue]:visible").count(), 1)
+        p.locator("[data-sub-view=paragraph]").click()
+        self.assertEqual(first_star.get_attribute("aria-pressed"), "true")
+        first_star.click()
+        self.assertTrue(p.locator("#subtitlesEmpty").is_visible())
+        p.uncheck("#onlyKeyCues")
+        self.assertEqual(p.locator("[data-cue]:visible").count(), 20)
+        self.assertFalse(self.errors, self.errors)
+
+        p.click("#openSettingsBtn")
+        p.locator(".vie-settings-body").scroll_into_view_if_needed()
+        scrollbar = p.locator(".vie-settings-body").evaluate("""el=>({
+          width:getComputedStyle(el).scrollbarWidth,
+          color:getComputedStyle(el).scrollbarColor,
+          custom:getComputedStyle(el,'::-webkit-scrollbar').width,
+          button:getComputedStyle(el,'::-webkit-scrollbar-button').display,
+          gutter:getComputedStyle(document.documentElement).scrollbarGutter
+        })""")
+        self.assertEqual(scrollbar, dict(width="auto", color="auto", custom="6px", button="none", gutter="stable"))
+        active = p.locator("[data-settings-tab=video]")
+        active.click()
+        self.assertFalse(active.evaluate("el=>el.matches(':focus-visible')"))
+        p.keyboard.press("ArrowDown")
+        self.assertTrue(p.locator("[data-settings-tab=subtitles]").evaluate("el=>el.matches(':focus-visible')"))
+
     def test_seek(self):
         for w,h in [(1280,800),(390,844)]:
             p=self.start(w,h)
@@ -607,7 +711,7 @@ class BrowserReview(unittest.TestCase):
             self.run_job(p)
             btn=p.locator("#toggleLogsBtn")
             self.assertEqual(btn.locator("svg").count(),1)
-            self.assertFalse(btn.inner_text().strip())
+            self.assertEqual(btn.inner_text().strip(), "日志")
             hint=p.locator(".vie-log-hint")
             if w>500:
                 btn.hover()
@@ -659,7 +763,8 @@ class BrowserReview(unittest.TestCase):
         self.data=sample_result(500,500)
         self.run_job(p)
         p.locator("#frameRail").press("End")
-        self.assertEqual(p.locator("#frameSegments > span").count(),500)
+        self.assertLessEqual(p.locator("#frameSegments > .vie-frame-mark").count(), 16)
+        self.assertEqual(p.locator("#frameSegments img").count(), 0)
         self.assertEqual(p.get_attribute("#frameRail","aria-valuenow"),"500")
         self.assertTrue(p.evaluate("document.documentElement.scrollWidth<=document.documentElement.clientWidth"))
         rail=p.locator("#frameRail")

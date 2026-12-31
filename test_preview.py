@@ -88,7 +88,7 @@ class Preview(unittest.TestCase):
                 self.assertIn("manifest+json", headers["Content-Type"])
                 self.assertEqual(json.loads(data)["share_target"]["method"],"GET")
             if path == "/sw.js":
-                self.assertIn(b"vie-shell-0.1.2-v1", data)
+                self.assertIn(b"vie-shell-0.1.2-v2", data)
             if path.endswith("health"):
                 self.assertIn("ocr_device", json.loads(data))
                 self.assertEqual(json.loads(data)["version"], "0.1.2")

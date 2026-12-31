@@ -13,7 +13,7 @@
 
 [![快速启动 HaTLDW](https://img.shields.io/badge/⚡%20快速启动%20HaTLDW-2563eb?style=for-the-badge)](#快速开始)
 &nbsp;&nbsp;
-[![查看实机预览](https://img.shields.io/badge/🎬%20查看实机预览-1e293b?style=for-the-badge)](#实机预览)
+[![查看实机预览](https://img.shields.io/badge/%F0%9F%8E%AC%20%E6%9F%A5%E7%9C%8B%E5%AE%9E%E6%9C%BA%E9%A2%84%E8%A7%88-1e293b?style=for-the-badge)](#实机预览)
 
 [效果](#实机预览) | [亮点](#核心亮点) | [快速开始](#快速开始) | [配置与模型池](#配置与模型池) | [隐私与安全](#隐私与安全) | [致谢与免责声明](#致谢与免责声明)
 

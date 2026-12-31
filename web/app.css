@@ -1,7 +1,6 @@
 /* Radix 12-Step 海拔 + M3/Carbon 五级按钮 + 聚焦型 Pro 辉光 + 统一五板块设置中心（0.1.0-alpha.12） */
 :root {
   --vie-control: 36px;
-  --vie-seg-radius: 12px;
   --vie-glow-rgb: 66, 133, 244;
   --vie-glow-rim-rgb: 114, 173, 255;
   --vie-glow-text: #0b57d0;
@@ -123,64 +122,41 @@ html[data-capsule-theme="proglow"][data-page-scheme="light"] {
     inset 0 -1px 6px rgba(var(--vie-glow-rgb), 0.14);
 }
 
-/* 全站自定义 6px 细圆角滚动条（隐藏 Windows 原生灰粗上下箭头） */
-html, body, .vie-log-box, .vie-markdown-pre, .vie-comment-list, .vie-cookie-dropdown, .vie-subtitles-box, .vie-pool-list {
-  scrollbar-width: thin;
-  scrollbar-color: var(--vie-scroll-thumb) transparent;
+/* 标准细滚条只用于不识别 WebKit 滚条选择器的浏览器。 */
+html {scrollbar-gutter:stable;}
+@supports not selector(::-webkit-scrollbar) {
+  * {scrollbar-width:thin;scrollbar-color:var(--vie-scroll-thumb) transparent;}
 }
-html::-webkit-scrollbar,
-body::-webkit-scrollbar,
-.vie-log-box::-webkit-scrollbar,
-.vie-markdown-pre::-webkit-scrollbar,
-.vie-comment-list::-webkit-scrollbar,
-.vie-cookie-dropdown::-webkit-scrollbar,
-.vie-subtitles-box::-webkit-scrollbar,
-.vie-pool-list::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+*::-webkit-scrollbar {width:6px;height:6px;}
+*::-webkit-scrollbar-button {display:none;width:0;height:0;}
+*::-webkit-scrollbar-corner, *::-webkit-scrollbar-track {background:transparent;}
+*::-webkit-scrollbar-thumb {background-color:var(--vie-scroll-thumb);border-radius:999px;}
+*::-webkit-scrollbar-thumb:hover {background-color:var(--vie-scroll-hover);}
+
+/* 描边线宽由图标尺寸决定，端点和拐角统一。 */
+:where(svg[stroke="currentColor"]) {stroke-linecap:round;stroke-linejoin:round;}
+
+.vie-startup {
+  position:fixed;inset:0;z-index:10000;display:grid;place-items:center;
+  background:var(--vie-bg);transition:opacity 140ms ease-out;
 }
-html::-webkit-scrollbar-button,
-body::-webkit-scrollbar-button,
-.vie-log-box::-webkit-scrollbar-button,
-.vie-markdown-pre::-webkit-scrollbar-button,
-.vie-comment-list::-webkit-scrollbar-button,
-.vie-cookie-dropdown::-webkit-scrollbar-button,
-.vie-subtitles-box::-webkit-scrollbar-button,
-.vie-pool-list::-webkit-scrollbar-button {
-  display: none;
-  width: 0;
-  height: 0;
+.vie-startup.is-leaving {opacity:0;pointer-events:none;}
+.vie-startup span {
+  width:min(174px,46vw);height:4px;overflow:hidden;border-radius:999px;
+  background:var(--vie-inset);box-shadow:inset 0 0 0 1px var(--vie-border);
 }
-html::-webkit-scrollbar-track,
-body::-webkit-scrollbar-track,
-.vie-log-box::-webkit-scrollbar-track,
-.vie-markdown-pre::-webkit-scrollbar-track,
-.vie-comment-list::-webkit-scrollbar-track,
-.vie-cookie-dropdown::-webkit-scrollbar-track,
-.vie-subtitles-box::-webkit-scrollbar-track,
-.vie-pool-list::-webkit-scrollbar-track {
-  background: transparent;
+.vie-startup span::after {
+  content:"";display:block;width:100%;height:100%;border-radius:inherit;
+  background:rgb(var(--vie-glow-rgb));transform-origin:left;
+  animation:vie-startup 760ms cubic-bezier(.16,1,.3,1) both;
 }
-html::-webkit-scrollbar-thumb,
-body::-webkit-scrollbar-thumb,
-.vie-log-box::-webkit-scrollbar-thumb,
-.vie-markdown-pre::-webkit-scrollbar-thumb,
-.vie-comment-list::-webkit-scrollbar-thumb,
-.vie-cookie-dropdown::-webkit-scrollbar-thumb,
-.vie-subtitles-box::-webkit-scrollbar-thumb,
-.vie-pool-list::-webkit-scrollbar-thumb {
-  background-color: var(--vie-scroll-thumb);
-  border-radius: 999px;
+@keyframes vie-startup {from {transform:scaleX(.06);} to {transform:scaleX(1);}}
+html.vie-boot .vie-app *, html.vie-boot .vie-app *::before, html.vie-boot .vie-app *::after {
+  transition:none !important;animation:none !important;
 }
-html::-webkit-scrollbar-thumb:hover,
-body::-webkit-scrollbar-thumb:hover,
-.vie-log-box::-webkit-scrollbar-thumb:hover,
-.vie-markdown-pre::-webkit-scrollbar-thumb:hover,
-.vie-comment-list::-webkit-scrollbar-thumb:hover,
-.vie-cookie-dropdown::-webkit-scrollbar-thumb:hover,
-.vie-subtitles-box::-webkit-scrollbar-thumb:hover,
-.vie-pool-list::-webkit-scrollbar-thumb:hover {
-  background-color: var(--vie-scroll-hover);
+@media (prefers-reduced-motion:reduce) {
+  .vie-startup {transition:none;}
+  .vie-startup span::after {animation:none;transform:scaleX(.55);}
 }
 
 *, *::before, *::after { box-sizing: border-box; }
@@ -252,16 +228,10 @@ html[data-capsule-theme="proglow"] :is(.vie-soft-btn,.vie-accent-btn,.vie-chip-p
   box-shadow:var(--vie-edge),var(--vie-btn-shadow);
   border-color:var(--vie-step-7);
 }
-html[data-capsule-theme="proglow"] :is(.vie-stepper,.vie-pool-card,#frameRail) {
+html[data-capsule-theme="proglow"] .vie-pool-card {
   background-image:var(--vie-lens);
   box-shadow:var(--vie-edge);
 }
-html[data-capsule-theme="proglow"] #frameRail {box-shadow:0 0 0 1px var(--vie-step-7),var(--vie-edge);}
-html[data-capsule-theme="proglow"] #frameRail::after {
-  content:"";position:absolute;inset:0;border-radius:inherit;pointer-events:none;
-  box-shadow:inset 0 1px 0 #fff5,inset 0 -2px 6px rgba(var(--vie-glow-rgb),.2);
-}
-html[data-capsule-theme="proglow"] #frameSegments {background:transparent;}
 html[data-capsule-theme="proglow"] .vie-switch-track {box-shadow:var(--vie-edge),var(--vie-inset-shadow);}
 html[data-capsule-theme="proglow"] .vie-switch-track::after {
   background:linear-gradient(160deg,white 30%,#e0e9f9);
@@ -270,10 +240,10 @@ html[data-capsule-theme="proglow"] .vie-switch-track::after {
 
 /* 一像素方向性反光只绘在边缘，避免扭曲内容或妨碍点击。 */
 @supports (mask-composite:exclude) {
-  html[data-capsule-theme="proglow"] :is(.vie-settings-dialog,.vie-settings-nav-btn.is-active,.vie-seg-ctrl button.is-active) {
+  html[data-capsule-theme="proglow"] .vie-settings-dialog {
     position:relative;
   }
-  html[data-capsule-theme="proglow"] :is(.vie-settings-dialog,.vie-settings-nav-btn.is-active,.vie-seg-ctrl button.is-active)::before {
+  html[data-capsule-theme="proglow"] .vie-settings-dialog::before {
     content:"";position:absolute;inset:-1px;padding:1px;border-radius:inherit;pointer-events:none;
     background:var(--vie-specular);mask:linear-gradient(white 0 0) content-box,linear-gradient(white 0 0);
     mask-composite:exclude;
@@ -617,13 +587,13 @@ html[data-page-scheme="light"] .vie-tooltip {
 /* 视图、预设、清晰度和节点使用同一条轨道。 */
 .vie-seg-ctrl {
   display:inline-flex;align-items:stretch;gap:2px;min-width:0;
-  height:var(--vie-control);padding:3px;border-radius:var(--vie-seg-radius);
+  height:var(--vie-control);padding:3px;border-radius:999px;
   background:var(--vie-inset);box-shadow:inset 0 0 0 1px var(--vie-border);
 }
 .vie-seg-ctrl button {
   appearance:none;font:inherit;font-weight:500;font-size:12px;
   display:inline-flex;align-items:center;justify-content:center;gap:4px;
-  border-radius:calc(var(--vie-seg-radius) - 3px);border:1px solid transparent;
+  border-radius:999px;border:1px solid transparent;
   white-space:nowrap;cursor:pointer;padding:0 10px;min-width:0;
   color:var(--vie-muted);background:transparent;
 }
@@ -637,7 +607,7 @@ html[data-capsule-theme="proglow"] .vie-seg-ctrl {
   box-shadow:inset 0 0 0 1px var(--vie-border),var(--vie-inset-shadow);
 }
 html[data-capsule-theme="proglow"] .vie-seg-ctrl button.is-active {
-  background-image:var(--vie-lens);box-shadow:var(--vie-edge),var(--vie-btn-shadow);
+  box-shadow:var(--vie-capsule-glow),var(--vie-btn-shadow);
   color:var(--vie-control-ink);border-color:rgba(var(--vie-glow-rgb),.26);
 }
 .vie-seg-compact button {padding-inline:7px;}
@@ -786,16 +756,17 @@ html[data-page-scheme="light"] .vie-browser-btn.is-active { color: var(--vie-glo
 .vie-stepper-tile:nth-child(n+3) {border-top:1px solid var(--vie-border);}
 .vie-stepper-name {font-size:12.5px;font-weight:500;}
 .vie-stepper {
-  display:grid;flex:none;align-items:stretch;text-align:center;
-  grid-template-columns:var(--vie-control) 44px var(--vie-control);
-  height:var(--vie-control);border-radius:var(--vie-seg-radius);
-  background-color:var(--vie-inset);box-shadow:inset 0 0 0 1px var(--vie-border);
+  display:grid;flex:none;align-items:center;text-align:center;padding:3px;
+  grid-template-columns:calc(var(--vie-control) - 6px) 44px calc(var(--vie-control) - 6px);
+  height:var(--vie-control);border-radius:999px;
+  background:var(--vie-inset);box-shadow:inset 0 0 0 1px var(--vie-border),var(--vie-inset-shadow);
 }
 .vie-step-btn {
-  display:grid;place-items:center;appearance:none;font:inherit;font-size:18px;line-height:1;
-  padding:0;border:0;border-radius:inherit;color:var(--vie-ink);background:transparent;cursor:pointer;
+  display:grid;place-items:center;appearance:none;width:100%;aspect-ratio:1;
+  padding:0;border:1px solid var(--vie-step-7);border-radius:50%;
+  color:var(--vie-ink);background:var(--vie-surface-raised);box-shadow:var(--vie-btn-shadow);cursor:pointer;
 }
-.vie-step-btn:hover:not(:disabled) {background-color:var(--vie-hover);}
+.vie-step-btn:hover:not(:disabled) {background-color:color-mix(in srgb,var(--vie-surface-raised),var(--vie-ink) 5%);}
 .vie-step-btn:disabled {color:var(--vie-muted);opacity:.54;cursor:default;}
 .vie-step-val {align-self:center;font:600 13px var(--vie-font);font-variant-numeric:tabular-nums;}
 .vie-thread:has(.vie-stepper[hidden]) {display:none;}
@@ -815,6 +786,9 @@ html[data-page-scheme="light"] .vie-browser-btn.is-active { color: var(--vie-glo
 }
 .vie-switch input:checked + .vie-switch-track {background-color:rgb(var(--vie-glow-rgb));}
 .vie-switch input:checked + .vie-switch-track::after {transform:translateX(16px);}
+@media (hover:hover) {
+  .vie-switch:hover input:not(:disabled) + .vie-switch-track {filter:brightness(1.09);}
+}
 
 .vie-vlm-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
 
@@ -964,15 +938,6 @@ html[data-page-scheme="light"] .vie-accent-btn:not(:disabled) {
   color: var(--vie-base-text);
 }
 
-.vie-primary-btn:focus-visible,
-.vie-accent-btn:focus-visible,
-.vie-soft-btn:focus-visible,
-.vie-ghost-btn:focus-visible,
-.vie-stop-btn:focus-visible {
-  outline: 2px solid rgba(var(--vie-glow-rgb), 0.72);
-  outline-offset: 2px;
-}
-
 .vie-warn-banner {
   margin: 0;
   width: 100%;
@@ -1000,11 +965,11 @@ html[data-page-scheme="light"] .vie-accent-btn:not(:disabled) {
 .vie-progress-strip {
   position:relative;
   z-index:2;
-  padding:3px 8px 3px 14px;
+  padding:3px 10px 9px 14px;
   display:grid;
   align-items:center;
   gap:10px;
-  grid-template-columns:5ch minmax(0,1fr) auto 36px;
+  grid-template-columns:5ch minmax(0,1fr) auto auto;
   border-radius:14px;
   font-size:12px;
 }
@@ -1012,16 +977,29 @@ html[data-page-scheme="light"] .vie-accent-btn:not(:disabled) {
 #progressElapsed {color:var(--vie-muted);}
 .vie-log-status {white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
 .vie-progress-track {
-  position:absolute;bottom:0;left:14px;right:14px;height:3px;
-  border-radius:99px;background:var(--vie-track);overflow:hidden;
+  position:absolute;bottom:4px;left:14px;right:14px;height:4px;
+  border-radius:999px;background:var(--vie-track);overflow:hidden;
+  box-shadow:inset 0 0 0 1px var(--vie-border);
 }
 .vie-progress-fill {
-  height:100%;width:0;border-radius:inherit;background:rgb(var(--vie-glow-rgb));
+  position:relative;overflow:hidden;height:100%;width:0;border-radius:inherit;background:rgb(var(--vie-glow-rgb));
   transition:width 180ms ease-out;
 }
+@media (prefers-reduced-motion:no-preference) {
+  .vie-app:has(#stopBtn:not([hidden])) .vie-progress-fill::after {
+    content:"";position:absolute;inset:0;width:42%;border-radius:inherit;
+    background:linear-gradient(90deg,transparent,#ffffff70,transparent);
+    animation:vie-progress-shine 1.65s ease-in-out infinite;
+  }
+}
+@keyframes vie-progress-shine {from {left:-42%;} to {left:100%;}}
 .vie-log-trigger {position:relative;}
-#toggleLogsBtn {border:none;background:transparent;color:var(--vie-muted);}
-#toggleLogsBtn:hover {color:var(--vie-ink);background:var(--vie-hover);}
+#toggleLogsBtn {
+  width:auto;height:32px;min-width:36px;padding:0 10px;display:inline-flex;gap:5px;
+  border-radius:999px;background-color:var(--vie-inset);color:var(--vie-ink);
+  font:600 11px var(--vie-font);box-shadow:var(--vie-inset-shadow);
+}
+#toggleLogsBtn:hover {background-color:var(--vie-fill-3);}
 .vie-log-hint {
   position:absolute;right:0;bottom:calc(100% + 6px);display:flex;align-items:center;
   gap:7px;white-space:nowrap;pointer-events:none;opacity:0;transform:translateY(4px);
@@ -1137,14 +1115,6 @@ html[data-page-scheme="dark"] .vie-review { --marker:rgb(var(--vie-glow-rim-rgb)
 }
 .vie-transport strong { color:var(--vie-ink);font-size:14px;font-weight:600; }
 #nextFrame { margin-left:auto; }
-#frameHint {
-  margin-left:auto;
-  color:var(--marker);
-  background:rgba(var(--vie-glow-rgb),.1);
-  border-radius:16px;
-  padding:4px 8px;
-  white-space:nowrap;
-}
 .vie-icon-control {
   display:inline-grid;
   place-items:center;
@@ -1160,64 +1130,41 @@ html[data-page-scheme="dark"] .vie-review { --marker:rgb(var(--vie-glow-rim-rgb)
 }
 .vie-icon-control:disabled {color:var(--vie-muted);cursor:default;border-color:transparent;background:none;}
 #frameRail {
-  position:relative;
-  border-radius:9px;
-  overflow:hidden;
-  cursor:ew-resize;
-  user-select:none;
-  touch-action:none;
+  position:relative;display:grid;align-items:center;height:28px;border-radius:999px;
+  cursor:ew-resize;user-select:none;touch-action:none;
 }
 #frameSegments {
-  display:grid;
-  grid-auto-flow:column;
-  grid-auto-columns:minmax(0,1fr);
-  overflow:clip;
-  width:100%;
-  height:40px;
-  position:relative;
-  pointer-events:none;
-  background:var(--vie-inset);
+  position:relative;width:100%;height:5px;border-radius:999px;
+  background:var(--vie-inset);box-shadow:inset 0 0 0 1px var(--vie-border);pointer-events:none;
 }
-#frameSegments > span {
-  position:relative;
-  min-width:0;
-  border-inline-end:1px solid var(--vie-surface);
-  background:rgba(var(--vie-glow-rgb),.28);
+#frameSegments::before {
+  content:"";display:block;width:var(--frame-progress,0%);height:100%;border-radius:inherit;
+  background:color-mix(in srgb,var(--marker) 70%,var(--vie-inset));
 }
-#frameSegments img {width:100%;height:100%;object-fit:cover;opacity:.69;display:block;}
-#frameSegments .is-selected img {opacity:1;}
-#frameSegments .is-selected {
-  background:var(--marker);
-  box-shadow:inset 0 0 0 2px var(--marker);
-  z-index:1;
+#frameSegments::after {
+  content:"";position:absolute;left:clamp(5px,var(--frame-progress,0%),calc(100% - 5px));top:50%;
+  width:9px;height:9px;translate:-50% -50%;border:1px solid var(--vie-surface);
+  border-radius:50%;background:var(--marker);box-shadow:0 0 0 1px var(--marker);
 }
-#frameSegments .is-selected::before {
-  content:"";
-  position:absolute;
-  inset:0;
-  z-index:1;
-  box-shadow:inset 0 0 0 2px var(--marker);
+.vie-frame-mark {
+  position:absolute;top:50%;width:2px;height:10px;translate:-50% -50%;
+  border-radius:999px;background:var(--marker);opacity:.7;
 }
-#frameSegments .is-selected::after {
-  content:"";
-  position:absolute;
-  left:50%;
-  top:0;
-  bottom:0;
-  width:3px;
-  transform:translateX(-50%);
-  border-radius:2px;
-  background:white;
-  box-shadow:0 0 0 1px #0e162a99,0 0 6px var(--marker);
+.vie-frame-mark.is-key {height:13px;opacity:1;box-shadow:0 0 5px var(--marker);}
+#frameHint {
+  position:absolute;left:0;bottom:calc(50% + 13px);z-index:3;pointer-events:none;
+  width:min(118px,100%);display:grid;gap:4px;padding:4px;
+  text-align:center;white-space:nowrap;color:var(--vie-ink);font:600 11px var(--vie-font);
+  background:var(--vie-tooltip-bg);border:1px solid var(--vie-tooltip-border);
+  border-radius:10px;box-shadow:var(--vie-shadow);backdrop-filter:blur(14px);
 }
-#frameSegments.is-dense {align-items:center;}
-#frameSegments.is-dense > span:first-child::after {left:0;transform:none;}
-#frameSegments.is-dense > span:last-child::after {left:auto;right:0;transform:none;}
-#frameSegments.is-dense > span {height:52%;border-radius:1px;border:none;}
-#frameSegments.is-dense:not(.is-packed) > span {border-inline-end:1px solid var(--vie-surface);}
-#frameSegments.is-packed > span:nth-child(5n+1) {background:var(--marker);}
-#frameSegments.is-dense > span:nth-child(5n+1) {height:72%;}
-#frameSegments.is-dense > span.is-selected {height:100%;}
+#frameHint img {display:block;width:100%;height:60px;object-fit:cover;border-radius:6px;}
+#expandFrame, .vie-frame-note-expand {
+  color:var(--vie-ink);border:1px solid var(--vie-step-7);
+  background:var(--vie-panel-glass);backdrop-filter:blur(14px) saturate(1.15);
+  box-shadow:var(--vie-btn-shadow);
+}
+#expandFrame {position:absolute;right:9px;top:9px;}
 /* 左栏：唯一紧凑卡片「当前帧笔记」（内容要点 / 帧参数双切） */
 .vie-frame-note {
   margin-top: 10px;
@@ -1309,19 +1256,10 @@ html[data-page-scheme="dark"] .vie-review { --marker:rgb(var(--vie-glow-rim-rgb)
   padding: 4px 0;
 }
 .vie-frame-note-expand {
-  margin-top: 6px;
-  padding: 2px 0;
-  border: none;
-  background: transparent;
-  color: var(--marker);
-  font: inherit;
-  font-size: 11.5px;
-  font-weight: 500;
-  cursor: pointer;
+  margin-top:6px;padding:4px 11px;min-height:28px;border-radius:999px;
+  font:600 11.5px var(--vie-font);cursor:pointer;
 }
-.vie-frame-note-expand:hover {
-  text-decoration: underline;
-}
+.vie-frame-note-expand:hover {background-color:var(--vie-surface-raised);}
 .vie-meta-grid {
   margin: 0;
   display: grid;
@@ -1350,7 +1288,7 @@ html[data-page-scheme="dark"] .vie-review { --marker:rgb(var(--vie-glow-rim-rgb)
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   margin-bottom: 8px;
   min-width: 0;
 }
@@ -1358,11 +1296,12 @@ html[data-page-scheme="dark"] .vie-review { --marker:rgb(var(--vie-glow-rim-rgb)
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  min-width: 0;
-  flex: 0 1 auto;
+  max-width: 100%;
+  flex-wrap: wrap;
+  flex: none;
 }
 .vie-sub-toolbar-left .vie-seg-ctrl {
-  flex: 0 1 auto;
+  flex: none;
   min-width: 0;
 }
 .vie-sub-toolbar-left .vie-seg-ctrl button {
@@ -1375,6 +1314,8 @@ html[data-page-scheme="dark"] .vie-review { --marker:rgb(var(--vie-glow-rim-rgb)
   align-items: center;
   gap: 5px;
   margin-left: auto;
+  max-width: 100%;
+  flex-wrap: wrap;
   flex: none;
 }
 .vie-sub-toolbar-right .vie-soft-btn {
@@ -1452,8 +1393,9 @@ html[data-page-scheme="dark"] .vie-review { --marker:rgb(var(--vie-glow-rim-rgb)
   font-size: 13px;
   line-height: 1.65;
 }
+.vie-sub-entry {display:flex;align-items:center;gap:3px;}
 .vie-sub-line {
-  width: 100%;
+  flex:1;min-width:0;
   padding: 7px 9px;
   display: flex;
   align-items: baseline;
@@ -1480,8 +1422,40 @@ html[data-page-scheme="dark"] .vie-review { --marker:rgb(var(--vie-glow-rim-rgb)
   font-variant-numeric: tabular-nums;
   color: var(--vie-muted);
 }
-.vie-sub-line[aria-current] .vie-sub-ts { color: var(--marker); font-weight: 600; }
+.vie-sub-line[aria-current] .vie-sub-ts {color:var(--marker);font-weight:600;}
+.vie-key-filter {
+  display:inline-flex;align-items:center;gap:4px;padding-inline-start:5px;
+  color:var(--vie-ink);font-size:11.5px;white-space:nowrap;cursor:pointer;
+}
+.vie-key-filter .vie-switch {width:32px;}
+.vie-key-filter .vie-switch-track {width:30px;height:18px;}
+.vie-key-filter .vie-switch-track::after {width:12px;height:12px;}
+.vie-key-filter input:checked + .vie-switch-track::after {transform:translateX(12px);}
+.vie-cue-star {
+  flex:none;display:inline-grid;place-items:center;width:36px;height:36px;padding:0;
+  border:1px solid transparent;border-radius:999px;background:transparent;color:var(--vie-muted);cursor:pointer;
+}
+.vie-cue-star:hover {background:var(--vie-hover);}
+.vie-cue-star[aria-pressed="true"] {color:var(--marker);}
+.vie-cue-star[aria-pressed="true"] svg {fill:currentColor;}
+.vie-sub-line.is-key::before {
+  content:"";display:inline-block;width:6px;height:6px;flex:none;
+  border-radius:50%;background:var(--marker);box-shadow:0 0 5px var(--marker);
+}
+.vie-sub-line.is-key .vie-sub-ts {
+  padding:1px 5px;border-radius:999px;background:var(--vie-inset);color:var(--marker);
+}
+.vie-key-badge {
+  flex:none;padding:0 6px;border:1px solid color-mix(in srgb,var(--marker) 44%,transparent);
+  border-radius:999px;font-size:10px;font-weight:600;color:var(--marker);
+  background:color-mix(in srgb,var(--marker) 12%,var(--vie-surface));
+  box-shadow:inset 0 1px var(--vie-rim),0 0 5px color-mix(in srgb,var(--marker) 24%,transparent);
+}
 .vie-subtitles-box.is-paragraph { padding: 12px; line-height: 2.0; }
+.is-paragraph .vie-sub-entry {display:inline;}
+.is-paragraph .vie-cue-star {vertical-align:middle;}
+.is-paragraph .vie-sub-line.is-key::before {margin-inline-end:4px;}
+.is-paragraph .vie-key-badge {margin-inline-start:5px;}
 .is-paragraph .vie-sub-line {
   display: inline;
   padding: 2px 3px;
@@ -1631,7 +1605,6 @@ html[data-capsule-theme="proglow"] .vie-settings-nav-btn.is-active {
 }
 .vie-settings-body {
   padding:16px 18px;overflow:auto;min-width:0;min-height:0;
-  scrollbar-width:thin;scrollbar-color:var(--vie-scroll-thumb) transparent;
   scrollbar-gutter:stable;scroll-padding-block:16px;
 }
 .vie-settings-pane {display:grid;grid-template-columns:minmax(0,1fr);gap:12px;font-size:13px;}
@@ -1763,7 +1736,7 @@ html[data-capsule-theme="proglow"] .vie-group {
 }
 
 .vie-paste,#themeToggle {display:none}
-.vie-switch input:focus-visible + .vie-switch-track {outline:2px solid currentColor;outline-offset:3px}
+.vie-switch input:focus-visible + .vie-switch-track {outline:2px solid var(--vie-control-ink);outline-offset:2px}
 .vie-settings-body, .vie-log-box {
   overscroll-behavior:contain;
   padding-bottom:calc(16px + env(safe-area-inset-bottom, 0px));
@@ -1788,7 +1761,8 @@ html[data-capsule-theme="proglow"] .vie-group {
   .vie-topbar .vie-glow-swatches {grid-column:1/-1;justify-self:center}
   .vie-topbar .vie-swatch {width:36px;height:36px;border-width:8px;background-clip:padding-box}
   .vie-hero-bar, .vie-results-panel {padding:12px}
-  .vie-progress-strip {gap:6px;padding:2px 6px 2px 12px;}
+  .vie-progress-strip {gap:6px;padding:1px 6px 9px 12px;}
+  #toggleLogsBtn {height:36px;}
   .vie-hero-main {display:grid;grid-template-columns:minmax(0,1fr);gap:10px}
   .vie-hero-mode {width:100%;display:flex}
   .vie-hero-mode button {flex:1}
@@ -1855,7 +1829,7 @@ html[data-capsule-theme="proglow"] .vie-group {
 @media (max-width:500px) {
   .vie-settings-nav-btn svg {display:none;}
   .vie-app .vie-seg-ctrl {height:44px;}
-  .vie-group .vie-stepper {grid-template-columns:44px 38px 44px;}
+  .vie-group .vie-stepper {grid-template-columns:38px 38px 38px;}
   .vie-vlm-grid {grid-template-columns:minmax(0,1fr);}
 }
 @media (max-width:360px) {
@@ -1871,14 +1845,12 @@ html[data-capsule-theme="proglow"] .vie-group {
 :is(button, a.vie-soft-btn, [role="button"], summary, .vie-switch, .vie-dropzone):not(:disabled,.is-disabled,[aria-disabled="true"],:has(input:disabled)) {
   transition:background-color 130ms,color 130ms,border-color 130ms,filter 100ms,scale 100ms;
 }
-:is(button, a.vie-soft-btn, [role="button"], summary, .vie-switch, .vie-dropzone):not(:disabled,.is-disabled,[aria-disabled="true"],:has(input:disabled)):hover {
+:is(button, a.vie-soft-btn, [role="button"], summary, .vie-switch, .vie-dropzone):not(:disabled,.is-disabled,.vie-switch,.vie-step-btn,[aria-disabled="true"],:has(input:disabled)):hover {
   filter:brightness(1.07);
-  box-shadow:inset 0 0 0 1px rgba(var(--vie-glow-rgb),.32);
 }
-:is(button, a.vie-soft-btn, [role="button"], summary, .vie-switch, .vie-dropzone):not(:disabled,.is-disabled,[aria-disabled="true"],:has(input:disabled)):is(:active,.is-pressed) {
+:is(button, a.vie-soft-btn, [role="button"], summary, .vie-switch, .vie-dropzone):not(:disabled,.is-disabled,.vie-switch,[aria-disabled="true"],:has(input:disabled)):is(:active,.is-pressed) {
   filter:brightness(.80) !important;
   scale:.97;
-  box-shadow:inset 0 0 0 100vmax rgba(5,12,24,.13);
   transition-duration:45ms;
 }
 :is(button:disabled,.is-disabled,[aria-disabled="true"]):is(:hover,:active) {
@@ -1902,7 +1874,7 @@ html[data-capsule-theme="proglow"] .vie-group {
 
 /* 视频库与批量任务 */
 #videoUrlInput {resize:none; line-height:22px; padding:8px 64px 8px 38px; min-width:0}
-#pasteVideo {display:block;position:absolute;right:6px;border:0;border-radius:20px;padding:6px 10px;background:var(--vie-step-4);color:var(--vie-ink);cursor:pointer}
+#pasteVideo {display:block;position:absolute;right:6px;border:1px solid var(--vie-step-7);border-radius:999px;padding:6px 10px;background:var(--vie-surface-raised);box-shadow:var(--vie-btn-shadow);color:var(--vie-ink);cursor:pointer}
 #library {width:min(660px,94vw);max-height:85dvh;background:var(--vie-sheet);color:var(--vie-ink);padding:18px;border:1px solid var(--vie-rim);border-radius:20px;box-shadow:var(--vie-shadow);overflow-wrap:anywhere}
 #library::backdrop {background:rgb(0 0 0 / .44)}
 [data-capsule-theme=proglow] #library {border-color:rgba(var(--vie-glow-rgb),.55);box-shadow:var(--vie-shadow),0 0 36px rgba(var(--vie-glow-rgb),.18)}
@@ -1919,16 +1891,14 @@ html[data-capsule-theme="proglow"] .vie-group {
 .lib-link:hover {background:var(--vie-hover)}
 #answers .lib-link {color:var(--vie-glow-text);background:var(--vie-glow-tonal-ink);padding:2px 6px;border-radius:8px}
 #completedToast {position:fixed;bottom:18px;right:16px;background:var(--vie-sheet);z-index:80;box-shadow:var(--vie-shadow)}
-#cueGroup {width:48px;color:var(--vie-ink);background:var(--vie-step-3);border:1px solid var(--vie-border);border-radius:10px;height:30px}
 #library mark,.vie-app mark {background:#ffe486;color:#292000;border-radius:3px}
-@container (max-width:535px) {
-  .vie-transcript .vie-sub-toolbar-left .vie-seg-ctrl button {padding:4px 1px;font-size:11px;min-width:36px;min-height:36px}
-  .vie-transcript .vie-sub-toolbar-left .vie-seg-ctrl {padding:0;gap:0}
-  .vie-transcript .vie-sub-toolbar-left,.vie-transcript .vie-sub-toolbar-right {gap:2px}
-  .vie-transcript .vie-sub-toolbar-right .vie-soft-btn {padding:3px;min-width:36px;min-height:36px}
-  .vie-transcript .vie-sub-toolbar-single {gap:2px}
-  #cueGroup {width:39px;font-size:11px;height:36px}
-  #subMoreBtn svg {display:none}
+@container (max-width:610px) {
+  .vie-sub-toolbar-left,.vie-sub-toolbar-right {gap:3px;}
+  .vie-sub-toolbar-left .vie-seg-ctrl button {padding-inline:3px;}
+}
+@container (max-width:440px) {
+  .vie-sub-toolbar-right .vie-soft-btn {min-width:36px;min-height:36px;}
+  #subMoreBtn svg {display:inline;}
 }
 @media (max-width:760px) {
   #library {padding:12px}
@@ -1938,21 +1908,6 @@ html[data-capsule-theme="proglow"] .vie-group {
   #openSettingsBtn {padding:8px}
   #videoUrlInput {padding-block:12px}
 }
-
-/* ===== 0.1.2：防黑闪、零位移滚动条、毛玻璃下拉、灯箱、浅色层次、线性图标统一 ===== */
-html { scrollbar-gutter: stable; }
-html.vie-boot *, html.vie-boot *::before, html.vie-boot *::after { transition: none !important; animation: none !important; }
-@supports (scrollbar-width: thin) or selector(::-webkit-scrollbar) {
-  * { scrollbar-width: thin; scrollbar-color: var(--vie-scroll-thumb) transparent; }
-  *::-webkit-scrollbar { width: 6px; height: 6px; }
-  *::-webkit-scrollbar-button { display: none; width: 0; height: 0; }
-  *::-webkit-scrollbar-corner, *::-webkit-scrollbar-track { background: transparent; }
-  *::-webkit-scrollbar-thumb { background-color: var(--vie-scroll-thumb); border-radius: 999px; }
-  *::-webkit-scrollbar-thumb:hover { background-color: var(--vie-scroll-hover); }
-}
-
-/* 全站线性图标统一：细描边、圆端点、圆折角 */
-svg[stroke="currentColor"] { stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
 
 /* 毛玻璃下拉（替代原生 select，菜单位于 Top Layer） */
 .vie-dd { position: relative; display: inline-flex; min-width: 0; }
@@ -1979,11 +1934,12 @@ svg[stroke="currentColor"] { stroke-width: 1.6; stroke-linecap: round; stroke-li
   border-radius: 8px; background: transparent; color: inherit; font: inherit; font-size: 12px;
   text-align: left; cursor: pointer; white-space: nowrap;
 }
-.vie-dd-opt:hover:not(:disabled), .vie-dd-opt:focus-visible { background: var(--vie-hover); outline: none; }
+.vie-dd-opt:hover:not(:disabled), .vie-dd-opt:focus-visible { background: var(--vie-hover); }
+.vie-dd-opt:focus-visible { outline-offset:-2px; }
 .vie-dd-opt[aria-selected="true"] { background: rgba(var(--vie-glow-rgb), .16); font-weight: 600; }
 .vie-dd-opt:disabled { opacity: .42; cursor: not-allowed; }
 #cueGroup.vie-dd { width: auto; }
-#cueGroup .vie-dd-btn { min-height: 32px; padding: 0 8px; gap: 4px; }
+#cueGroup .vie-dd-btn { min-height:32px;padding:0 8px;gap:4px;border-radius:999px; }
 @media (max-width: 760px) { #cueGroup .vie-dd-btn { min-height: 36px; } }
 .vie-dd-compact { min-width: 84px; }
 .vie-pool-row-2 .vie-dd { width: 100%; }
@@ -2029,5 +1985,5 @@ html[data-page-scheme="light"][data-capsule-theme="proglow"] .vie-ambient {
     radial-gradient(ellipse 70% 46% at 12% 0%, rgba(var(--vie-glow-rgb), .26), transparent 66%),
     radial-gradient(ellipse 62% 42% at 92% 100%, rgba(var(--vie-glow-rgb), .2), transparent 70%);
 }
-html[data-page-scheme="light"] .vie-rec-tier { color: var(--vie-glow-text); }
+html[data-page-scheme="light"] .vie-rec-tier {color:var(--vie-control-ink);font-weight:700;}
 html[data-page-scheme="light"] .vie-rec-card { background: #fff; border-color: rgba(15, 23, 42, .12); }
