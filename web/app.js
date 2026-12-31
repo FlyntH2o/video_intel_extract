@@ -153,6 +153,7 @@
         vlmMode: state.vlmMode,
         vlmNoThink: $('vlmNoThinkToggle') ? $('vlmNoThinkToggle').checked : true,
         browser: state.browser,
+        cueGroup: $('cueGroup') ? $('cueGroup').value : '1',
       };
       localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(prefs));
     } catch (_) {
@@ -228,6 +229,9 @@
       if (['chrome', 'edge', 'firefox', 'opera', 'brave'].includes(p.browser)) {
         state.browser = p.browser;
         document.querySelectorAll('[data-browser]').forEach((b) => setChoice(b, b.dataset.browser === p.browser));
+      }
+      if (['1', '3', '5', '10'].includes(String(p.cueGroup)) && $('cueGroup')) {
+        $('cueGroup').value = String(p.cueGroup);
       }
     } catch (_) {
       // ignore corrupted storage
@@ -1034,41 +1038,88 @@
     });
   }
 
+  const WHEEL_HOVER_MS = 300;
+  const WHEEL_COOLDOWN_MS = 210;
+  const WHEEL_ACTIVE_MS = 550;
+
+  function clampWheelDelta(event) {
+    const raw = Number(event.deltaY) || 0;
+    if (!Number.isFinite(raw)) return 0;
+    return event.deltaMode === 1 ? raw * 16 : event.deltaMode === 2 ? raw * 120 : raw;
+  }
+
+  function bindWheelAdjust(el, onStep) {
+    if (!el) return;
+    let hoverStart = 0;
+    let hovered = false;
+    let nextAllowedAt = 0;
+    let activeTimer = 0;
+    el.addEventListener('mouseenter', () => {
+      hovered = true;
+      hoverStart = performance.now();
+      el.classList.add('is-wheel-hover');
+    });
+    el.addEventListener('mouseleave', () => {
+      hovered = false;
+      hoverStart = 0;
+      el.classList.remove('is-wheel-hover');
+    });
+    el.addEventListener('wheel', (event) => {
+      if (!hovered || event.ctrlKey || event.metaKey) return;
+      const dy = clampWheelDelta(event);
+      if (!dy || Math.abs(dy) < 4 || Math.abs(dy) < Math.abs(Number(event.deltaX) || 0)) return;
+      const now = performance.now();
+      if (now - hoverStart < WHEEL_HOVER_MS || now < nextAllowedAt) return;
+      if (!onStep(dy < 0 ? 1 : -1)) return;
+      event.preventDefault();
+      nextAllowedAt = performance.now() + WHEEL_COOLDOWN_MS;
+      el.classList.add('is-wheel-active');
+      clearTimeout(activeTimer);
+      activeTimer = setTimeout(() => el.classList.remove('is-wheel-active'), WHEEL_ACTIVE_MS);
+    }, { passive: false });
+  }
+
+  function wheelHintIcon(extraClass) {
+    const tpl = $('stepWheelIcon');
+    if (!tpl) return null;
+    const icon = tpl.content.firstElementChild.cloneNode(true);
+    if (extraClass) {
+      icon.classList.remove('vie-step-wheel');
+      icon.classList.add(extraClass);
+    }
+    return icon;
+  }
+
+  function wheelNext(list, current, direction) {
+    const index = Math.max(0, list.indexOf(current));
+    return list[(index + (direction > 0 ? 1 : list.length - 1)) % list.length];
+  }
+
   function bindSteppers() {
     document.querySelectorAll('.vie-seg-ctrl button, .vie-browser-btn').forEach(button => {
       setChoice(button, button.classList.contains('is-active'));
     });
     const wheelIcon = $('stepWheelIcon').content;
-    let nextWheelAt = 0;
     document.querySelectorAll('.vie-stepper').forEach((wrap) => {
       const key = wrap.dataset.param;
       const spec = PARAM_SPECS[key];
       if (!spec) return;
       wrap.append(wheelIcon.cloneNode(true));
-      let highlightTimer;
       const step = (direction) => {
         const next = state.params[key] + direction * spec.step;
         const clamped = Math.max(spec.min, Math.min(spec.max, next));
         const value = Number(clamped.toFixed(spec.decimals));
-        if (state.params[key] === value) return;
+        if (state.params[key] === value) return false;
         state.params[key] = value;
         renderParams();
         if (['fps', 'diff', 'blur', 'batchSize'].includes(key)) renderPresetUI(detectPreset());
         savePreferences();
+        return true;
       };
       wrap.querySelectorAll('.vie-step-btn').forEach((btn) => {
         btn.addEventListener('click', () => step(Number(btn.dataset.dir)));
       });
-      wrap.addEventListener('wheel', (event) => {
-        event.preventDefault();
-        const now = performance.now();
-        if (!event.deltaY || event.ctrlKey || now < nextWheelAt) return;
-        nextWheelAt = now + 100;
-        step(event.deltaY < 0 ? 1 : -1);
-        wrap.classList.add('is-wheel-active');
-        clearTimeout(highlightTimer);
-        highlightTimer = setTimeout(() => wrap.classList.remove('is-wheel-active'), 180);
-      }, { passive: false });
+      bindWheelAdjust(wrap, (direction) => step(direction));
     });
 
     $('resetParamsBtn').addEventListener('click', () => {
@@ -1215,15 +1266,25 @@
   }
 
   function bindDisclosureHover(container) {
-    let timer;
-    container.addEventListener('pointerenter', (event) => {
-      if (event.pointerType !== 'mouse') return;
-      clearTimeout(timer);
-      timer = setTimeout(() => container.classList.add('is-pull-hover'), 160);
+    let openTimer = 0;
+    let closeTimer = 0;
+    const cancelClose = () => {
+      if (!closeTimer) return;
+      clearTimeout(closeTimer);
+      closeTimer = 0;
+    };
+    container.addEventListener('mouseenter', () => {
+      clearTimeout(openTimer);
+      cancelClose();
+      openTimer = setTimeout(() => container.classList.add('is-pull-hover'), 300);
     });
-    container.addEventListener('pointerleave', () => {
-      clearTimeout(timer);
-      container.classList.remove('is-pull-hover');
+    container.addEventListener('mouseleave', () => {
+      clearTimeout(openTimer);
+      cancelClose();
+      closeTimer = setTimeout(() => {
+        closeTimer = 0;
+        container.classList.remove('is-pull-hover');
+      }, 200);
     });
   }
 
@@ -1354,6 +1415,7 @@
       const mark = document.createElement('span');
       mark.className = 'vie-frame-mark';
       mark.classList.toggle('is-key', isKey);
+      mark.dataset.anchor = isKey ? 'diamond' : 'dot';
       mark.style.left = framePercent(i) + '%';
       return mark;
     }));
@@ -1678,15 +1740,19 @@
       star.className = 'vie-cue-star';
       star.dataset.starCue = String(i);
       const icon = document.createElementNS(SVG_NS, 'svg');
-      icon.setAttribute('viewBox', '0 0 16 16');
+      icon.setAttribute('class', 'vie-ico');
+      icon.setAttribute('data-icon', 'star');
+      icon.setAttribute('viewBox', '0 0 24 24');
       icon.setAttribute('width', '16');
       icon.setAttribute('height', '16');
       icon.setAttribute('stroke', 'currentColor');
-      icon.setAttribute('stroke-width', '1.75');
+      icon.setAttribute('stroke-width', '2');
+      icon.setAttribute('stroke-linecap', 'round');
+      icon.setAttribute('stroke-linejoin', 'round');
       icon.setAttribute('fill', 'none');
       icon.setAttribute('aria-hidden', 'true');
       const path = document.createElementNS(SVG_NS, 'path');
-      path.setAttribute('d', 'M8 1.8l1.8 3.8 4.2.5-3 3 .7 4.1L8 11.3l-3.7 1.9.7-4.1-3-3 4.2-.5z');
+      path.setAttribute('d', 'M12 2.8l2.7 5.6 6.2.8-4.5 4.4 1.1 6.1L12 16.9l-5.5 2.8 1.1-6.1-4.5-4.4 6.2-.8z');
       icon.append(path);
       star.append(icon);
       entry.append(row, star);
@@ -1741,6 +1807,7 @@
     rail.addEventListener('pointerdown', e => {
       if (e.button !== 0 || !e.isPrimary || dragging !== null) return;
       dragging = e.pointerId;
+      rail.classList.add('is-dragging');
       rail.focus({preventScroll:true});
       rail.setPointerCapture(dragging);
       locate(e);
@@ -1751,6 +1818,7 @@
       rail.addEventListener(type, e => {
         if (e.pointerId !== dragging) return;
         dragging = null;
+        rail.classList.remove('is-dragging');
         hidePreview();
       });
     }
@@ -2880,6 +2948,87 @@
         closeQuickPopover();
       }
     });
+    bindWheelPickers();
+  }
+
+  function bindWheelPickers() {
+    const cueHost = $('cueGroup');
+    const cueBtn = cueHost?.querySelector('.vie-dd-btn');
+    if (cueBtn && !cueBtn.querySelector('.vie-wheel-hint')) {
+      const hint = wheelHintIcon('vie-wheel-hint');
+      if (hint) cueBtn.append(hint);
+    }
+
+    bindWheelAdjust($('pillQuality'), (direction) => {
+      const values = isAuthUnlocked() ? ['480p', '720p', '1080p', 'best'] : ['480p', '720p'];
+      const current = values.includes(state.quality) ? state.quality : '720p';
+      const next = wheelNext(values, current, direction);
+      if (next === state.quality) return false;
+      state.quality = next;
+      document.querySelectorAll('[data-quality]').forEach((b) => setChoice(b, b.dataset.quality === next));
+      closeQuickPopover();
+      updateStatusPills();
+      savePreferences();
+      return true;
+    });
+
+    bindWheelAdjust($('pillPreset'), (direction) => {
+      const values = ['fast', 'balanced', 'fine'];
+      const current = values.includes(state.preset) ? state.preset : 'balanced';
+      const next = wheelNext(values, current, direction);
+      const p = PRESETS[next];
+      if (!p || next === state.preset) return false;
+      state.params.fps = p.fps;
+      state.params.diff = p.diff;
+      state.params.blur = p.blur;
+      state.params.batchSize = p.batchSize;
+      renderParams();
+      renderPresetUI(next);
+      closeQuickPopover();
+      savePreferences();
+      return true;
+    });
+
+    bindWheelAdjust($('pillOcr'), (direction) => {
+      const box = $('ocrToggle');
+      const next = wheelNext(['off', 'on'], box.checked ? 'on' : 'off', direction) === 'on';
+      if (next === box.checked) return false;
+      box.checked = next;
+      $('ocrFields').hidden = !next;
+      updateStatusPills();
+      savePreferences();
+      return true;
+    });
+
+    bindWheelAdjust($('pillComments'), (direction) => {
+      const box = $('fetchCommentsToggle');
+      const next = wheelNext(['off', 'on'], box.checked ? 'on' : 'off', direction) === 'on';
+      if (next === box.checked) return false;
+      box.checked = next;
+      $('commentOptions').hidden = !next;
+      updateStatusPills();
+      savePreferences();
+      return true;
+    });
+
+    bindWheelAdjust($('pillVlm'), (direction) => {
+      const next = wheelNext(['off', 'pool', 'manual'], state.vlmSource, direction);
+      if (next === state.vlmSource) return false;
+      state.vlmSourceTouched = true;
+      setVlmSourceUI(next);
+      savePreferences();
+      return true;
+    });
+
+    bindWheelAdjust(cueHost, (direction) => {
+      if (!cueHost) return false;
+      const next = wheelNext(['1', '3', '5', '10'], cueHost.value, direction);
+      if (next === cueHost.value) return false;
+      cueHost.value = next;
+      renderSubtitles();
+      savePreferences();
+      return true;
+    });
   }
 
   // 分享内容可含标题与中文标点。只填入识别出的地址，等用户确认后才提交。
@@ -3352,7 +3501,7 @@
       if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) library.close();
     });
     document.querySelectorAll('[data-panel]').forEach(btn=>btn.onclick=()=>showLibrary(btn.dataset.panel));
-    $('cueGroup').onchange = renderSubtitles;
+    $('cueGroup').onchange = () => { renderSubtitles(); savePreferences(); };
     document.addEventListener('keydown',e=>{
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase()==='k') {
         e.preventDefault();
@@ -3427,14 +3576,17 @@
     const prefix = host.dataset.prefix || '';
     txt.textContent = cur ? prefix + cur.label : '';
     const chev = document.createElementNS(SVG_NS, 'svg');
+    chev.setAttribute('class', 'vie-ico vie-dd-chev');
+    chev.setAttribute('data-icon', 'chevron');
     chev.setAttribute('viewBox', '0 0 24 24');
     chev.setAttribute('width', '14');
     chev.setAttribute('height', '14');
     chev.setAttribute('fill', 'none');
     chev.setAttribute('stroke', 'currentColor');
-    chev.setAttribute('stroke-width', '1.9');
+    chev.setAttribute('stroke-width', '2.1');
+    chev.setAttribute('stroke-linecap', 'round');
+    chev.setAttribute('stroke-linejoin', 'round');
     chev.setAttribute('aria-hidden', 'true');
-    chev.classList.add('vie-dd-chev');
     const chevPath = document.createElementNS(SVG_NS, 'path');
     chevPath.setAttribute('d', 'M6 9l6 6 6-6');
     chev.append(chevPath);

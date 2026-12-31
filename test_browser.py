@@ -81,7 +81,7 @@ class BrowserReview(unittest.TestCase):
         if path in ("", "app.js", "app.css"):
             route.fulfill(path=WEB / (path or "index.html"))
         elif path == "api/health":
-            route.fulfill(json={"ok": True, "version": "0.1.2-alpha.4", "ytdlp_available": True, "ocr_backend": "rapidocr", "ocr_device": "DirectML GPU"})
+            route.fulfill(json={"ok": True, "version": "0.1.2-alpha.5", "ytdlp_available": True, "ocr_backend": "rapidocr", "ocr_device": "DirectML GPU"})
         elif path == "api/pool":
             route.fulfill(json={"ok": True, "nodes": [], "available_count": 1, "vision_available_count": 1})
         elif path == "api/extract":
@@ -173,7 +173,7 @@ class BrowserReview(unittest.TestCase):
         style = target.evaluate("el=>[getComputedStyle(el).filter,getComputedStyle(el).scale]")
         p.mouse.move(1,1)
         p.mouse.up()
-        self.assertEqual(style, ["none","none"] if disabled else ["none", "0.975"], (selector, style))
+        self.assertEqual(style, ["none","none"] if disabled else ["none", "0.985" if selector == "#runBtn" else "0.975"], (selector, style))
 
 
     def test_worker_and_tabs(self):
@@ -182,7 +182,7 @@ class BrowserReview(unittest.TestCase):
         from threading import Thread
         import mimetypes
         old, down, count = True, False, 1
-        version = '0.1.2-alpha.4'
+        version = '0.1.2-alpha.5'
         old_worker = b"""self.oninstall=e=>e.waitUntil(caches.open('vie-shell-alpha10-v1')
           .then(c=>c.put('/',new Response('stale alpha.10'))));
           self.onactivate=e=>e.waitUntil(self.clients.claim());"""
@@ -250,7 +250,7 @@ class BrowserReview(unittest.TestCase):
                 for page in pages:
                     self.assertEqual(page.evaluate('window.checks')[2]['percent'],42)
                 self.assertFalse([k for k in a.evaluate('caches.keys()') if k.startswith('vie-shell-')])
-                self.assertIn("vie-shell-0.1.2-alpha4-v1", a.request.get(base + "sw.js").text())
+                self.assertIn("vie-shell-0.1.2-alpha5-v1", a.request.get(base + "sw.js").text())
                 a.fill('#videoUrlInput','保留输入')
                 b.reload()
                 b.click('#openLibrary')
@@ -361,7 +361,7 @@ class BrowserReview(unittest.TestCase):
                         p.wait_for_timeout(175)
                         self.assertEqual(geometry(),before)
                         self.assertEqual(p.evaluate("navigator.clipboard.readText()"),"合成报告")
-                        self.assertEqual(p.evaluate("""()=>['poolStatusDot','pillPoolDot'].map(id=>getComputedStyle(document.getElementById(id)).backgroundColor)"""),["rgb(52, 168, 83)"]*2)
+                        self.assertEqual(p.evaluate("""()=>['poolStatusDot','pillPoolDot'].map(id=>getComputedStyle(document.getElementById(id)).backgroundColor)"""),["rgb(74, 222, 128)" if scheme=="dark" else "rgb(22, 163, 74)"]*2)
                         self.assertIn("主评 25 条",p.inner_text("#pillCommentsText"))
                         self.assertNotIn("/",p.inner_text("#pillCommentsText"))
                         if w==390:
@@ -419,7 +419,9 @@ class BrowserReview(unittest.TestCase):
                     d=p.locator(".vie-settings-dialog")
                     self.assertEqual(p.locator("#settingsModal").evaluate(
                         "el=>getComputedStyle(el).backgroundColor"), "rgba(0, 0, 0, 0)")
-                    self.assertRegex(d.evaluate("el=>getComputedStyle(el).boxShadow"), r"0px (22|26)px (60|72)px")
+                    shadow = d.evaluate("el=>getComputedStyle(el).boxShadow")
+                    self.assertIn("0px 24px 60px", shadow)
+                    self.assertIn("inset", shadow)
                     self.assertTrue(p.locator(".vie-app").evaluate("el=>el.inert"))
                     p.mouse.move(1,1)
                     self.assertEqual(p.locator("[data-settings-tab]:visible").count(),6)
@@ -740,20 +742,15 @@ class BrowserReview(unittest.TestCase):
             self.assertTrue(box.is_hidden())
             self.assertTrue(box.evaluate("e=>e.inert"))
             if w > 500:
-                elapsed = strip.evaluate("""el=>new Promise(resolve=>{
-                  const start=performance.now();
-                  const observe=new MutationObserver(()=>{
-                    if (!el.classList.contains('is-pull-hover')) return;
-                    observe.disconnect();
-                    resolve(performance.now()-start);
-                  });
-                  observe.observe(el,{attributes:true,attributeFilter:['class']});
-                  el.dispatchEvent(new PointerEvent('pointerenter',{pointerType:'mouse'}));
-                })""")
-                self.assertGreaterEqual(elapsed, 159)
-                self.assertLess(elapsed, 300)
-                strip.dispatch_event("pointerleave", {"pointerType": "mouse"})
+                sbox = strip.bounding_box()
+                p.mouse.move(sbox["x"] + 24, sbox["y"] + 8)
+                p.wait_for_timeout(170)
                 self.assertFalse(strip.evaluate("e=>e.classList.contains('is-pull-hover')"))
+                p.wait_for_function("document.querySelector('.vie-progress-strip').classList.contains('is-pull-hover')")
+                p.mouse.move(0, 0)
+                p.wait_for_timeout(100)
+                self.assertTrue(strip.evaluate("e=>e.classList.contains('is-pull-hover')"))
+                p.wait_for_function("!document.querySelector('.vie-progress-strip').classList.contains('is-pull-hover')")
                 hit.hover()
                 p.wait_for_function("document.querySelector('.vie-progress-strip .vie-disclosure-pull').getBoundingClientRect().height>0")
                 btn.click()
@@ -794,23 +791,59 @@ class BrowserReview(unittest.TestCase):
         wrap = p.locator('[data-param="vlmBatches"]')
         wrap.scroll_into_view_if_needed()
         before = settings.evaluate("el=>el.scrollTop")
-        burst = wrap.evaluate("""el=>{
-          const wheel = dy=>el.dispatchEvent(new WheelEvent('wheel',{deltaY:dy,bubbles:true,cancelable:true}));
-          return {prevented:[wheel(-1),wheel(-300),wheel(-3000)].every(v=>!v),
-            value:el.querySelector('.vie-step-val').textContent, active:el.classList.contains('is-wheel-active'),
-            color:getComputedStyle(el.querySelector('.vie-step-wheel')).color};
-        }""")
-        self.assertTrue(burst["prevented"] and burst["active"], burst)
-        self.assertEqual(burst["value"], "17")
-        self.assertNotEqual(burst["color"], settings.evaluate("""el=>{
-          const sample=el.querySelector('[data-param="fps"] .vie-step-wheel');
-          return getComputedStyle(sample).color;
-        }"""))
-        p.wait_for_timeout(110)
-        wrap.dispatch_event("wheel", {"deltaY": -120, "bubbles": True, "cancelable": True})
-        self.assertEqual(p.inner_text("#valVlmBatches"), "18")
-        self.assertEqual(settings.evaluate("el=>el.scrollTop"), before)
+        rest = wrap.evaluate("el=>getComputedStyle(el.querySelector('.vie-step-wheel')).color")
+        def arm_listener():
+            p.evaluate("""() => {
+              window.__wheelEnter = 0;
+              document.querySelector('[data-param="vlmBatches"]').addEventListener('mouseenter',
+                () => { window.__wheelEnter = performance.now(); }, {once:true});
+            }""")
+        def wheel(step=-300):
+            return wrap.evaluate("""(el,dy)=>{
+              const t = performance.now() - window.__wheelEnter;
+              const ok = el.dispatchEvent(new WheelEvent('wheel',{deltaY:dy,bubbles:true,cancelable:true}));
+              return {t, prevented:!ok, value:el.querySelector('.vie-step-val').textContent,
+                active:el.classList.contains('is-wheel-active')};
+            }""", step)
+        arm_listener()
+        wrap.hover()
+        p.wait_for_timeout(40)
+        hover = wrap.evaluate("el=>({hover:el.classList.contains('is-wheel-hover'),color:getComputedStyle(el.querySelector('.vie-step-wheel')).color})")
+        self.assertTrue(hover["hover"], hover)
+        self.assertNotEqual(hover["color"], rest, hover)
+        p.wait_for_timeout(80)
+        early = wheel()
+        self.assertLess(early["t"], 200, early)
+        self.assertFalse(early["prevented"], early)
+        self.assertEqual(early["value"], "16")
+        self.assertFalse(early["active"])
+        p.mouse.move(0, 0)
+        p.wait_for_timeout(40)
+        arm_listener()
+        wrap.hover()
+        p.wait_for_timeout(238)
+        mid = wheel()
+        self.assertGreaterEqual(mid["t"], 220, mid)
+        self.assertLess(mid["t"], 300, mid)
+        self.assertFalse(mid["prevented"], mid)
+        self.assertEqual(mid["value"], "16")
+        p.wait_for_timeout(100)
+        accepted = wheel()
+        self.assertGreaterEqual(accepted["t"], 320, accepted)
+        self.assertTrue(accepted["prevented"], accepted)
+        self.assertEqual(accepted["value"], "17")
+        self.assertTrue(accepted["active"], accepted)
+        during = wheel()
+        self.assertFalse(during["prevented"], during)
+        self.assertEqual(during["value"], "17")
+        p.wait_for_timeout(230)
+        second = wheel()
+        self.assertTrue(second["prevented"], second)
+        self.assertEqual(second["value"], "18")
+        p.wait_for_timeout(250)
+        self.assertTrue(wrap.evaluate("el=>el.classList.contains('is-wheel-active')"))
         p.wait_for_function("!document.querySelector('[data-param=vlmBatches]').classList.contains('is-wheel-active')")
+        self.assertEqual(settings.evaluate("el=>el.scrollTop"), before)
         p.reload()
         p.wait_for_selector("#startupCover", state="detached")
         self.assertEqual(p.inner_text("#pillQualityText"), "480p")
@@ -1035,8 +1068,7 @@ class BrowserReview(unittest.TestCase):
         p.wait_for_function("!document.querySelector('.vie-progress-strip').classList.contains('is-log-open')")
         p.evaluate("document.activeElement && document.activeElement.blur()")
         p.mouse.move(0, 0)
-        p.wait_for_timeout(260)
-        self.assertLess(pulls()[0]["h"], 0.5)
+        p.wait_for_function("document.querySelector('.vie-progress-strip .vie-disclosure-pull').getBoundingClientRect().height < 0.5")
 
         p.evaluate("window.getSelection()?.removeAllRanges()")
         # 直接点击当前帧笔记正文：展开，再收起。
@@ -1082,7 +1114,7 @@ class BrowserReview(unittest.TestCase):
         self.assertEqual(p.locator("#frameNoteExpandBtn").get_attribute("aria-expanded"), "false")
         self.assertFalse(self.errors, self.errors)
 
-    def _alpha4_button_metrics(self, p):
+    def _alpha5_button_metrics(self, p):
         return p.locator("#runBtn").evaluate("""el => {
           const cv = document.createElement('canvas'); cv.width = cv.height = 1;
           const cx = cv.getContext('2d', {willReadFrequently: true});
@@ -1090,53 +1122,70 @@ class BrowserReview(unittest.TestCase):
           const lin = v => { v /= 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); };
           const lum = c => 0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2]);
           const s = getComputedStyle(el), bg = rgb(s.backgroundColor), fg = rgb(s.color);
+          const icon = el.querySelector('svg');
           return {ratio:(Math.max(lum(bg),lum(fg))+.05)/(Math.min(lum(bg),lum(fg))+.05),
-            bg, fg, chroma:Math.max.apply(null,bg)-Math.min.apply(null,bg),
-            filter:s.filter, backgroundImage:s.backgroundImage, color:s.color};
+            bg, fg, filter:s.filter, backgroundImage:s.backgroundImage, color:s.color,
+            iconColor:icon ? getComputedStyle(icon).color : ''};
         }""")
 
-    def test_alpha4_primary_button_tonal_contrast(self):
+    def test_alpha5_primary_button_saturated_white(self):
         p = self.start(1440, 900)
-        seen_light = set()
+        palette = {
+            "blue": ((26, 115, 232), (24, 103, 210), (21, 88, 176)),
+            "green": ((24, 128, 56), (21, 115, 50), (18, 99, 43)),
+            "amber": ((180, 83, 9), (154, 69, 8), (130, 57, 6)),
+            "red": ((217, 48, 37), (197, 34, 31), (179, 29, 26)),
+        }
         for scheme in ("light", "dark"):
             for texture in ("native", "proglow"):
-                for glow in ("blue", "green", "amber", "red"):
+                for glow, (normal, hover_bg, active) in palette.items():
                     p.locator(f"#themeControls [data-scheme={scheme}]").click()
                     p.locator(f"#themeControls [data-texture={texture}]").click()
                     p.locator(f"#themeControls [data-glow={glow}]").click()
-                    p.wait_for_timeout(190)
-                    info = self._alpha4_button_metrics(p)
-                    self.assertEqual(info["backgroundImage"], "none", (scheme, texture, glow))
-                    threshold = 6.0 if scheme == "light" else 5.5
-                    self.assertGreaterEqual(info["ratio"], threshold, (scheme, texture, glow, info))
-                    if scheme == "light":
-                        self.assertLessEqual(info["chroma"], 44, (scheme, glow, info))
-                        self.assertGreaterEqual(min(info["bg"]), 200, (glow, info))
-                        self.assertLessEqual(info["ratio"], 20)
-                        seen_light.add(tuple(info["bg"]))
-                    else:
-                        self.assertGreaterEqual(info["ratio"], 5.5)
+                    p.wait_for_timeout(150)
+                    info = self._alpha5_button_metrics(p)
+                    self.assertEqual(info["bg"], list(normal), (scheme, texture, glow, info))
+                    self.assertEqual(info["fg"], [255, 255, 255], (scheme, texture, glow, info))
+                    self.assertEqual(info["color"], "rgb(255, 255, 255)")
+                    self.assertEqual(info["iconColor"], "rgb(255, 255, 255)")
+                    self.assertGreaterEqual(info["ratio"], 4.5, (scheme, texture, glow, info))
+                    self.assertEqual(info["backgroundImage"], "none")
+                    self.assertEqual(info["filter"], "none")
                     p.locator("#runBtn").hover()
-                    p.wait_for_timeout(190)
-                    hover = self._alpha4_button_metrics(p)
-                    self.assertGreaterEqual(hover["ratio"], threshold, ("hover", scheme, texture, glow, hover))
-                    self.assertEqual(hover["backgroundImage"], "none")
+                    p.wait_for_timeout(180)
+                    hover = self._alpha5_button_metrics(p)
+                    self.assertEqual(hover["bg"], list(hover_bg), (scheme, texture, glow, hover))
+                    self.assertEqual(hover["fg"], [255, 255, 255])
+                    self.assertGreaterEqual(hover["ratio"], 4.5, (scheme, texture, glow, hover))
+                    self.assertEqual(hover["filter"], "none")
                     pressed = p.locator("#runBtn").evaluate("""async el => {
                       const before = getComputedStyle(el).color;
                       el.classList.add('is-pressed');
-                      await new Promise(r => setTimeout(r, 170));
+                      await new Promise(r => setTimeout(r, 130));
                       const s = getComputedStyle(el);
-                      const out = {before, color:s.color, filter:s.filter, boxShadow:s.boxShadow};
+                      const out = {before, color:s.color, filter:s.filter, boxShadow:s.boxShadow,
+                        translate:s.translate, scale:s.scale, backgroundImage:s.backgroundImage,
+                        backgroundColor:s.backgroundColor, outlineStyle:s.outlineStyle};
                       el.classList.remove('is-pressed');
                       return out;
                     }""")
                     self.assertEqual(pressed["filter"], "none", (scheme, texture, glow))
-                    self.assertEqual(pressed["color"], pressed["before"], (scheme, texture, glow))
-                    self.assertNotEqual(pressed["color"], "rgb(255, 255, 255)", (scheme, texture, glow))
+                    self.assertEqual(pressed["color"], "rgb(255, 255, 255)", (scheme, texture, glow))
+                    self.assertEqual(pressed["before"], pressed["color"])
                     self.assertIn("inset", pressed["boxShadow"], (scheme, texture, glow))
+                    self.assertEqual(pressed["translate"], "0px 1px", (scheme, texture, glow, pressed))
+                    self.assertEqual(pressed["scale"], "0.985", (scheme, texture, glow, pressed))
+                    self.assertIn("linear-gradient", pressed["backgroundImage"])
+                    self.assertEqual(pressed["backgroundColor"], "rgb(%d, %d, %d)" % active)
+                    self.assertEqual(pressed["outlineStyle"], "none")
+                    if scheme == "light":
+                        self.assertIn("rgba(255, 255, 255, 0.9)", pressed["boxShadow"])
                     p.mouse.move(0, 0)
-                    p.wait_for_timeout(140)
-        self.assertEqual(len(seen_light), 4)
+                    p.wait_for_timeout(120)
+        self.assertFalse(p.evaluate("""() => [...document.styleSheets].some(sheet => {
+          try { return [...sheet.cssRules].some(r => r.selectorText && r.selectorText.includes('.vie-primary-btn') && /brightness/i.test(r.style.filter || '')); }
+          catch (_) { return false; }
+        })"""))
         self.assertFalse(self.errors, self.errors)
 
     def test_alpha4_background_styles_and_first_paint(self):
@@ -1245,6 +1294,487 @@ class BrowserReview(unittest.TestCase):
                 self.assertEqual(drag[0], "dashed")
                 self.assertNotEqual(drag[1], normal[1])
                 p.locator("#videoDropzone").evaluate("el=>el.classList.remove('is-dragover')")
+            self.assertFalse(self.errors, self.errors)
+            p.context.close()
+
+    def test_alpha5_appearance_icons_dots_and_previews(self):
+        p = self.start(1440, 900)
+        top = p.locator("#themeControls")
+        self.assertEqual(top.locator("[data-scheme=dark] svg[data-icon=moon]").count(), 1)
+        self.assertEqual(top.locator("[data-scheme=light] svg[data-icon=sun]").count(), 1)
+        self.assertEqual(top.locator("[data-texture=native] .vie-theme-tile.is-native").count(), 1)
+        self.assertEqual(top.locator("[data-texture=proglow] .vie-theme-tile.is-proglow").count(), 1)
+        p.click("#openSettingsBtn")
+        p.click("[data-settings-tab=appearance]")
+        panel = p.locator("[data-settings-pane=appearance]")
+        for scheme, icon in (("dark", "moon"), ("light", "sun")):
+            self.assertEqual(panel.locator(f"[data-scheme={scheme}] svg[data-icon={icon}]").count(), 1)
+        for texture, cls in (("native", "is-native"), ("proglow", "is-proglow")):
+            self.assertEqual(panel.locator(f"[data-texture={texture}] .vie-theme-tile.{cls}").count(), 1)
+        for key in ("glow-inset", "inset", "glow"):
+            self.assertEqual(panel.locator(f"[data-press-choice={key}] svg.vie-ico").count(), 1)
+        for key in ("typing", "instant"):
+            self.assertEqual(panel.locator(f"[data-status-choice={key}] svg.vie-ico").count(), 1)
+        for key in ("hover", "always"):
+            self.assertEqual(panel.locator(f"[data-pull-choice={key}] svg.vie-ico").count(), 1)
+        self.assertEqual(panel.locator(".vie-choice .vie-seg-ctrl svg.vie-ico").count(), 9)
+        nav_icon = p.locator("[data-settings-tab=appearance] svg")
+        top_settings_icon = p.locator("#openSettingsBtn svg")
+        self.assertEqual(nav_icon.get_attribute("data-icon"), "palette")
+        self.assertNotEqual(nav_icon.get_attribute("data-icon"), top_settings_icon.get_attribute("data-icon"))
+        shape_js = "e=>[...e.querySelectorAll('path,rect,circle')].map(n=>n.getAttribute('d')||n.tagName+(n.getAttribute('cx')||'')).join('|')"
+        self.assertNotEqual(nav_icon.evaluate(shape_js), top_settings_icon.evaluate(shape_js))
+        self.assertNotEqual(nav_icon.evaluate(shape_js), p.locator("#settingsModalTitle svg").evaluate(shape_js))
+        dots = panel.evaluate("""() => [...document.querySelectorAll('[data-settings-pane=appearance] [data-glow]')].map(b=>{
+          const d=b.querySelector('.vie-glow-dot'); const r=d.getBoundingClientRect(), br=b.getBoundingClientRect(), s=getComputedStyle(d);
+          return {key:b.dataset.glow, bg:s.backgroundColor, w:r.width, h:r.height, radius:s.borderRadius,
+            dy:Math.abs((r.top+r.height/2)-(br.top+br.height/2)), text:d.nextElementSibling?.textContent};
+        })""")
+        expected = {"blue":"rgb(66, 133, 244)","green":"rgb(52, 168, 83)","amber":"rgb(251, 188, 4)","red":"rgb(234, 67, 53)"}
+        self.assertEqual({d["key"]: d["bg"] for d in dots}, expected)
+        for d in dots:
+            self.assertTrue(8 <= d["w"] <= 9 and 8 <= d["h"] <= 9, d)
+            self.assertEqual(d["radius"], "50%", d)
+            self.assertLessEqual(d["dy"], 2, d)
+        self.assertEqual({d["key"]: d["text"] for d in dots}, {"blue":"蓝","green":"绿","amber":"琥珀","red":"红"})
+        thumbs = panel.evaluate("""() => [...document.querySelectorAll('[data-settings-pane=appearance] [data-bg-choice]')].map(b=>{
+          const t=b.querySelector('.vie-bg-thumb'); const r=t.getBoundingClientRect(), s=getComputedStyle(t);
+          return {key:b.dataset.bgChoice, w:r.width, h:r.height, image:s.backgroundImage, color:s.backgroundColor};
+        })""")
+        self.assertEqual(len(thumbs), 4)
+        for t in thumbs:
+            self.assertTrue(12 <= t["w"] <= 14 and 12 <= t["h"] <= 14, t)
+        images = {t["image"] for t in thumbs}
+        self.assertEqual(len(images), 4, thumbs)
+        self.assertIn("none", images)
+        tiles = panel.evaluate("""() => {
+          const q=s=>getComputedStyle(document.querySelector(s));
+          return {pro:q('[data-settings-pane=appearance] [data-texture=proglow] .vie-theme-tile').backgroundImage,
+            nat:q('[data-settings-pane=appearance] [data-texture=native] .vie-theme-tile').backgroundColor,
+            topPro:q('#themeControls [data-texture=proglow] .vie-theme-tile').backgroundImage,
+            topNat:q('#themeControls [data-texture=native] .vie-theme-tile').backgroundColor};
+        }""")
+        self.assertIn("66, 133, 244", tiles["pro"])
+        self.assertEqual(tiles["pro"], tiles["topPro"])
+        self.assertEqual(tiles["nat"], tiles["topNat"])
+        panel.locator("[data-glow=green]").click()
+        p.wait_for_timeout(80)
+        green = panel.evaluate("getComputedStyle(document.querySelector('[data-settings-pane=appearance] [data-texture=proglow] .vie-theme-tile')).backgroundImage")
+        self.assertIn("52, 168, 83", green)
+        self.assertNotEqual(green, tiles["pro"])
+        panel.locator("[data-scheme=light]").click()
+        p.wait_for_timeout(80)
+        light = panel.evaluate("""() => { const q=s=>getComputedStyle(document.querySelector(s));
+          return {pro:q('[data-settings-pane=appearance] [data-texture=proglow] .vie-theme-tile').backgroundImage,
+            nat:q('[data-settings-pane=appearance] [data-texture=native] .vie-theme-tile').backgroundColor};}""")
+        self.assertEqual(light["nat"], "rgb(255, 255, 255)")
+        self.assertNotEqual(light["pro"], green)
+        self.assertIn("52, 168, 83", light["pro"])
+        fit = panel.evaluate("""() => [...document.querySelectorAll('[data-settings-pane=appearance] .vie-choice')].map(r=>{
+          const seg=r.querySelector('.vie-seg-ctrl'); const sr=seg.getBoundingClientRect();
+          const btns=[...seg.querySelectorAll('button')];
+          return {segW:sr.width, segScroll:seg.scrollWidth, segClient:seg.clientWidth,
+            buttons:btns.map(b=>({cw:b.clientWidth, sw:b.scrollWidth, h:b.getBoundingClientRect().height, white:getComputedStyle(b).whiteSpace})),
+            sameHeight:new Set(btns.map(b=>Math.round(b.getBoundingClientRect().height))).size===1};
+        })""")
+        self.assertEqual(len(fit), 7)
+        for row in fit:
+            self.assertLessEqual(row["segW"], 336.5, row)
+            self.assertLessEqual(row["segScroll"], row["segClient"] + 1, row)
+            self.assertTrue(row["sameHeight"], row)
+            for b in row["buttons"]:
+                self.assertLessEqual(b["sw"], b["cw"] + 1, (row, b))
+                self.assertEqual(b["white"], "nowrap", row)
+                self.assertLessEqual(b["h"], 40, row)
+        self.assertFalse(self.errors, self.errors)
+
+    def test_alpha5_icons_uniform_and_duotone_semantics(self):
+        p = self.start(1440, 900)
+        result = p.evaluate("""() => {
+          const svgs=[...document.querySelectorAll('svg')];
+          const buckets=[[14,[2.1,2.2]],[16,[2.0,2.1]],[18,[1.9,2.0]],[99,[1.8,2.0]]];
+          const bad=[];
+          for (const s of svgs) {
+            const r=s.getBoundingClientRect();
+            const w=r.width>0.2?r.width:parseFloat(s.getAttribute('width')||'24');
+            const sw=parseFloat(getComputedStyle(s).strokeWidth);
+            const rule=buckets.find(([max])=>w<=max+0.01);
+            const viewOk=s.getAttribute('viewBox')==='0 0 24 24';
+            const cls=s.classList.contains('vie-ico');
+            const cap=s.getAttribute('stroke-linecap')==='round' && s.getAttribute('stroke-linejoin')==='round';
+            if(!viewOk||!cls||!cap||!rule||sw<rule[1][0]-0.01||sw>rule[1][1]+0.01||s.hasAttribute('vector-effect')) bad.push({w,sw,cls,view:s.getAttribute('viewBox'),cap,icon:s.getAttribute('data-icon')||s.parentElement?.className});
+          }
+          return {count:svgs.length,bad, nonIco:svgs.filter(s=>!s.classList.contains('vie-ico')).length};
+        }""")
+        self.assertGreater(result["count"], 90)
+        self.assertEqual(result["nonIco"], 0)
+        self.assertEqual(result["bad"], [])
+        light_sem = {"video": "rgb(37, 99, 235)", "speed": "rgb(217, 119, 6)", "ocr": "rgb(124, 58, 237)", "comment": "rgb(234, 88, 12)", "auth": "rgb(22, 163, 74)", "vlm": "rgb(8, 145, 178)"}
+        dark_sem = {"video": "rgb(96, 165, 250)", "speed": "rgb(251, 191, 36)", "ocr": "rgb(167, 139, 250)", "comment": "rgb(251, 146, 60)", "auth": "rgb(74, 222, 128)", "vlm": "rgb(34, 211, 238)"}
+        def small_icons():
+            return p.evaluate("""() => {
+              const sels=['#pillQuality svg.vie-ico:not(.vie-wheel-hint)','#pillPreset svg.vie-ico:not(.vie-wheel-hint)','#pillOcr svg.vie-ico:not(.vie-wheel-hint)','#pillComments svg.vie-ico:not(.vie-wheel-hint)','#pillAuth svg.vie-ico:not(.vie-wheel-hint)','#pillVlm svg.vie-ico:not(.vie-wheel-hint)','.vie-metric svg.vie-ico:not(.vie-wheel-hint)'];
+              return sels.flatMap(sel=>[...document.querySelectorAll(sel)].map(s=>{const a=s.querySelector('.vie-ico-accent'); const bb=a?a.getBBox():null; const r=s.getBoundingClientRect();
+                const shapes=[...s.querySelectorAll('[fill-opacity]')].map(n=>{const b=n.getBBox(); return {area:b.width*b.height, op:parseFloat(getComputedStyle(n).fillOpacity)};});
+                return {sel, sem:s.getAttribute('data-sem'), w:r.width, duo:s.querySelectorAll('.vie-ico-duo').length,
+                  accent:!!a, accentFill:a?getComputedStyle(a).fill:'', accentOpacity:a?parseFloat(getComputedStyle(a).fillOpacity):0,
+                  accentArea:bb?bb.width*bb.height:0, shapes};
+              }));
+            }""")
+        for scheme, palette in (("dark", dark_sem), ("light", light_sem)):
+            if scheme == "light":
+                p.locator("#themeControls [data-scheme=light]").click()
+                p.wait_for_timeout(120)
+            icons = small_icons()
+            self.assertEqual(len(icons), 9)
+            for icon in icons:
+                self.assertIn(icon["sem"], palette, icon)
+                self.assertEqual(icon["duo"], 0, icon)
+                self.assertTrue(icon["accent"], icon)
+                self.assertEqual(icon["accentFill"], palette[icon["sem"]], icon)
+                self.assertTrue(0.18 <= icon["accentOpacity"] <= 0.30, icon)
+                self.assertLessEqual(icon["accentArea"], 576 * 0.12, icon)
+                self.assertTrue(12 <= icon["w"] <= 14, icon)
+                for sh in icon["shapes"]:
+                    self.assertLessEqual(sh["area"], 576 * 0.20, icon)
+                    self.assertTrue(0.18 <= sh["op"] <= 0.30, icon)
+            nav = p.evaluate("""() => [...document.querySelectorAll('.vie-settings-nav-btn svg.vie-ico')].map(s=>{
+              const d=s.querySelector('.vie-ico-duo'); return {icon:s.getAttribute('data-icon'), n:s.querySelectorAll('.vie-ico-duo').length, op:d?parseFloat(getComputedStyle(d).fillOpacity):0, w:parseFloat(getComputedStyle(s).width)||parseFloat(s.getAttribute('width')||'0')};
+            })""")
+            self.assertEqual(len(nav), 6)
+            for item in nav:
+                self.assertEqual(item["n"], 1, item)
+                self.assertGreaterEqual(item["w"], 16, item)
+                if scheme == "dark":
+                    self.assertTrue(0.24 <= item["op"] <= 0.28, item)
+                else:
+                    self.assertTrue(0.18 <= item["op"] <= 0.22, item)
+        self.assertFalse(self.errors, self.errors)
+
+    def test_alpha5_wheel_outer_pills_and_persist(self):
+        p = self.start(1440, 900)
+        expect_wheel = ["pillQuality", "pillPreset", "pillOcr", "pillComments", "pillVlm", "cueGroup"]
+        self.assertEqual(p.evaluate("[...document.querySelectorAll('[data-wheel]')].map(e=>e.id)"), expect_wheel)
+        self.assertEqual(p.locator("#pillAuth[data-wheel], #pillPool[data-wheel], #pillAuth .vie-wheel-hint, #pillPool .vie-wheel-hint").count(), 0)
+        states = {
+            "#pillQuality": ("#pillQualityText", "720p"),
+            "#pillPreset": ("#pillPresetText", "均衡"),
+            "#pillOcr": ("#pillOcrText", "OCR 开 · 4 线程"),
+            "#pillComments": ("#pillCommentsText", "热评 开 · 主评 25 条"),
+            "#pillVlm": ("#pillVlmText", "视觉池 开 (1)"),
+            "#cueGroup": ("#cueGroup .vie-dd-text", "分组 1"),
+        }
+        def arm(sel):
+            p.evaluate("""s=>{window.__wh=0; const el=document.querySelector(s); el.addEventListener('mouseenter',()=>{window.__wh=performance.now();},{once:true});}""", sel)
+        for sel, (text_sel, before_text) in states.items():
+            p.mouse.move(0, 0)
+            p.wait_for_timeout(25)
+            self.assertEqual(p.locator(text_sel).inner_text().strip(), before_text, sel)
+            hint = p.locator(sel + " .vie-wheel-hint")
+            self.assertEqual(hint.count(), 1, sel)
+            rest = hint.evaluate("e=>getComputedStyle(e).color")
+            arm(sel)
+            p.locator(sel).hover()
+            p.wait_for_timeout(30)
+            seen = p.locator(sel).evaluate("""e=>({hover:e.classList.contains('is-wheel-hover'), color:getComputedStyle(e.querySelector('.vie-wheel-hint')).color})""")
+            self.assertTrue(seen["hover"], (sel, seen))
+            self.assertNotEqual(seen["color"], rest, (sel, seen, rest))
+            p.wait_for_timeout(70)
+            early = p.locator(sel).evaluate("""el=>{const t=performance.now()-window.__wh; const ok=el.dispatchEvent(new WheelEvent('wheel',{deltaY:120,bubbles:true,cancelable:true})); return {t, prevented:!ok, active:el.classList.contains('is-wheel-active')};}""")
+            self.assertLess(early["t"], 200, (sel, early))
+            self.assertFalse(early["prevented"], (sel, early))
+            self.assertFalse(early["active"], (sel, early))
+            self.assertEqual(p.locator(text_sel).inner_text().strip(), before_text, sel)
+            p.mouse.move(0, 0)
+            p.wait_for_timeout(25)
+            arm(sel)
+            p.locator(sel).hover()
+            p.wait_for_timeout(330)
+            ok = p.locator(sel).evaluate("""el=>{const t=performance.now()-window.__wh; const ok=el.dispatchEvent(new WheelEvent('wheel',{deltaY:120,bubbles:true,cancelable:true})); return {t, prevented:!ok, active:el.classList.contains('is-wheel-active')};}""")
+            self.assertGreaterEqual(ok["t"], 320, (sel, ok))
+            self.assertTrue(ok["prevented"] and ok["active"], (sel, ok))
+            after = p.locator(text_sel).inner_text().strip()
+            self.assertNotEqual(after, before_text, sel)
+            during = p.locator(sel).evaluate("""el=>{const ok=el.dispatchEvent(new WheelEvent('wheel',{deltaY:120,bubbles:true,cancelable:true})); return {prevented:!ok};}""")
+            self.assertFalse(during["prevented"], sel)
+            self.assertEqual(p.locator(text_sel).inner_text().strip(), after, sel)
+            p.wait_for_timeout(380)
+            self.assertTrue(p.locator(sel).evaluate("e=>e.classList.contains('is-wheel-active')"), sel)
+            p.wait_for_function("s=>!document.querySelector(s).classList.contains('is-wheel-active')", arg=sel)
+        self.assertEqual(p.inner_text("#pillQualityText"), "480p")
+        for sel in ("#pillAuth", "#pillPool"):
+            before = p.locator(sel).inner_text()
+            p.mouse.move(0, 0)
+            p.wait_for_timeout(25)
+            arm(sel)
+            p.locator(sel).hover()
+            p.wait_for_timeout(330)
+            res = p.locator(sel).evaluate("""el=>{const ok=el.dispatchEvent(new WheelEvent('wheel',{deltaY:120,bubbles:true,cancelable:true})); return {prevented:!ok, active:el.classList.contains('is-wheel-active'), hover:el.classList.contains('is-wheel-hover')};}""")
+            self.assertFalse(res["prevented"], (sel, res))
+            self.assertFalse(res["active"], (sel, res))
+            self.assertEqual(p.locator(sel).inner_text(), before, sel)
+        prefs = p.evaluate("JSON.parse(localStorage.getItem('vie_prefs_v1')||'{}')")
+        self.assertEqual(prefs.get("quality"), "480p")
+        self.assertEqual(prefs.get("preset"), "fast")
+        self.assertEqual(prefs.get("ocrEnabled"), False)
+        self.assertEqual(prefs.get("fetchComments"), False)
+        self.assertEqual(prefs.get("vlmSource"), "off")
+        self.assertEqual(prefs.get("cueGroup"), "10")
+        p.reload()
+        p.wait_for_selector("#startupCover", state="detached")
+        self.assertEqual(p.inner_text("#pillQualityText"), "480p")
+        self.assertEqual(p.inner_text("#pillPresetText"), "极速")
+        self.assertIn("OCR 关", p.inner_text("#pillOcrText"))
+        self.assertIn("热评 关", p.inner_text("#pillCommentsText"))
+        self.assertEqual(p.inner_text("#pillVlmText").strip(), "视觉描述 关")
+        self.assertIn("分组 10", p.locator("#cueGroup .vie-dd-text").inner_text())
+        self.assertFalse(self.errors, self.errors)
+
+    def test_alpha5_disclosure_hover_delay_and_debounce(self):
+        p = self.start(1440, 900)
+        self.data["keyframes"][0]["visual_desc"] = "足够长度的多行画面笔记。" * 55
+        self.run_job(p)
+        self.assertTrue(p.locator(".vie-disclosure-pull").first.evaluate("e=>getComputedStyle(e).transitionTimingFunction").startswith("cubic-bezier(0.2, 0.8, 0.2, 1)"))
+        for sel in (".vie-progress-strip", "#frameNoteCard"):
+            p.locator(sel).scroll_into_view_if_needed()
+            p.mouse.move(0, 0)
+            p.wait_for_timeout(40)
+            p.wait_for_function("s=>!document.querySelector(s).classList.contains('is-pull-hover')", arg=sel)
+            p.evaluate("""s=>{
+              window.__obs?.disconnect();
+              const el=document.querySelector(s);
+              window.__d={enter:0, open:null, leave:0, close:null};
+              el.addEventListener('mouseenter',()=>{window.__d.enter=performance.now();},{once:true});
+              el.addEventListener('mouseleave',()=>{window.__d.leave=performance.now();});
+              window.__obs=new MutationObserver(()=>{
+                if(el.classList.contains('is-pull-hover') && window.__d.open===null) window.__d.open=performance.now()-window.__d.enter;
+                if(!el.classList.contains('is-pull-hover') && window.__d.leave && window.__d.close===null) window.__d.close=performance.now()-window.__d.leave;
+              });
+              window.__obs.observe(el,{attributes:true,attributeFilter:['class']});
+            }""", sel)
+            box = p.locator(sel).bounding_box()
+            p.mouse.move(box["x"] + box["width"] / 2, box["y"] + 10)
+            p.wait_for_timeout(150)
+            d = p.evaluate("window.__d")
+            self.assertIsNone(d["open"], (sel, d))
+            self.assertFalse(p.locator(sel).evaluate("e=>e.classList.contains('is-pull-hover')"), sel)
+            p.wait_for_function("s=>document.querySelector(s).classList.contains('is-pull-hover')", arg=sel)
+            d = p.evaluate("window.__d")
+            self.assertGreaterEqual(d["open"], 285, (sel, d))
+            self.assertLess(d["open"], 520, (sel, d))
+            p.wait_for_function("s=>document.querySelector(s+' .vie-disclosure-pull').getBoundingClientRect().height>0", arg=sel)
+            p.mouse.move(0, 0)
+            p.wait_for_timeout(90)
+            self.assertTrue(p.locator(sel).evaluate("e=>e.classList.contains('is-pull-hover')"), sel)
+            self.assertGreater(p.locator(sel + " .vie-disclosure-pull").evaluate("e=>e.getBoundingClientRect().height"), 0)
+            p.mouse.move(box["x"] + box["width"] / 2, box["y"] + 10)
+            p.wait_for_timeout(80)
+            self.assertTrue(p.locator(sel).evaluate("e=>e.classList.contains('is-pull-hover')"), sel)
+            p.mouse.move(0, 0)
+            p.wait_for_timeout(120)
+            self.assertTrue(p.locator(sel).evaluate("e=>e.classList.contains('is-pull-hover')"), sel)
+            p.wait_for_function("s=>!document.querySelector(s).classList.contains('is-pull-hover')", arg=sel)
+            d = p.evaluate("window.__d")
+            self.assertGreaterEqual(d["close"], 185, (sel, d))
+            self.assertLess(d["close"], 420, (sel, d))
+            p.wait_for_function("s=>document.querySelector(s+' .vie-disclosure-pull').getBoundingClientRect().height<0.5", arg=sel)
+        self.assertFalse(self.errors, self.errors)
+
+    def test_alpha5_key_cue_nested_capsules(self):
+        p = self.start(1440, 900)
+        self.run_job(p)
+        p.locator("#themeControls [data-scheme=light]").click()
+        p.wait_for_timeout(120)
+        p.locator('[data-star-cue="0"]').click()
+        p.locator('[data-cue="0"]').click()
+        p.wait_for_timeout(180)
+        js = r"""() => {
+          const row=document.querySelector('.vie-sub-line.is-key[aria-current]');
+          const ts=row.querySelector('.vie-sub-ts'); const badge=row.querySelector('.vie-key-badge');
+          const star=row.parentElement.querySelector('.vie-cue-star');
+          const cs=getComputedStyle(row), ct=getComputedStyle(ts), cb=getComputedStyle(badge), cstar=getComputedStyle(star);
+          const alpha=c=>{const m=c.match(/\/\s*([0-9.]+)\)/); if(m) return parseFloat(m[1]); const m2=c.match(/^rgba\([^,]+,[^,]+,[^,]+,\s*([0-9.]+)\)$/); return m2?parseFloat(m2[1]):null;};
+          return {cls:row.className,current:row.getAttribute('aria-current'),
+            row:{radius:parseFloat(cs.borderTopLeftRadius),backdrop:cs.backdropFilter,shadow:cs.boxShadow,halo:cs.getPropertyValue('--vie-key-halo').trim(),bg:cs.backgroundColor,border:cs.borderTopColor},
+            ts:{radius:parseFloat(ct.borderTopLeftRadius),backdrop:ct.backdropFilter,bg:ct.backgroundColor,alpha:alpha(ct.backgroundColor),border:ct.borderTopColor,borderStyle:ct.borderTopStyle,color:ct.color},
+            badge:{radius:parseFloat(cb.borderTopLeftRadius),backdrop:cb.backdropFilter,bg:cb.backgroundColor,alpha:alpha(cb.backgroundColor),shadow:cb.boxShadow},
+            star:{pressed:star.getAttribute('aria-pressed'),fill:getComputedStyle(star.querySelector('path')).fill,shadow:cstar.boxShadow,filter:cstar.filter},
+            childrenBackdrop:[...row.querySelectorAll('*')].map(n=>getComputedStyle(n).backdropFilter).filter(v=>v!=='none')};
+        }"""
+        info = p.evaluate(js)
+        self.assertIn("is-key", info["cls"])
+        self.assertEqual(info["current"], "true")
+        self.assertEqual(info["row"]["radius"], 15)
+        self.assertEqual(info["ts"]["radius"], 10)
+        self.assertEqual(info["badge"]["radius"], 10)
+        self.assertLessEqual(info["ts"]["radius"], info["row"]["radius"])
+        self.assertLessEqual(info["badge"]["radius"], info["row"]["radius"])
+        self.assertEqual(info["row"]["backdrop"], "none")
+        self.assertEqual(info["ts"]["backdrop"], "none")
+        self.assertEqual(info["badge"]["backdrop"], "none")
+        self.assertEqual(info["childrenBackdrop"], [])
+        self.assertIn("inset", info["row"]["shadow"])
+        self.assertEqual(info["row"]["halo"], "7%")
+        self.assertEqual(info["ts"]["borderStyle"], "solid")
+        self.assertTrue(0.10 <= info["ts"]["alpha"] <= 0.14, info["ts"])
+        self.assertTrue(0.13 <= info["badge"]["alpha"] <= 0.20, info["badge"])
+        self.assertIn("inset", info["badge"]["shadow"])
+        self.assertEqual(info["ts"]["color"], info["star"]["fill"])
+        self.assertEqual(info["star"]["pressed"], "true")
+        self.assertNotEqual(info["star"]["fill"], "none")
+        self.assertNotEqual(info["star"]["shadow"], "none")
+        self.assertEqual(info["star"]["filter"], "none")
+        # key-only row keeps halo; selected non-key row keeps its own border
+        p.locator('[data-cue="2"]').click()
+        p.wait_for_timeout(180)
+        only = p.evaluate(r"""() => {
+          const key=document.querySelector('.vie-sub-line.is-key:not([aria-current])');
+          const cur=document.querySelector('.vie-sub-line[aria-current]:not(.is-key)');
+          const kc=getComputedStyle(key), cc=getComputedStyle(cur);
+          const a=c=>{const m=c.match(/\/\s*([0-9.]+)\)/); return m?parseFloat(m[1]):null;};
+          return {halo:kc.getPropertyValue('--vie-key-halo').trim(), bgAlpha:a(kc.backgroundColor), keyBorder:kc.borderTopColor, curBorder:cc.borderTopColor, backdrop:kc.backdropFilter};
+        }""")
+        self.assertEqual(only["halo"], "7%")
+        self.assertTrue(0.05 <= only["bgAlpha"] <= 0.08, only)
+        self.assertNotEqual(only["keyBorder"], only["curBorder"])
+        self.assertEqual(only["backdrop"], "none")
+        # dark scheme keeps a 6-10% halo and the selected+key combination
+        p.locator('[data-cue="0"]').click()
+        p.locator("#themeControls [data-scheme=dark]").click()
+        p.wait_for_timeout(180)
+        dark = p.evaluate(js)
+        self.assertEqual(dark["row"]["halo"], "8%")
+        self.assertEqual(dark["current"], "true")
+        self.assertTrue(0.10 <= dark["ts"]["alpha"] <= 0.14, dark["ts"])
+        self.assertEqual(dark["childrenBackdrop"], [])
+        p.locator('[data-cue="2"]').click()
+        p.wait_for_timeout(180)
+        dark_only = p.evaluate(r"""() => { const key=document.querySelector('.vie-sub-line.is-key:not([aria-current])'); const s=getComputedStyle(key);
+          const m=s.backgroundColor.match(/\/\s*([0-9.]+)\)/); return {halo:s.getPropertyValue('--vie-key-halo').trim(), alpha:m?parseFloat(m[1]):null}; }""")
+        self.assertEqual(dark_only["halo"], "8%")
+        self.assertTrue(0.06 <= dark_only["alpha"] <= 0.10, dark_only)
+        # paragraph mode: concentric radius stays inner <= outer
+        p.locator('[data-cue="0"]').click()
+        p.locator("[data-sub-view=paragraph]").click()
+        p.wait_for_timeout(180)
+        para = p.evaluate("""() => { const row=document.querySelector('.is-paragraph .vie-sub-line.is-key'); const badge=row?.querySelector('.vie-key-badge');
+          if(!row||!badge) return null; const cs=getComputedStyle(row), cb=getComputedStyle(badge);
+          return {row:parseFloat(cs.borderTopLeftRadius), badge:parseFloat(cb.borderTopLeftRadius), backdrop:cs.backdropFilter, childBackdrop:cb.backdropFilter}; }""")
+        self.assertIsNotNone(para)
+        self.assertEqual(para["row"], 8)
+        self.assertLessEqual(para["badge"], para["row"])
+        self.assertEqual(para["backdrop"], "none")
+        self.assertEqual(para["childBackdrop"], "none")
+        self.assertFalse(self.errors, self.errors)
+
+    def test_alpha5_frame_rail_track_thumb_and_anchors(self):
+        p = self.start(1440, 900)
+        self.run_job(p)
+        rail = p.locator("#frameRail")
+        rail.scroll_into_view_if_needed()
+        p.mouse.move(0, 0)
+        p.wait_for_timeout(100)
+        rest = p.evaluate("""() => {
+          const seg=document.querySelector('#frameSegments'); const s=getComputedStyle(seg), a=getComputedStyle(seg,'::after'), b=getComputedStyle(seg,'::before');
+          const marks=[...document.querySelectorAll('.vie-frame-mark')].map(m=>{const c=getComputedStyle(m), r=m.getBoundingClientRect(); return {key:m.classList.contains('is-key'), anchor:m.dataset.anchor, w:parseFloat(c.width), h:parseFloat(c.height), radius:c.borderTopLeftRadius, rotate:c.rotate, shadow:c.boxShadow, rect:[r.width,r.height]};});
+          return {h:parseFloat(s.height), radius:s.borderTopLeftRadius, shadow:s.boxShadow, fill:b.backgroundImage, thumbW:parseFloat(a.width), thumbH:parseFloat(a.height), thumbBorder:a.borderTopWidth, marks};
+        }""")
+        self.assertEqual(rest["h"], 6)
+        self.assertEqual(rest["radius"], "999px")
+        self.assertIn("inset", rest["shadow"])
+        self.assertIn("linear-gradient", rest["fill"])
+        self.assertEqual((rest["thumbW"], rest["thumbH"]), (12, 12))
+        self.assertEqual(rest["thumbBorder"], "2px")
+        self.assertGreater(len(rest["marks"]), 0)
+        for m in rest["marks"]:
+            self.assertFalse(m["key"])
+            self.assertEqual((m["w"], m["h"]), (4, 4), m)
+            self.assertEqual(m["radius"], "50%")
+            self.assertLessEqual(m["rect"][0], 5)
+        rail.hover()
+        p.wait_for_function("() => { const s=getComputedStyle(document.querySelector('#frameSegments')); return parseFloat(s.height)===8 && parseFloat(getComputedStyle(document.querySelector('#frameSegments'),'::after').width)===14; }")
+        p.locator('[data-star-cue="0"]').click()
+        p.wait_for_timeout(220)
+        key_marks = p.evaluate("""() => [...document.querySelectorAll('.vie-frame-mark.is-key')].map(m=>{const c=getComputedStyle(m); return {w:parseFloat(c.width),h:parseFloat(c.height),radius:c.borderTopLeftRadius,rotate:c.rotate,shadow:c.boxShadow,anchor:m.dataset.anchor};})""")
+        self.assertEqual(len(key_marks), 1, key_marks)
+        km = key_marks[0]
+        self.assertEqual((km["w"], km["h"]), (6, 6), km)
+        self.assertEqual(km["rotate"], "45deg", km)
+        self.assertEqual(km["radius"], "1px", km)
+        self.assertNotEqual(km["shadow"], "none")
+        self.assertEqual(km["anchor"], "diamond")
+        self.assertFalse(p.evaluate("[...document.querySelectorAll('.vie-frame-mark')].some(m=>{const c=getComputedStyle(m); return parseFloat(c.width)<=3 && parseFloat(c.height)>=8;})"))
+        box = rail.bounding_box()
+        p.mouse.move(box["x"] + box["width"] * 0.15, box["y"] + box["height"] / 2)
+        p.mouse.down()
+        p.wait_for_timeout(240)
+        drag = p.evaluate("""() => { const r=document.querySelector('#frameRail'), seg=document.querySelector('#frameSegments'); const a=getComputedStyle(seg,'::after'); return {cls:r.classList.contains('is-dragging'), h:parseFloat(getComputedStyle(seg).height), w:parseFloat(a.width), shadow:a.boxShadow}; }""")
+        self.assertTrue(drag["cls"], drag)
+        self.assertEqual((drag["h"], drag["w"]), (8, 14), drag)
+        self.assertIn("4px", drag["shadow"])
+        p.mouse.up()
+        self.assertFalse(rail.evaluate("e=>e.classList.contains('is-dragging')"))
+        box = rail.bounding_box()
+        p.mouse.move(box["x"] + box["width"] * 0.5, box["y"] + box["height"] / 2)
+        p.wait_for_selector("#frameHint:not([hidden])")
+        self.assertRegex(p.inner_text("#frameHintTime"), r"^#\d+ · \d{2}:\d{2}$")
+        self.assertFalse(self.errors, self.errors)
+
+    def test_alpha5_four_themes_responsive_no_overflow(self):
+        for w, h in ((1280, 800), (1440, 900), (390, 844)):
+            p = self.start(w, h)
+            self.run_job(p)
+            p.evaluate("window.scrollTo(0,0)")
+            def choose(scheme, texture, glow):
+                if w < 500:
+                    p.locator("#themeToggle").tap()
+                p.locator(f"#themeControls [data-scheme={scheme}]").click()
+                p.locator(f"#themeControls [data-texture={texture}]").click()
+                p.locator(f"#themeControls [data-glow={glow}]").click()
+                if w < 500:
+                    expanded = p.evaluate("""() => { const tb=document.querySelector('.vie-topbar').getBoundingClientRect(); const kids=[...document.querySelectorAll('#themeControls > *')].filter(n=>n.getClientRects().length); return {x:Math.max(0,document.documentElement.scrollWidth-document.documentElement.clientWidth), out:kids.filter(n=>{const r=n.getBoundingClientRect(); return r.left<tb.left-1||r.right>tb.right+1||r.right>innerWidth+1;}).length, tb:document.querySelector('.vie-topbar').scrollWidth-document.querySelector('.vie-topbar').clientWidth}; }""")
+                    self.assertEqual(expanded["x"], 0, (w, scheme, glow, expanded))
+                    self.assertLessEqual(expanded["out"], 0, (w, scheme, glow, expanded))
+                    self.assertLessEqual(expanded["tb"], 1, (w, scheme, glow, expanded))
+                    p.locator("#themeToggle").tap()
+            def main_overflow():
+                return p.evaluate("""() => {
+                  const bad=[...document.querySelectorAll('.vie-app, .vie-topbar, .vie-hero-bar, .vie-status-bar, .vie-progress-strip, .vie-results-panel, .vie-results-head, .vie-review, .vie-sub-toolbar-single')]
+                    .filter(n=>n.getClientRects().length && n.scrollWidth>n.clientWidth+1).map(n=>n.id||n.className);
+                  return {x:Math.max(0,document.documentElement.scrollWidth-document.documentElement.clientWidth), bad};
+                }""")
+            def appearance_overflow():
+                return p.evaluate("""() => {
+                  const dialog=document.querySelector('.vie-settings-dialog');
+                  const pane=document.querySelector('[data-settings-pane=appearance]');
+                  const nodes=[dialog, ...dialog.querySelectorAll('.vie-settings-layout,.vie-settings-head,.vie-settings-body,.vie-settings-pane,.vie-group,.vie-choice,.vie-seg-ctrl,button')].filter(n=>n.getClientRects().length);
+                  const bad=nodes.filter(n=>n.scrollWidth>n.clientWidth+1).map(n=>n.id||String(n.className));
+                  const badRows=[...pane.querySelectorAll('.vie-choice')].filter(r=>{
+                    const seg=r.querySelector('.vie-seg-ctrl'); if(!seg) return false;
+                    const btns=[...seg.querySelectorAll('button')]; const hs=btns.map(b=>b.getBoundingClientRect().height);
+                    return Math.max(...hs)-Math.min(...hs)>0.6 || btns.some(b=>getComputedStyle(b).whiteSpace!=='nowrap' || b.getBoundingClientRect().height>46) || seg.getBoundingClientRect().right>r.getBoundingClientRect().right+1;
+                  }).map(r=>r.querySelector('.vie-field-label')?.textContent);
+                  const segs=[...pane.querySelectorAll('.vie-seg-ctrl')].map(s=>s.getBoundingClientRect().width);
+                  return {bad, badRows, segs, dialogRight: dialog.getBoundingClientRect().right, innerWidth, x:Math.max(0,document.documentElement.scrollWidth-document.documentElement.clientWidth)};
+                }""")
+            for scheme in ("light", "dark"):
+                for glow in ("blue", "green", "amber", "red"):
+                    choose(scheme, "proglow", glow)
+                    p.wait_for_timeout(40)
+                    m = main_overflow()
+                    self.assertEqual(m["x"], 0, (w, scheme, glow, m))
+                    self.assertFalse(m["bad"], (w, scheme, glow, m))
+                    p.locator("#openSettingsBtn").click()
+                    p.locator("[data-settings-tab=appearance]").click()
+                    p.wait_for_timeout(60)
+                    a = appearance_overflow()
+                    self.assertFalse(a["bad"], (w, scheme, glow, a))
+                    self.assertFalse(a["badRows"], (w, scheme, glow, a))
+                    self.assertLessEqual(a["dialogRight"], a["innerWidth"] + 1, (w, scheme, glow, a))
+                    if w > 760:
+                        self.assertTrue(all(seg <= 336.5 for seg in a["segs"]), (w, a))
+                    p.keyboard.press("Escape")
+                    p.wait_for_timeout(30)
             self.assertFalse(self.errors, self.errors)
             p.context.close()
 

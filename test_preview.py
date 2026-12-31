@@ -88,10 +88,10 @@ class Preview(unittest.TestCase):
                 self.assertIn("manifest+json", headers["Content-Type"])
                 self.assertEqual(json.loads(data)["share_target"]["method"],"GET")
             if path == "/sw.js":
-                self.assertIn(b"vie-shell-0.1.2-alpha4-v1", data)
+                self.assertIn(b"vie-shell-0.1.2-alpha5-v1", data)
             if path.endswith("health"):
                 self.assertIn("ocr_device", json.loads(data))
-                self.assertEqual(json.loads(data)["version"], "0.1.2-alpha.4")
+                self.assertEqual(json.loads(data)["version"], "0.1.2-alpha.5")
         self.assertEqual(self.request("/server.py")[0], 404)
 
     def test_remote(self):
