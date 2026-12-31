@@ -6,7 +6,7 @@ import os
 import re
 import unittest
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageStat
 
 try:
     from playwright.sync_api import sync_playwright
@@ -118,7 +118,7 @@ class BrowserReview(unittest.TestCase):
         if path in ("", "app.js", "app.css"):
             route.fulfill(path=WEB / (path or "index.html"))
         elif path == "api/health":
-            route.fulfill(json={"ok": True, "version": "0.1.2-alpha.6", "ytdlp_available": True, "ocr_backend": "rapidocr", "ocr_device": "DirectML GPU"})
+            route.fulfill(json={"ok": True, "version": "0.1.2-alpha.7", "ytdlp_available": True, "ocr_backend": "rapidocr", "ocr_device": "DirectML GPU"})
         elif path == "api/pool":
             route.fulfill(json={"ok": True, "nodes": [], "available_count": 1, "vision_available_count": 1})
         elif path == "api/extract":
@@ -219,7 +219,7 @@ class BrowserReview(unittest.TestCase):
         from threading import Thread
         import mimetypes
         old, down, count = True, False, 1
-        version = '0.1.2-alpha.6'
+        version = '0.1.2-alpha.7'
         old_worker = b"""self.oninstall=e=>e.waitUntil(caches.open('vie-shell-alpha10-v1')
           .then(c=>c.put('/',new Response('stale alpha.10'))));
           self.onactivate=e=>e.waitUntil(self.clients.claim());"""
@@ -287,7 +287,7 @@ class BrowserReview(unittest.TestCase):
                 for page in pages:
                     self.assertEqual(page.evaluate('window.checks')[2]['percent'],42)
                 self.assertFalse([k for k in a.evaluate('caches.keys()') if k.startswith('vie-shell-')])
-                self.assertIn("vie-shell-0.1.2-alpha6-v1", a.request.get(base + "sw.js").text())
+                self.assertIn("vie-shell-0.1.2-alpha7-v1", a.request.get(base + "sw.js").text())
                 a.fill('#videoUrlInput','保留输入')
                 b.reload()
                 b.click('#openLibrary')
@@ -454,6 +454,7 @@ class BrowserReview(unittest.TestCase):
                     }"""),key)
                     p.locator("#openSettingsBtn").click()
                     d=p.locator(".vie-settings-dialog")
+                    p.wait_for_timeout(240)
                     self.assertEqual(p.locator("#settingsModal").evaluate(
                         "el=>getComputedStyle(el).backgroundColor"), "rgba(0, 0, 0, 0)")
                     shadow = d.evaluate("el=>getComputedStyle(el).boxShadow")
@@ -967,8 +968,8 @@ class BrowserReview(unittest.TestCase):
         card.hover()
         p.wait_for_function("document.querySelector('#frameNoteCard .vie-disclosure-pull').getBoundingClientRect().height>0")
         btn=p.locator("#frameNoteExpandBtn")
-        self.assertAlmostEqual(btn.evaluate("e=>e.getBoundingClientRect().x+e.offsetWidth/2"),
-            card.evaluate("e=>e.getBoundingClientRect().x+e.clientWidth/2"),delta=2)
+        self.assertAlmostEqual(btn.evaluate("e=>{const r=e.getBoundingClientRect();return r.x+r.width/2}"),
+            card.evaluate("e=>{const r=e.getBoundingClientRect();return r.x+r.width/2}"),delta=2)
         btn.click()
         self.assertEqual(btn.text_content(),"点击收起")
         p.wait_for_function("document.getElementById('frameNoteContent').clientHeight>113")
@@ -1237,7 +1238,7 @@ class BrowserReview(unittest.TestCase):
         sig = {}
         for style in ("mesh", "mist", "grid", "plain"):
             panel.locator(f"[data-bg-choice={style}]").click()
-            p.wait_for_timeout(60)
+            p.wait_for_timeout(300)
             self.assertEqual(root.get_attribute("data-bg-style"), style)
             self.assertEqual(panel.locator(f"[data-bg-choice={style}]").get_attribute("aria-pressed"), "true")
             sig[style] = p.evaluate("""() => {
@@ -1256,8 +1257,8 @@ class BrowserReview(unittest.TestCase):
         # 暗色默认网格底色
         panel.locator("[data-scheme=dark]").click()
         panel.locator("[data-bg-choice=mesh]").click()
-        p.wait_for_timeout(60)
-        self.assertEqual(p.evaluate("getComputedStyle(document.querySelector('.vie-ambient')).backgroundColor"), "rgb(13, 16, 22)")
+        p.wait_for_timeout(300)
+        self.assertEqual(p.evaluate("getComputedStyle(document.querySelector('.vie-ambient')).backgroundColor"), "rgb(6, 9, 14)")
         # 原生扁平模式必须回归干净素底
         panel.locator("[data-texture=native]").click()
         p.wait_for_timeout(280)
@@ -1851,9 +1852,9 @@ class BrowserReview(unittest.TestCase):
 
     def test_alpha6_glow_wells_mist_ink_icons_copy(self):
         p = self.start(1440, 900)
-        self.assertEqual(p.inner_text("#versionBadge"), "0.1.2-alpha.6")
-        self.assertIn("0.1.2-alpha.6", p.title())
-        self.assertIn("vie-shell-0.1.2-alpha6-v1", (WEB / "sw.js").read_text(encoding="utf-8"))
+        self.assertEqual(p.inner_text("#versionBadge"), "0.1.2-alpha.7")
+        self.assertIn("0.1.2-alpha.7", p.title())
+        self.assertIn("vie-shell-0.1.2-alpha7-v1", (WEB / "sw.js").read_text(encoding="utf-8"))
 
         # 1) 12 枚步进器（24 个加减按钮）全部为 24x24 居中路径
         steppers = p.evaluate("""() => [...document.querySelectorAll('.vie-stepper')].map(w => ({
@@ -1907,7 +1908,7 @@ class BrowserReview(unittest.TestCase):
         p.wait_for_timeout(80)
         panel = p.locator("[data-settings-pane=appearance]")
         carriers = ["#openSettingsBtn", "#themeToggle", "#toggleLogsBtn", ".vie-settings-dialog"]
-        carriers[1] = '[data-settings-pane="appearance"] .vie-seg-ctrl button.is-active'
+        carriers[1] = '[data-settings-pane="appearance"] .vie-seg-ctrl .vie-seg-indicator'
         for scheme in ("dark", "light"):
             panel.locator(f'[data-scheme="{scheme}"]').click()
             panel.locator('[data-texture="proglow"]').click()
@@ -2230,6 +2231,454 @@ class BrowserReview(unittest.TestCase):
           return {prevented: !el.dispatchEvent(e)};
         }""")
         self.assertFalse(ctrl["prevented"], ctrl)
+        self.assertFalse(self.errors, self.errors)
+
+    def _alpha7_prism_metrics(self, p, selectors):
+        return p.evaluate("""sels => Object.fromEntries(sels.map(s => {
+          const e = document.querySelector(s);
+          if (!e) return [s, null];
+          const c = getComputedStyle(e, '::before');
+          return [s, {content: c.content, image: c.backgroundImage, mask: c.maskComposite,
+            webkit: c.webkitMaskComposite, opacity: c.opacity, padding: c.paddingTop}];
+        }))""", selectors)
+
+    def _alpha7_seg_align(self, p):
+        return p.evaluate("""() => [...document.querySelectorAll('.vie-seg-ctrl')]
+          .filter(s => s.getClientRects().length).map(s => {
+            const i = s.querySelector(':scope > .vie-seg-indicator');
+            const b = s.querySelector(':scope > button.is-active');
+            if (!i || !b) return null;
+            const r = i.getBoundingClientRect(), br = b.getBoundingClientRect();
+            return {label: s.getAttribute('aria-label') || '', dx: r.left - br.left, dy: r.top - br.top,
+              dw: r.width - br.width, dh: r.height - br.height, opacity: parseFloat(getComputedStyle(i).opacity)};
+          }).filter(Boolean)""")
+
+    def test_alpha7_backgrounds_prism_wells(self):
+        p = self.start(1440, 900)
+        css = (WEB / "app.css").read_text(encoding="utf-8")
+        css_norm = re.sub(r"\s+", "", css)
+        self.assertNotIn("54deg54deg", css_norm)
+        for token in ("#38e8ff", "#5aa7ff", "#b48cff", "#ff7ec8", "#ffd875", "feTurbulence", "baseFrequency", "data:image/svg+xml"):
+            self.assertIn(token, css)
+        self.assertIn("-webkit-mask-composite:xor", css_norm)
+        self.assertIn("mask-composite:exclude", css_norm)
+        self.assertIn("@supports(corner-shape:superellipse(2))", css_norm)
+        self.assertRegex(css, r"\.vie-bg-thumb\.is-mist[^\n]*conic-gradient[^\n]*#38e8ff")
+
+        def set_theme(scheme, bg, texture="proglow", glow="blue"):
+            p.locator("#openSettingsBtn").click()
+            p.locator("[data-settings-tab=appearance]").click()
+            panel = p.locator("[data-settings-pane=appearance]")
+            panel.locator(f'[data-scheme="{scheme}"]').click()
+            panel.locator(f'[data-texture="{texture}"]').click()
+            panel.locator(f'[data-bg-choice="{bg}"]').click()
+            panel.locator(f'[data-glow="{glow}"]').click()
+            p.wait_for_timeout(340)
+            p.keyboard.press("Escape")
+            p.wait_for_timeout(320)
+
+        def ambient():
+            return p.evaluate("""() => {
+              const a = document.querySelector('.vie-ambient');
+              const c = getComputedStyle(a), b = getComputedStyle(a, '::before'), d = getComputedStyle(a, '::after');
+              return {color: c.backgroundColor, image: c.backgroundImage, beforeOpacity: parseFloat(b.opacity),
+                beforeDisplay: b.display, afterContent: d.content, afterOpacity: parseFloat(d.opacity),
+                afterImage: d.backgroundImage,
+                thumb: getComputedStyle(document.querySelector('.vie-bg-thumb.is-mist')).backgroundImage};
+            }""")
+
+        def bg_mean():
+            p.evaluate("document.querySelector('.vie-app').style.visibility='hidden'")
+            p.wait_for_timeout(30)
+            img = Image.open(BytesIO(p.screenshot())).convert("RGB")
+            mean = ImageStat.Stat(img).mean
+            p.evaluate("document.querySelector('.vie-app').style.visibility=''")
+            return sum(mean) / 3.0, mean
+
+        # 深色「五彩斑斓的黑」：低亮底 + 锐利暗虹晶棱；纯背景均亮量化 <= 30/255
+        set_theme("dark", "mist")
+        dark_mist = ambient()
+        self.assertEqual(dark_mist["color"], "rgb(5, 7, 11)")
+        self.assertLessEqual(dark_mist["beforeOpacity"], 0.08, dark_mist)
+        self.assertIn("conic-gradient", dark_mist["image"])
+        dark_norm = dark_mist["image"].replace(" ", "")
+        for rgb in ("56,232,255", "90,167,255", "180,140,255", "255,126,200"):
+            self.assertIn(rgb, dark_norm, dark_mist["image"][:500])
+        self.assertNotIn("repeating-linear-gradient", dark_mist["image"])
+        mean_mist, channels = bg_mean()
+        self.assertLessEqual(mean_mist, 30.0, (mean_mist, channels))
+        self.assertIn("conic-gradient", dark_mist["thumb"])
+        self.assertIn("56,232,255", dark_mist["thumb"].replace(" ", ""))
+
+        # 深色建筑极简只微压基底，网格完整保留
+        set_theme("dark", "grid")
+        dark_grid = ambient()
+        self.assertEqual(dark_grid["color"], "rgb(9, 13, 20)")
+        self.assertGreaterEqual(dark_grid["image"].count("repeating-linear-gradient"), 2)
+        self.assertEqual(dark_grid["afterContent"], "none")
+
+        # 深色极光柔网：光斑 <= .20，微颗粒噪点只降色带、不混入网格或点阵
+        set_theme("dark", "mesh")
+        dark_mesh = ambient()
+        self.assertEqual(dark_mesh["color"], "rgb(6, 9, 14)")
+        self.assertLessEqual(dark_mesh["beforeOpacity"], 0.14)
+        self.assertNotIn("repeating-linear-gradient", dark_mesh["image"])
+        self.assertIn("radial-gradient", dark_mesh["image"])
+        self.assertNotEqual(dark_mesh["afterContent"], "none")
+        self.assertLessEqual(dark_mesh["afterOpacity"], 0.08)
+        self.assertIn("data:image/svg+xml", dark_mesh["afterImage"])
+        mean_mesh, channels = bg_mean()
+        self.assertLessEqual(mean_mesh, 30.0, (mean_mesh, channels))
+
+        # 浅色冰川浅雾：保留 #eaf2fc 亮白冰面，棱线和高角度折光带拉出五色棱镜彩虹
+        set_theme("light", "mist")
+        light_mist = ambient()
+        self.assertEqual(light_mist["color"], "rgb(234, 242, 252)")
+        self.assertIn("conic-gradient", light_mist["image"])
+        self.assertGreaterEqual(light_mist["image"].count("conic-gradient"), 4)
+        light_norm = light_mist["image"].replace(" ", "")
+        for rgb in ("56,232,255", "90,167,255", "180,140,255", "255,126,200", "255,216,117"):
+            self.assertIn(rgb, light_norm, light_mist["image"][:600])
+        self.assertIn("conic-gradient", light_mist["thumb"])
+        mean_light, channels = bg_mean()
+        self.assertGreater(mean_light, 210.0, (mean_light, channels))
+
+        # 空态内容槽：外托 24px + 内槽 18px 同心，3px 透明边双层 background-clip 凸唇，四边多层 inset + 外凸投影
+        well_selectors = [".vie-screen", ".vie-transcript > .vie-empty-state", ".vie-subtitles-box",
+                          ".vie-log-box", ".vie-markdown-pre", ".vie-frame-note"]
+        def wells():
+            return p.evaluate("""sels => sels.map(s => {
+              const e = document.querySelector(s), c = getComputedStyle(e);
+              return {sel: s, border: c.borderTopWidth, borderColor: c.borderTopColor, radius: c.borderTopLeftRadius,
+                corner: c.cornerShape, shadow: c.boxShadow, bg: c.backgroundImage, backdrop: c.backdropFilter,
+                clip: c.clipPath, filter: c.filter, before: getComputedStyle(e, '::before').content,
+                position: c.position, overflowY: c.overflowY, display: c.display};
+            })""", well_selectors)
+        supports_curves = p.evaluate("CSS.supports('corner-shape: superellipse(2)')")
+        inner = wells()
+        for w in inner:
+            self.assertIn(w["border"], ("3px", "4px"), w)
+            self.assertIn(w["borderColor"], ("rgba(0, 0, 0, 0)", "transparent"), w)
+            self.assertEqual(w["radius"], "18px", w)
+            self.assertEqual(w["backdrop"], "none", w)
+            self.assertEqual(w["clip"], "none", w)
+            self.assertEqual(w["filter"], "none", w)
+            layers = box_shadow_layers(w["shadow"])
+            self.assertGreaterEqual(sum("inset" in layer for layer in layers), 4, (w["sel"], w["shadow"]))
+            self.assertTrue(any("inset" not in layer for layer in layers), (w["sel"], w["shadow"]))
+            if supports_curves:
+                self.assertEqual(w["corner"], "superellipse(2)", w)
+        by_sel = {w["sel"]: w for w in inner}
+        for sel in (".vie-screen", ".vie-transcript > .vie-empty-state"):
+            self.assertIn("radial-gradient", by_sel[sel]["bg"], (sel, by_sel[sel]))
+        for sel in (".vie-subtitles-box", ".vie-log-box", ".vie-markdown-pre", ".vie-frame-note"):
+            self.assertNotIn("radial-gradient", by_sel[sel]["bg"], (sel, by_sel[sel]))
+        self.assertEqual(by_sel[".vie-subtitles-box"]["before"], "none")
+        self.assertEqual(by_sel[".vie-subtitles-box"]["overflowY"], "auto")
+        panel_shell = p.evaluate("""() => { const e = document.querySelector('.vie-results-panel'), c = getComputedStyle(e);
+          return {radius: c.borderTopLeftRadius, corner: c.cornerShape, bg: c.backdropFilter}; }""")
+        self.assertEqual(panel_shell["radius"], "24px")
+        if supports_curves:
+            self.assertEqual(panel_shell["corner"], "superellipse(2)")
+
+        # Pro 1px 玻璃彩虹折射边：设置弹窗、队列弹窗、顶栏/输入/进度壳全覆盖，强度跟随 --vie-glow-strength 且弱于主辉光
+        p.locator("#openSettingsBtn").click()
+        p.locator("[data-settings-tab=appearance]").click()
+        p.wait_for_timeout(280)
+        prism_sels = [".vie-settings-dialog", "#library", ".vie-topbar.vie-surface", ".vie-hero-bar.vie-surface", ".vie-progress-strip.vie-surface"]
+        pro = self._alpha7_prism_metrics(p, prism_sels)
+        for sel, info in pro.items():
+            self.assertIsNotNone(info, sel)
+            self.assertEqual(info["content"], '""', (sel, info))
+            self.assertIn("conic-gradient", info["image"], (sel, info))
+            self.assertIn("exclude", info["mask"], (sel, info))
+            self.assertIn("exclude", info["webkit"], (sel, info))
+            self.assertEqual(info["padding"], "1px", (sel, info))
+            self.assertGreater(float(info["opacity"]), 0.0, (sel, info))
+        hi = float(pro[".vie-topbar.vie-surface"]["opacity"])
+        self.assertLessEqual(hi, 0.6 * 0.32 + 0.002, pro[".vie-topbar.vie-surface"])
+        panel = p.locator("[data-settings-pane=appearance]")
+        for _ in range(5):
+            panel.locator('[data-param="glowStrength"] [data-dir="-1"]').click()
+        p.wait_for_timeout(40)
+        low = float(self._alpha7_prism_metrics(p, [".vie-topbar.vie-surface"])[".vie-topbar.vie-surface"]["opacity"])
+        self.assertGreater(low, 0.0)
+        self.assertLess(low, hi * 0.4, (low, hi))
+        for _ in range(5):
+            panel.locator('[data-param="glowStrength"] [data-dir="1"]').click()
+        panel.locator('[data-glow="blue"]').click()
+        p.wait_for_timeout(40)
+
+        # native 原生模式 1px 彩虹边严格归零
+        panel.locator('[data-texture="native"]').click()
+        p.wait_for_timeout(60)
+        native = self._alpha7_prism_metrics(p, prism_sels)
+        for sel, info in native.items():
+            self.assertIsNotNone(info, sel)
+            self.assertTrue(info["content"] == "none" or info["image"] == "none" or float(info["opacity"]) == 0.0, (sel, info))
+        panel.locator('[data-texture="proglow"]').click()
+        p.wait_for_timeout(60)
+        p.keyboard.press("Escape")
+        p.wait_for_timeout(80)
+
+        # 队列弹窗实际打开时同样带 1px 彩虹折射边
+        p.locator("#openLibrary").click()
+        p.wait_for_timeout(260)
+        lib = self._alpha7_prism_metrics(p, ["#library"])["#library"]
+        self.assertEqual(lib["content"], '""')
+        self.assertIn("conic-gradient", lib["image"])
+        self.assertIn("exclude", lib["mask"])
+        p.locator("#libClose").click()
+        p.wait_for_timeout(100)
+
+        # 有内容后的滚动字幕槽：柔光关闭/极轻、凸唇与四边下沉阴影不随滚动丢失、零模糊零彩虹；连续翻帧不阻塞
+        self.run_job(p)
+        p.wait_for_timeout(320)
+        subs = p.evaluate("""() => {
+          const e = document.querySelector('.vie-subtitles-box');
+          const read = () => { const c = getComputedStyle(e); return {border: c.borderTopWidth, shadow: c.boxShadow,
+            bg: c.backgroundImage, backdrop: c.backdropFilter, before: getComputedStyle(e, '::before').content}; };
+          const before = read();
+          e.scrollTop = 180;
+          const after = read();
+          return {hidden: e.hidden, scrollTop: e.scrollTop, scrollHeight: e.scrollHeight, clientHeight: e.clientHeight,
+            before, after, screenRadial: getComputedStyle(document.querySelector('.vie-screen')).backgroundImage.includes('radial-gradient'),
+            tubePseudo: getComputedStyle(e, '::before').position};
+        }""")
+        self.assertFalse(subs["hidden"])
+        self.assertGreater(subs["scrollTop"], 0, subs)
+        self.assertGreater(subs["scrollHeight"], subs["clientHeight"], subs)
+        self.assertNotIn("radial-gradient", subs["before"]["bg"])
+        self.assertEqual(subs["before"]["before"], "none")
+        self.assertEqual(subs["before"]["backdrop"], "none")
+        self.assertEqual(subs["before"]["border"], "3px")
+        self.assertEqual(subs["after"]["border"], subs["before"]["border"])
+        self.assertEqual(subs["after"]["shadow"], subs["before"]["shadow"])
+        self.assertEqual(subs["after"]["bg"], subs["before"]["bg"])
+        self.assertFalse(subs["screenRadial"], subs)
+        pos0 = p.inner_text("#framePosition")
+        for _ in range(4):
+            p.locator("#nextFrame").click()
+        self.assertNotEqual(p.inner_text("#framePosition"), pos0)
+        self.assertFalse(self.errors, self.errors)
+
+    def test_alpha7_motion_indicators_reduced_motion(self):
+        p = self.start(1440, 900)
+        css = (WEB / "app.css").read_text(encoding="utf-8")
+        css_norm = re.sub(r"\s+", "", css)
+        for token in ("@property--vie-prism-angle", "@starting-style", "@keyframesvie-prism-sweep",
+                      "@keyframesvie-prism-breathe", "@keyframesvie-primary-sheen", "@keyframesvie-copy-pop",
+                      "@keyframesvie-step-pop", "@keyframesvie-pane-fade", "@keyframesvie-status-breathe",
+                      "@media(prefers-reduced-motion:reduce)"):
+            self.assertIn(token, css_norm)
+        self.assertIsNone(re.search(r"transition(?:-property)?\s*:[^;{}]*backdrop-filter", css))
+        self.assertIn("vie-prism-sweep", (WEB / "app.js").read_text(encoding="utf-8"))
+        self.assertIn("vie-seg-indicator", (WEB / "app.js").read_text(encoding="utf-8"))
+
+        def check_rows(rows, tag):
+            self.assertTrue(rows, tag)
+            for row in rows:
+                self.assertLessEqual(abs(row["dx"]), 1.02, (tag, row))
+                self.assertLessEqual(abs(row["dy"]), 1.02, (tag, row))
+                self.assertLessEqual(abs(row["dw"]), 1.02, (tag, row))
+                self.assertLessEqual(abs(row["dh"]), 1.02, (tag, row))
+                self.assertEqual(row["opacity"], 1.0, (tag, row))
+
+        def assert_aligned(tag):
+            check_rows(self._alpha7_seg_align(p), tag)
+
+        self.assertEqual(p.evaluate("getComputedStyle(document.documentElement).getPropertyValue('--vie-prism-angle').trim()"), "118deg")
+        p.wait_for_timeout(120)
+        assert_aligned("initial")
+
+        # 自由静止：非悬停/非切换时 Pro 棱镜边零常驻动画；悬停与主按钮触发单次扫光
+        self.assertEqual(p.locator(".vie-topbar").evaluate("el=>getComputedStyle(el,'::before').animationName"), "none")
+        self.assertEqual(p.locator("#runBtn").evaluate("el=>getComputedStyle(el,'::before').animationName"), "none")
+        p.locator(".vie-topbar").hover(position={"x": 6, "y": 6})
+        self.assertEqual(p.locator(".vie-topbar").evaluate("el=>getComputedStyle(el,'::before').animationName"), "vie-prism-sweep")
+        p.mouse.move(0, 0)
+        p.wait_for_timeout(330)
+        self.assertEqual(p.locator(".vie-topbar").evaluate("el=>getComputedStyle(el,'::before').animationName"), "none")
+        p.locator("#runBtn").hover()
+        self.assertEqual(p.locator("#runBtn").evaluate("el=>getComputedStyle(el,'::before').animationName"), "vie-primary-sheen")
+        p.mouse.move(0, 0)
+
+        # (a) @starting-style 设置中心微弹入场（scale .96 + opacity 0 -> 1）
+        entry = p.evaluate("""() => { document.getElementById('openSettingsBtn').click();
+          const m = document.getElementById('settingsModal'), d = document.querySelector('.vie-settings-dialog');
+          return {m: m.getAnimations().map(a => a.transitionProperty), d: d.getAnimations().map(a => a.transitionProperty),
+            scale: getComputedStyle(d).scale}; }""")
+        self.assertIn("opacity", entry["m"], entry)
+        self.assertIn("opacity", entry["d"], entry)
+        self.assertIn("scale", entry["d"], entry)
+        self.assertLess(float(entry["scale"]), 1.0, entry)
+        p.wait_for_timeout(340)
+        self.assertEqual(p.locator(".vie-settings-dialog").evaluate("el=>getComputedStyle(el).scale"), "1")
+        p.locator("[data-settings-tab=appearance]").click()
+        pane = p.locator('[data-settings-pane="appearance"]')
+        self.assertEqual(pane.evaluate("el=>getComputedStyle(el).animationName"), "vie-pane-fade")
+        self.assertEqual(pane.evaluate("el=>getComputedStyle(el).animationDuration"), "0.14s")
+        panel = p.locator("[data-settings-pane=appearance]")
+
+        # (b) 主题色切换触发单次 @property 棱镜柔扫 + 背景 ghost 交叉淡出；360ms 后归零清理
+        sweep = p.evaluate("""() => { document.querySelector('[data-settings-pane=appearance] [data-glow=green]').click();
+          return {root: document.documentElement.classList.contains('vie-prism-sweep'),
+            top: getComputedStyle(document.querySelector('.vie-topbar'), '::before').animationName,
+            dialog: getComputedStyle(document.querySelector('.vie-settings-dialog'), '::before').animationName,
+            ghost: !!document.querySelector('.vie-ambient-ghost')}; }""")
+        self.assertTrue(sweep["root"], sweep)
+        self.assertEqual(sweep["top"], "vie-prism-sweep")
+        self.assertEqual(sweep["dialog"], "vie-prism-sweep")
+        self.assertTrue(sweep["ghost"], sweep)
+        p.wait_for_timeout(380)
+        idle = p.evaluate("""() => ({root: document.documentElement.classList.contains('vie-prism-sweep'),
+          top: getComputedStyle(document.querySelector('.vie-topbar'), '::before').animationName,
+          ghost: !!document.querySelector('.vie-ambient-ghost')})""")
+        self.assertFalse(idle["root"], idle)
+        self.assertEqual(idle["top"], "none")
+        self.assertFalse(idle["ghost"], idle)
+
+        # 棱镜边不抢主辉光，且随光效强度实时联动
+        hi = float(self._alpha7_prism_metrics(p, [".vie-topbar.vie-surface"])[".vie-topbar.vie-surface"]["opacity"])
+        for _ in range(5):
+            panel.locator('[data-param="glowStrength"] [data-dir="-1"]').click()
+        p.wait_for_timeout(40)
+        self.assertEqual(p.locator("#valGlowStrength").inner_text(), "10")
+        self.assertTrue(p.locator("#valGlowStrength").evaluate("el=>el.classList.contains('is-stepped')"))
+        self.assertEqual(p.locator("#valGlowStrength").evaluate("el=>getComputedStyle(el).animationName"), "vie-step-pop")
+        lo = float(self._alpha7_prism_metrics(p, [".vie-topbar.vie-surface"])[".vie-topbar.vie-surface"]["opacity"])
+        self.assertGreater(lo, 0.0)
+        self.assertLess(lo, hi * 0.4, (lo, hi))
+        for _ in range(5):
+            panel.locator('[data-param="glowStrength"] [data-dir="1"]').click()
+        panel.locator('[data-glow="blue"]').click()
+        p.wait_for_timeout(320)
+        self.assertIn("@media (prefers-reduced-motion:reduce)", css)
+
+        # (c) 分段指示器：宽屏、设置弹窗与连续快速点击均对齐；颜色/标签切换不打断
+        assert_aligned("settings after changes")
+        rapid = p.evaluate("""() => { const pane = document.querySelector('[data-settings-pane=appearance]');
+          for (const name of ['mist', 'grid', 'mesh', 'mist', 'plain', 'grid']) pane.querySelector('[data-bg-choice="' + name + '"]').click();
+          return {active: pane.querySelector('[data-bg-choice="grid"]').classList.contains('is-active'),
+            attr: document.documentElement.dataset.bgStyle, pressed: pane.querySelector('[data-bg-choice="grid"]').getAttribute('aria-pressed')}; }""")
+        self.assertEqual(rapid, {"active": True, "attr": "grid", "pressed": "true"})
+        p.wait_for_timeout(340)
+        assert_aligned("rapid background switches")
+        panel.locator('[data-bg-choice="mist"]').click()
+        p.wait_for_timeout(340)
+        assert_aligned("mist indicator")
+
+        # 设置弹窗、队列、快捷浮层、下拉与问号气泡均具备 @starting-style 微弹入场
+        p.keyboard.press("Escape")
+        p.wait_for_timeout(140)
+        pop_anim = p.evaluate("""() => { document.getElementById('pillQuality').click();
+          return document.getElementById('quickPopover').getAnimations().map(a => a.transitionProperty); }""")
+        self.assertIn("opacity", pop_anim, pop_anim)
+        self.assertIn("scale", pop_anim, pop_anim)
+        p.wait_for_timeout(260)
+        p.keyboard.press("Escape")
+        p.wait_for_timeout(80)
+        lib_anim = p.evaluate("""() => { document.getElementById('openLibrary').click(); const l = document.getElementById('library');
+          return {anims: l.getAnimations().map(a => a.transitionProperty), mask: getComputedStyle(l, '::before').maskComposite,
+            bg: getComputedStyle(l, '::before').backgroundImage}; }""")
+        self.assertIn("opacity", lib_anim["anims"], lib_anim)
+        self.assertIn("scale", lib_anim["anims"], lib_anim)
+        self.assertIn("exclude", lib_anim["mask"])
+        self.assertIn("conic-gradient", lib_anim["bg"])
+        p.wait_for_timeout(280)
+        p.locator("#libClose").click()
+        p.wait_for_timeout(90)
+        dd_anim = p.evaluate("""() => { document.querySelector('.vie-dd-btn').click();
+          return document.querySelector('.vie-dd-menu').getAnimations().map(a => a.transitionProperty); }""")
+        self.assertIn("opacity", dd_anim, dd_anim)
+        self.assertIn("scale", dd_anim, dd_anim)
+        p.wait_for_timeout(250)
+        p.keyboard.press("Escape")
+        p.wait_for_timeout(70)
+        tip_anim = p.evaluate("""() => { document.querySelector('.vie-help-btn').dispatchEvent(new Event('focus'));
+          return document.getElementById('vieTooltip').getAnimations().map(a => a.transitionProperty); }""")
+        self.assertIn("opacity", tip_anim, tip_anim)
+        self.assertIn("scale", tip_anim, tip_anim)
+        p.wait_for_timeout(240)
+        p.keyboard.press("Escape")
+        p.wait_for_timeout(70)
+
+        # 运行态：进度壳棱镜缓呼吸 + 顶部绿点呼吸；任务结束即停
+        p.locator("#runBtn").click()
+        p.wait_for_function("document.querySelector('#progressPct').textContent==='43%'")
+        running = p.evaluate("""() => ({prism: getComputedStyle(document.querySelector('.vie-progress-strip'), '::before').animationName,
+          dot: getComputedStyle(document.querySelector('#healthPill .vie-status-dot')).animationName})""")
+        self.assertEqual(running["prism"], "vie-prism-breathe", running)
+        self.assertEqual(running["dot"], "vie-status-breathe", running)
+        p.wait_for_function("document.querySelector('#progressPct').textContent==='100%'")
+        p.wait_for_timeout(90)
+        stopped = p.evaluate("""() => ({prism: getComputedStyle(document.querySelector('.vie-progress-strip'), '::before').animationName,
+          dot: getComputedStyle(document.querySelector('#healthPill .vie-status-dot')).animationName,
+          hidden: document.getElementById('stopBtn').hidden})""")
+        self.assertEqual(stopped, {"prism": "none", "dot": "none", "hidden": True})
+
+        # (d) 复制成功轻回弹 + 结果分栏微淡入；连续翻页不阻塞
+        p.locator("#copySubBtn").click()
+        p.wait_for_timeout(30)
+        copied = p.locator("#copySubBtn").evaluate("el => ({cls: el.classList.contains('is-copied'), anim: getComputedStyle(el, '::before').animationName})")
+        self.assertTrue(copied["cls"], copied)
+        self.assertEqual(copied["anim"], "vie-copy-pop")
+        p.locator('[data-tab="comments"]').click()
+        tab_anim = p.locator("#tabComments").evaluate("el => ({name: getComputedStyle(el).animationName, dur: getComputedStyle(el).animationDuration, vis: !!el.getClientRects().length})")
+        self.assertEqual(tab_anim, {"name": "vie-pane-fade", "dur": "0.14s", "vis": True})
+        quick_tabs = p.evaluate("""() => { const btns = [...document.querySelectorAll('.vie-results-head [data-tab]')];
+          for (const k of ['comments', 'markdown', 'comments', 'frames']) btns.find(b => b.dataset.tab === k).click();
+          return {active: document.querySelector('.vie-results-head [data-tab].is-active').dataset.tab, hidden: document.querySelector('#tabFrames').hidden}; }""")
+        self.assertEqual(quick_tabs, {"active": "frames", "hidden": False})
+        p.wait_for_timeout(320)
+        assert_aligned("rapid result tabs")
+
+        # 全量 prefers-reduced-motion: reduce 降级
+        p.emulate_media(reduced_motion="reduce")
+        p.wait_for_timeout(50)
+        rm = p.evaluate("""() => { const c = s => getComputedStyle(document.querySelector(s));
+          return {ambient: c('.vie-ambient').transitionDuration, indicator: c('.vie-seg-indicator').transitionDuration,
+            dialog: c('.vie-settings-dialog').transitionDuration, pane: c('#tabFrames').animationName}; }""")
+        for key in ("ambient", "indicator", "dialog"):
+            self.assertTrue(all(part.strip() == "0s" for part in rm[key].split(",")), (key, rm))
+        p.locator("#openSettingsBtn").click()
+        p.wait_for_timeout(20)
+        self.assertTrue(all(part.strip() == "0s" for part in p.locator(".vie-settings-dialog").evaluate("el => getComputedStyle(el).transitionDuration").split(",")))
+        p.locator("[data-settings-tab=appearance]").click()
+        self.assertEqual(p.locator('[data-settings-pane="appearance"]').evaluate("el => getComputedStyle(el).animationName"), "none")
+        no_sweep = p.evaluate("""() => { document.querySelector('[data-settings-pane=appearance] [data-glow=red]').click();
+          return {top: getComputedStyle(document.querySelector('.vie-topbar'), '::before').animationName,
+            ghost: !!document.querySelector('.vie-ambient-ghost'), cls: document.documentElement.classList.contains('vie-prism-sweep')}; }""")
+        self.assertEqual(no_sweep, {"top": "none", "ghost": False, "cls": False})
+        p.keyboard.press("Escape")
+        p.wait_for_timeout(60)
+        p.locator("#runBtn").hover()
+        self.assertEqual(p.locator("#runBtn").evaluate("el=>getComputedStyle(el,'::before').animationName"), "none")
+        p.mouse.move(0, 0)
+        p.locator("#runBtn").click()
+        p.wait_for_function("document.querySelector('#progressPct').textContent==='43%'")
+        rm_run = p.evaluate("""() => ({prism: getComputedStyle(document.querySelector('.vie-progress-strip'), '::before').animationName,
+          dot: getComputedStyle(document.querySelector('#healthPill .vie-status-dot')).animationName})""")
+        self.assertEqual(rm_run, {"prism": "none", "dot": "none"})
+        p.wait_for_function("document.querySelector('#progressPct').textContent==='100%'")
+        p.wait_for_timeout(80)
+        self.assertFalse(self.errors, self.errors)
+
+        # 390px 窄屏：主界面、外观弹窗与切换后指示器同样对齐且零横向溢出
+        pm = self.start(390, 844)
+        pm.wait_for_timeout(160)
+        check_rows(self._alpha7_seg_align(pm), "mobile main")
+        pm.locator("#themeToggle").tap()
+        pm.locator("#themeControls [data-scheme=light]").tap()
+        pm.locator("#themeToggle").tap()
+        pm.locator("#openSettingsBtn").click()
+        pm.locator("[data-settings-tab=appearance]").click()
+        pm.wait_for_timeout(300)
+        check_rows(self._alpha7_seg_align(pm), "mobile settings")
+        pm.locator("[data-settings-pane=appearance] [data-bg-choice=mist]").tap()
+        pm.wait_for_timeout(330)
+        check_rows(self._alpha7_seg_align(pm), "mobile mist switch")
+        self.assertEqual(pm.evaluate("Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth)"), 0)
         self.assertFalse(self.errors, self.errors)
 
     def test_vision(self):

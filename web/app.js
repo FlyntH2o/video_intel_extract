@@ -111,6 +111,19 @@
 
   const $ = (id) => document.getElementById(id);
 
+  const enterTimers = new WeakMap();
+  function markEntering(el) {
+    if (!el) return;
+    el.classList.add('is-entering');
+    clearTimeout(enterTimers.get(el));
+    enterTimers.set(el, setTimeout(() => el.classList.remove('is-entering'), 260));
+  }
+  function clearEntering(el) {
+    if (!el) return;
+    clearTimeout(enterTimers.get(el));
+    el.classList.remove('is-entering');
+  }
+
   function setError(msg) {
     const el = $('errorBanner');
     if (!msg) {
@@ -358,6 +371,7 @@
   function closeQuickPopover() {
     const pop = $('quickPopover');
     if (!pop) return;
+    clearEntering(pop);
     pop.hidden = true;
     pop.replaceChildren();
     $('pillQuality')?.setAttribute('aria-expanded', 'false');
@@ -425,6 +439,7 @@
     const rect = anchor.getBoundingClientRect();
     pop.style.left = `${Math.max(10, Math.min(window.innerWidth - 196, Math.round(rect.left)))}px`;
     pop.style.top = `${Math.round(rect.bottom + 6)}px`;
+    markEntering(pop);
     pop.hidden = false;
     anchor.setAttribute('aria-expanded', 'true');
   }
@@ -471,6 +486,7 @@
     const modal = $('settingsModal');
     if (!modal || modal.hidden) return;
     modal.hidden = true;
+    clearEntering($('vieTooltip'));
     $('vieTooltip').hidden = true;
     document.querySelector('.vie-app').inert = false;
     settingsTrigger?.focus({preventScroll:true});
@@ -736,6 +752,7 @@
       const rect = anchor.getBoundingClientRect();
       tip.style.left = '0px';
       tip.style.top = '0px';
+      if (tip.hidden) markEntering(tip);
       tip.hidden = false;
       const tw = tip.offsetWidth;
       const th = tip.offsetHeight;
@@ -759,6 +776,7 @@
 
     const hideTip = () => {
       activeTarget = null;
+      clearEntering(tip);
       tip.hidden = true;
     };
 
@@ -812,13 +830,113 @@
     });
   }
 
+  let prismSweepTimer;
+  let ambientGhostTimer;
+  function triggerPrismSweep() {
+    if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    const root = document.documentElement;
+    root.classList.remove('vie-prism-sweep');
+    void root.offsetWidth;
+    root.classList.add('vie-prism-sweep');
+    clearTimeout(prismSweepTimer);
+    prismSweepTimer = setTimeout(() => root.classList.remove('vie-prism-sweep'), 320);
+  }
+
+  function crossfadeAmbient(change) {
+    const ambient = document.querySelector('.vie-ambient');
+    const reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (!ambient || reduced) { change(); return; }
+    const base = getComputedStyle(ambient);
+    const streak = getComputedStyle(ambient, '::before');
+    let ghost = null;
+    if (parseFloat(base.opacity) > 0.01 && (base.backgroundImage !== 'none' || base.backgroundColor !== 'rgba(0, 0, 0, 0)')) {
+      document.querySelectorAll('.vie-ambient-ghost').forEach((node) => node.remove());
+      ghost = document.createElement('div');
+      ghost.className = 'vie-ambient-ghost';
+      ghost.setAttribute('aria-hidden', 'true');
+      ghost.style.backgroundColor = base.backgroundColor;
+      ghost.style.backgroundImage = base.backgroundImage;
+      ghost.style.opacity = base.opacity;
+      if (streak.display !== 'none' && streak.backgroundImage !== 'none') {
+        const layer = document.createElement('span');
+        layer.style.mixBlendMode = streak.mixBlendMode;
+        layer.style.opacity = streak.opacity;
+        layer.style.backgroundImage = streak.backgroundImage;
+        ghost.append(layer);
+      }
+      ambient.after(ghost);
+    }
+    change();
+    if (ghost) {
+      requestAnimationFrame(() => ghost.classList.add('is-leaving'));
+      clearTimeout(ambientGhostTimer);
+      ambientGhostTimer = setTimeout(() => ghost.remove(), 300);
+    }
+  }
+
+  function initSegmentedIndicators() {
+    const segs = [...document.querySelectorAll('.vie-seg-ctrl')];
+    const sync = (seg) => {
+      const ind = seg.querySelector(':scope > .vie-seg-indicator');
+      const active = seg.querySelector(':scope > button.is-active');
+      if (!ind) return;
+      if (!active || !active.getClientRects().length) {
+        ind.style.opacity = '0';
+        return;
+      }
+      ind.style.removeProperty('opacity');
+      ind.style.width = active.offsetWidth + 'px';
+      ind.style.height = active.offsetHeight + 'px';
+      ind.style.translate = active.offsetLeft + 'px ' + active.offsetTop + 'px';
+    };
+    const all = () => segs.forEach(sync);
+    segs.forEach((seg) => {
+      if (seg.querySelector(':scope > .vie-seg-indicator')) return;
+      const ind = document.createElement('span');
+      ind.className = 'vie-seg-indicator';
+      ind.setAttribute('aria-hidden', 'true');
+      ind.style.transition = 'none';
+      seg.prepend(ind);
+      seg.classList.add('has-seg-indicator');
+      sync(seg);
+    });
+    if ('ResizeObserver' in window) {
+      const ro = new ResizeObserver((entries) => entries.forEach((entry) => sync(entry.target)));
+      segs.forEach((seg) => ro.observe(seg));
+    }
+    const mo = new MutationObserver(all);
+    segs.forEach((seg) => mo.observe(seg, {
+      subtree: true, childList: true, attributes: true, attributeFilter: ['class', 'aria-selected', 'aria-pressed', 'hidden'],
+    }));
+    window.addEventListener('resize', all, { passive: true });
+    requestAnimationFrame(() => {
+      all();
+      requestAnimationFrame(() => {
+        segs.forEach((seg) => {
+          const ind = seg.querySelector(':scope > .vie-seg-indicator');
+          if (ind) ind.style.removeProperty('transition');
+          seg.classList.add('is-indicator-ready');
+        });
+      });
+    });
+  }
+
   function bindThemeControls() {
     const root = document.documentElement;
     syncAppearanceControls();
+    const ambientAttrs = new Set(['data-page-scheme', 'data-capsule-theme', 'data-bg-style', 'data-glow-color']);
     for (const [choice, attr] of APPEARANCE_FIELDS) {
       document.querySelectorAll('[' + choice + ']').forEach((btn) => {
         btn.addEventListener('click', () => {
-          root.setAttribute(attr, btn.getAttribute(choice));
+          const next = btn.getAttribute(choice);
+          if (root.getAttribute(attr) !== next) {
+            if (ambientAttrs.has(attr)) {
+              crossfadeAmbient(() => root.setAttribute(attr, next));
+              triggerPrismSweep();
+            } else {
+              root.setAttribute(attr, next);
+            }
+          }
           syncAppearanceControls();
           if (root.dataset.statusMotion === 'instant') finishStatus();
           savePreferences();
@@ -1153,6 +1271,14 @@
         if (state.params[key] === value) return false;
         state.params[key] = value;
         renderParams();
+        const outEl = $(spec.el);
+        if (outEl) {
+          outEl.classList.remove('is-stepped');
+          void outEl.offsetWidth;
+          outEl.classList.add('is-stepped');
+          clearTimeout(outEl._stepBounceTimer);
+          outEl._stepBounceTimer = setTimeout(() => outEl.classList.remove('is-stepped'), 260);
+        }
         if (['fps', 'diff', 'blur', 'batchSize'].includes(key)) renderPresetUI(detectPreset());
         savePreferences();
         return true;
@@ -3535,7 +3661,7 @@
     const library = $('library');
     $('openLibrary').onclick = () => showLibrary('queue');
     $('libClose').onclick = () => library.close();
-    library.onclose = () => {panel='';};
+    library.onclose = () => { panel=''; clearEntering(library); };
     library.addEventListener('click', (e) => {
       if (e.target !== library) return;
       const r = library.getBoundingClientRect();
@@ -3596,6 +3722,7 @@
     if (!openDropdown) return;
     const { btn, menu } = openDropdown;
     openDropdown = null;
+    clearEntering(menu);
     menu.classList.remove('is-open');
     try { if (menu.matches(':popover-open')) menu.hidePopover(); } catch (_) { /* 无 popover 支持时忽略 */ }
     btn.setAttribute('aria-expanded', 'false');
@@ -3692,6 +3819,7 @@
     function open() {
       if (openDropdown && openDropdown.menu !== menu) closeOpenDropdown();
       render();
+      markEntering(menu);
       menu.classList.add('is-open');
       try { if (menu.hasAttribute('popover')) menu.showPopover(); } catch (_) { /* 已打开 */ }
       position();
@@ -3893,6 +4021,7 @@
 
   function init() {
     enhanceDropdowns();
+    initSegmentedIndicators();
     restoreSavedCookiePath();
     loadPreferences();
     renderParams();
