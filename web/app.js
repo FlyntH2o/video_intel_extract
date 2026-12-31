@@ -973,6 +973,7 @@
         });
         $('inputPaneUrl').hidden = mode !== 'url';
         $('inputPaneLocal').hidden = mode !== 'local';
+        if (mode === 'url') requestAnimationFrame(updateUrlTools);
         setError('');
       });
     });
@@ -2354,7 +2355,7 @@
   async function startExtract() {
     setError('');
     const raw = $('videoUrlInput').value.trim();
-    const links = videoLines(raw);
+    const links = extractVideoLinks(raw);
     const videoUrlVal = links[0] || raw;
     const videoPathVal = $('videoPathInput').value.trim();
 
@@ -2788,14 +2789,21 @@
       modelIn.addEventListener('input', () => { n.model = modelIn.value; });
 
       const enLabel = document.createElement('label');
-      enLabel.className = 'vie-row-label vie-click-label';
+      enLabel.className = 'vie-row-label vie-click-label vie-switch-row';
+      const enTxt = document.createElement('span');
+      enTxt.textContent = '启用';
+      const enSwitch = document.createElement('span');
+      enSwitch.className = 'vie-switch';
       const enChk = document.createElement('input');
       enChk.type = 'checkbox';
       enChk.checked = Boolean(n.enabled);
+      enChk.setAttribute('aria-label', '启用节点');
       enChk.addEventListener('change', () => { n.enabled = enChk.checked; });
-      const enTxt = document.createElement('span');
-      enTxt.textContent = '启用';
-      enLabel.append(enChk, enTxt);
+      const enTrack = document.createElement('span');
+      enTrack.className = 'vie-switch-track';
+      enTrack.setAttribute('aria-hidden', 'true');
+      enSwitch.append(enChk, enTrack);
+      enLabel.append(enTxt, enSwitch);
       nameIn.setAttribute('aria-label','节点名称');
       urlIn.setAttribute('aria-label','节点地址');
       modelIn.setAttribute('aria-label','模型名');
@@ -3222,6 +3230,7 @@
 
   function bindSharing() {
     const input = $('videoUrlInput');
+    const pane = $('inputPaneUrl');
     const params = new URLSearchParams(location.search);
     const shared = ['url','text','title'].map(k => sharedVideo(params.get(k))).find(Boolean);
     if (shared) {
@@ -3229,17 +3238,59 @@
       input.value = shared;
       history.replaceState(null, '', location.pathname);
     }
+    const appendLinks = (links, replace = false) => {
+      if (!links.length) return false;
+      const merged = replace ? links : [...new Set([...extractVideoLinks(input.value), ...links])];
+      input.value = merged.join('\n');
+      updateUrlTools();
+      return true;
+    };
+    let replaceOnPaste = false;
+    $('pasteVideo').addEventListener('pointerdown', () => {
+      replaceOnPaste = input.value.length > 0 && input.selectionStart === 0 && input.selectionEnd === input.value.length;
+    });
     $('pasteVideo').onclick = async () => {
       try {
-        const video = videoLines(await navigator.clipboard.readText()).join('\n');
-        if (!video) { setError('剪贴板中未识别到视频链接或 BV 号'); return; }
-        input.value = video;
+        const links = extractVideoLinks(await navigator.clipboard.readText());
+        if (!links.length) { setError('剪贴板中未识别到视频链接或 BV 号'); return; }
+        const allSelected = replaceOnPaste || (input.value.length > 0 && input.selectionStart === 0 && input.selectionEnd === input.value.length);
+        replaceOnPaste = false;
+        appendLinks(links, allSelected);
         setError('');
       } catch {
+        replaceOnPaste = false;
         input.focus();
         setError('请在输入框内手动粘贴');
       }
     };
+    $('copyVideo').onclick = async () => {
+      try { await navigator.clipboard.writeText(input.value); setError(''); }
+      catch { setError('复制失败，请手动复制输入框内容'); }
+    };
+    $('clearVideo').onclick = () => {
+      input.value = '';
+      updateUrlTools();
+      setError('');
+      input.focus();
+    };
+    input.addEventListener('input', updateUrlTools);
+    window.addEventListener('resize', () => { if (!pane.hidden) syncUrlInputHeight(); }, { passive: true });
+    pane.addEventListener('click', async (event) => {
+      if (event.target.closest?.('button') || input.value.trim()) return;
+      if (!navigator.permissions?.query || !navigator.clipboard?.readText) return;
+      try {
+        const permission = await navigator.permissions.query({ name: 'clipboard-read' });
+        if (permission.state !== 'granted') return;
+        const text = await navigator.clipboard.readText();
+        if (input.value.trim()) return;
+        const links = extractVideoLinks(text);
+        if (!links.length) return;
+        input.value = links.join('\n');
+        updateUrlTools();
+        setError('');
+      } catch {}
+    });
+    updateUrlTools();
   }
 
   // 触屏滚动或取消时及时释放按压态，避免移动端悬停粘住。
@@ -3409,11 +3460,62 @@
     }
   }
 
-  function videoLines(raw) {
-    return [...new Set(raw.split(/\r?\n/).flatMap(line => {
-      const links = line.split(/\s+/).map(s => sharedVideo(s) || (/^https?:\/\/\S+$/i.test(s) ? s : '')).filter(Boolean);
-      return links.length ? links : [sharedVideo(line)].filter(Boolean);
-    }))];
+  function syncUrlInputHeight() {
+    const input = $('videoUrlInput');
+    if (!input) return;
+    if (window.CSS?.supports?.('field-sizing', 'content')) {
+      input.style.removeProperty('height');
+      return;
+    }
+    input.style.height = 'auto';
+    input.style.height = Math.max(24, Math.min(112, input.scrollHeight)) + 'px';
+  }
+
+  function updateUrlTools() {
+    const input = $('videoUrlInput');
+    const pane = $('inputPaneUrl');
+    if (!input || !pane) return;
+    const hasValue = input.value.trim().length > 0;
+    const count = extractVideoLinks(input.value).length;
+    const badge = $('urlCount');
+    if (badge) { badge.textContent = `${count} 条链接`; badge.hidden = !hasValue; }
+    if ($('copyVideo')) $('copyVideo').hidden = !hasValue;
+    if ($('clearVideo')) $('clearVideo').hidden = !hasValue;
+    pane.classList.toggle('has-value', hasValue);
+    syncUrlInputHeight();
+  }
+
+  function extractVideoLinks(raw) {
+    const text = String(raw ?? '');
+    const scheme = 'https?:\\/\\/';
+    const host = '(?:www\\.|m\\.)?(?:bilibili\\.com|b23\\.tv|youtube\\.com|youtu\\.be)\\/';
+    const mark = '(?:' + scheme + '|' + host + ')';
+    const nextMark = '(?:' + scheme + '|(?<=[A-Za-z0-9])' + host + ')';
+    const body = "[A-Za-z0-9\\-._~:/?#\\[\\]@!$&'()*+,;=%]";
+    const urlRe = new RegExp(mark + body + '+?(?=' + nextMark + '|[^' + body.slice(1, -1) + ']|$)', 'gi');
+    const bvRe = /(?<![0-9A-Za-z])BV[0-9A-Za-z]{10}(?![0-9A-Za-z])/gi;
+    const trailing = /[.,;:!?，。！？；：、）】》"'\]}]+$/g;
+    const tokens = [], spans = [];
+    for (const match of text.matchAll(urlRe)) {
+      const rawMatch = match[0];
+      const start = match.index;
+      spans.push([start, start + rawMatch.length]);
+      let value = rawMatch.replace(trailing, '');
+      if (!value) continue;
+      if (!/^https?:\/\//i.test(value)) value = 'https://' + value.replace(/^\/+/, '');
+      tokens.push({ at: start, value });
+    }
+    for (const match of text.matchAll(bvRe)) {
+      const start = match.index, end = start + match[0].length;
+      if (spans.some(([s, e]) => start >= s && end <= e)) continue;
+      tokens.push({ at: start, value: 'BV' + match[0].slice(2) });
+    }
+    tokens.sort((a, b) => a.at - b.at);
+    const seen = new Set();
+    return tokens.reduce((out, token) => {
+      if (!seen.has(token.value)) { seen.add(token.value); out.push(token.value); }
+      return out;
+    }, []);
   }
 
   const selectedIds = new Set();
@@ -3518,8 +3620,11 @@
       for (const hit of rows) {
         const row = document.createElement('div');
         row.className = 'lib-row';
+        const pickHit = document.createElement('label');
+        pickHit.className = 'vie-pick-hit';
         const pick = document.createElement('input');
         pick.type = 'checkbox';
+        pick.className = 'vie-pick-check';
         pick.checked = selectedIds.has(hit.id);
         pick.setAttribute('aria-label','选择 '+hit.title);
         pick.onchange = () => {
@@ -3528,14 +3633,15 @@
           box.querySelectorAll('input').forEach((el,i) => el.checked = selectedIds.has(rows[i].id));
           $('combine').disabled = !selectedIds.size;
         };
+        pickHit.append(pick);
         const hint = hit.sec == null ? '' : clockLabel(hit.sec)+' · ';
         const btn = linkButton(hit.title+(hit.text ? '\n'+hint+hit.text : ''),()=>openResult(hit,q));
         markText(btn,q);
-        row.append(pick,btn);
+        row.append(pickHit,btn);
         box.append(row);
       }
       if (!rows.length) box.textContent = '暂无匹配视频';
-      $('newLink').hidden = !!rows.length || videoLines(q).length !== 1;
+      $('newLink').hidden = !!rows.length || extractVideoLinks(q).length !== 1;
     } catch(e) { if (seq===searchSeq) libError(e.message); }
   }
 
@@ -3693,9 +3799,12 @@
     };
     $('deep').onchange = searchLibrary;
     $('newLink').onclick = () => {
+      const link = extractVideoLinks($('query').value)[0];
+      if (!link) return;
       $('library').close();
       document.querySelector('[data-input-mode=url]').click();
-      $('videoUrlInput').value = videoLines($('query').value)[0];
+      $('videoUrlInput').value = link;
+      updateUrlTools();
       startExtract();
     };
     $('notify').onchange = async e => {

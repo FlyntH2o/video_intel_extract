@@ -173,7 +173,7 @@ class BrowserReview(unittest.TestCase):
         if path in ("", "app.js", "app.css"):
             route.fulfill(path=WEB / (path or "index.html"))
         elif path == "api/health":
-            route.fulfill(json={"ok": True, "version": "0.1.2-alpha.8", "ytdlp_available": True, "ocr_backend": "rapidocr", "ocr_device": "DirectML GPU"})
+            route.fulfill(json={"ok": True, "version": "0.1.2-alpha.9", "ytdlp_available": True, "ocr_backend": "rapidocr", "ocr_device": "DirectML GPU"})
         elif path == "api/pool":
             route.fulfill(json={"ok": True, "nodes": [], "available_count": 1, "vision_available_count": 1})
         elif path == "api/extract":
@@ -274,7 +274,7 @@ class BrowserReview(unittest.TestCase):
         from threading import Thread
         import mimetypes
         old, down, count = True, False, 1
-        version = '0.1.2-alpha.8'
+        version = '0.1.2-alpha.9'
         old_worker = b"""self.oninstall=e=>e.waitUntil(caches.open('vie-shell-alpha10-v1')
           .then(c=>c.put('/',new Response('stale alpha.10'))));
           self.onactivate=e=>e.waitUntil(self.clients.claim());"""
@@ -342,7 +342,7 @@ class BrowserReview(unittest.TestCase):
                 for page in pages:
                     self.assertEqual(page.evaluate('window.checks')[2]['percent'],42)
                 self.assertFalse([k for k in a.evaluate('caches.keys()') if k.startswith('vie-shell-')])
-                self.assertIn("vie-shell-0.1.2-alpha8-v1", a.request.get(base + "sw.js").text())
+                self.assertIn("vie-shell-0.1.2-alpha9-v1", a.request.get(base + "sw.js").text())
                 a.fill('#videoUrlInput','保留输入')
                 b.reload()
                 b.click('#openLibrary')
@@ -1033,14 +1033,13 @@ class BrowserReview(unittest.TestCase):
         self.assertEqual(btn.text_content(),"点击展开全部")
         self.assertTrue(p.evaluate("""() => {
           const style=s=>getComputedStyle(document.querySelector(s));
-          const well=style('#videoUrlInput');
-          return ['.vie-hero-mode','.vie-sub-toolbar-left','.vie-sub-toolbar-right'].every(
-            s=>['backgroundColor','borderTopColor','boxShadow'].every(k=>style(s)[k]===well[k]));
+          const well=style('#inputPaneUrl');
+          return ['backgroundColor','borderTopColor','boxShadow'].every(k=>style('.vie-hero-mode')[k]===well[k]);
         }"""))
         p.click("#openSettingsBtn")
         self.assertTrue(p.evaluate("""() => {
           const style=s=>getComputedStyle(document.querySelector(s));
-          const well=style('#videoUrlInput'), input=style('#cookiesFileInput');
+          const well=style('#inputPaneUrl'), input=style('#cookiesFileInput');
           return input.boxShadow===well.boxShadow && input.boxShadow.includes('inset') &&
              input.backgroundImage==='none';
         }"""))
@@ -1317,12 +1316,12 @@ class BrowserReview(unittest.TestCase):
         self.assertEqual(sig["plain"]["image"], "none")
         self.assertEqual(sig["plain"]["color"], p.evaluate("getComputedStyle(document.body).backgroundColor"))
         self.assertEqual(sig["plain"]["before"], "none")
-        self.assertEqual(sig["mesh"]["color"], "rgb(238, 243, 250)")
+        self.assertEqual(sig["mesh"]["color"], "rgb(242, 245, 251)")
         # 暗色默认网格底色
         panel.locator("[data-scheme=dark]").click()
         panel.locator("[data-bg-choice=mesh]").click()
         p.wait_for_timeout(300)
-        self.assertEqual(p.evaluate("getComputedStyle(document.querySelector('.vie-ambient')).backgroundColor"), "rgb(6, 9, 14)")
+        self.assertEqual(p.evaluate("getComputedStyle(document.querySelector('.vie-ambient')).backgroundColor"), "rgb(7, 9, 14)")
         # 原生扁平模式必须回归干净素底
         panel.locator("[data-texture=native]").click()
         p.wait_for_timeout(280)
@@ -1357,7 +1356,7 @@ class BrowserReview(unittest.TestCase):
         for w, h in ((1440, 900), (390, 844)):
             p = self.start(w, h)
             well = p.evaluate("""() => {
-              const s=getComputedStyle(document.querySelector('#videoUrlInput'));
+              const s=getComputedStyle(document.querySelector('#inputPaneUrl'));
               return {backgroundColor:s.backgroundColor,borderTopColor:s.borderTopColor,boxShadow:s.boxShadow};
             }""")
             if w < 500:
@@ -1916,9 +1915,9 @@ class BrowserReview(unittest.TestCase):
 
     def test_alpha6_glow_wells_mist_ink_icons_copy(self):
         p = self.start(1440, 900)
-        self.assertEqual(p.inner_text("#versionBadge"), "0.1.2-alpha.8")
-        self.assertIn("0.1.2-alpha.8", p.title())
-        self.assertIn("vie-shell-0.1.2-alpha8-v1", (WEB / "sw.js").read_text(encoding="utf-8"))
+        self.assertEqual(p.inner_text("#versionBadge"), "0.1.2-alpha.9")
+        self.assertIn("0.1.2-alpha.9", p.title())
+        self.assertIn("vie-shell-0.1.2-alpha9-v1", (WEB / "sw.js").read_text(encoding="utf-8"))
 
         # 1) 14 枚步进器（28 个加减按钮）全部为 24x24 居中路径
         steppers = p.evaluate("""() => [...document.querySelectorAll('.vie-stepper')].map(w => ({
@@ -1952,8 +1951,13 @@ class BrowserReview(unittest.TestCase):
             self.assertIn("inset", info["shadow"], (sel, info))
             self.assertNotEqual(info["shadow"], "none", sel)
             self.assertEqual(info["backdrop"], "none", sel)
-            self.assertFalse([a for a in css_rgba_entries(info["shadow"] + " | " + info["image"])
-                              if a[:3] == GLOW_RGB["blue"]], (sel, info))
+            theme_hits = [a for a in css_rgba_entries(info["shadow"] + " | " + info["image"])
+                          if a[:3] == GLOW_RGB["blue"]]
+            if sel in (".vie-screen", ".vie-empty-state"):
+                self.assertTrue(theme_hits, (sel, info))
+                self.assertIn("radial-gradient", info["image"], (sel, info))
+            else:
+                self.assertFalse(theme_hits, (sel, info))
         align = p.evaluate("""() => {
           const empty = document.querySelector('.vie-transcript > .vie-empty-state');
           const c = getComputedStyle(empty), e = empty.getBoundingClientRect(), s = document.querySelector('.vie-screen').getBoundingClientRect();
@@ -2430,7 +2434,7 @@ class BrowserReview(unittest.TestCase):
         # 深色极光柔网：超大舞台柔光，微颗粒噪点只降色带、不混入网格或点阵
         set_theme("dark", "mesh")
         dark_mesh = ambient()
-        self.assertEqual(dark_mesh["color"], "rgb(6, 9, 14)")
+        self.assertEqual(dark_mesh["color"], "rgb(7, 9, 14)")
         self.assertLessEqual(dark_mesh["beforeOpacity"], 0.14)
         self.assertNotIn("repeating-linear-gradient", dark_mesh["image"])
         self.assertIn("radial-gradient", dark_mesh["image"])
@@ -2914,7 +2918,7 @@ class BrowserReview(unittest.TestCase):
                 self.assertNotEqual(sec, theme)
                 amb_colors = [entry[:3] for entry in css_rgba_entries(data["ambient"])]
                 self.assertIn(theme, amb_colors, (scheme, glow, data["ambient"][:600]))
-                self.assertIn(sec, amb_colors, (scheme, glow, data["ambient"][:600]))
+                self.assertNotIn(sec, amb_colors, (scheme, glow, data["ambient"][:600]))
                 panel_colors = [entry[:3] for entry in css_rgba_entries(data["panelImage"] + " | " + data["panelShadow"])]
                 self.assertIn(theme, panel_colors, (scheme, glow, data["panelImage"][:600], data["panelShadow"]))
                 self.assertIn("radial-gradient", data["panelImage"], (scheme, glow))
@@ -2943,6 +2947,297 @@ class BrowserReview(unittest.TestCase):
             p.wait_for_timeout(360)
             mean, channels = bg_mean()
             self.assertLessEqual(mean, limit, (bg, mean, channels))
+        self.assertFalse(self.errors, self.errors)
+
+    def test_alpha9_surgical_frontend_finish(self):
+        p = self.start(1440, 900)
+        self.assertEqual(p.inner_text("#versionBadge"), "0.1.2-alpha.9")
+        self.assertIn("0.1.2-alpha.9", p.title())
+        self.assertIn("vie-shell-0.1.2-alpha9-v1", (WEB / "sw.js").read_text(encoding="utf-8"))
+
+        def bare_checkboxes():
+            return p.evaluate("""() => [...document.querySelectorAll('input[type=checkbox]')]
+              .filter(el => {
+                const s = getComputedStyle(el);
+                const hiddenSwitch = el.closest('.vie-switch') && s.opacity === '0';
+                const custom = (s.appearance === 'none' || s.webkitAppearance === 'none') &&
+                  (el.closest('.vie-chip-check') || el.classList.contains('vie-pick-check'));
+                return !hiddenSwitch && !custom;
+              }).map(el => el.id || el.value || el.className)""")
+
+        def check_switches():
+            tracks = p.evaluate("""() => [...document.querySelectorAll('.vie-switch-track')].map(track => {
+              const s = getComputedStyle(track), dot = getComputedStyle(track, '::after');
+              const tf = dot.transform === 'none' ? 'matrix(1,0,0,1,0,0)' : dot.transform;
+              const m = new DOMMatrixReadOnly(tf);
+              const y = parseFloat(dot.top) + m.m42 + parseFloat(dot.height) / 2;
+              return {shadow: s.boxShadow, overflow: s.overflow, visible: !!track.getClientRects().length && track.offsetHeight > 0,
+                dy: Math.abs(y - track.offsetHeight / 2)};
+            })""")
+            self.assertTrue(tracks)
+            for track in tracks:
+                self.assertEqual(track["overflow"], "hidden", track)
+                white = [a for a in css_rgba_entries(track["shadow"]) if a[0] >= 235 and a[1] >= 235 and a[2] >= 235 and a[3] > .05]
+                self.assertFalse(white, track)
+                if track["visible"]:
+                    self.assertLessEqual(track["dy"], .5, track)
+
+        self.assertEqual(bare_checkboxes(), [])
+        check_switches()
+
+        def search_mock(route):
+            q = (route.request.post_data_json or {}).get("q", "")
+            rows = [dict(id=JOB, title="测试视频", kind="soft", sec=14, text="片段 8")] if q == "片段" else []
+            route.fulfill(json=dict(ok=True, rows=rows))
+        p.route("**/api/library/search", search_mock)
+        p.route("**/api/queue", lambda route: route.fulfill(json=dict(ok=True, rows=[])))
+
+        self.submitted = None
+        p.click("#openLibrary")
+        p.wait_for_selector("#library[open]")
+        for panel in ("queue", "history", "export", "ask"):
+            p.click(f'[data-panel="{panel}"]')
+            p.wait_for_timeout(70)
+            self.assertEqual(bare_checkboxes(), [], panel)
+            if panel in ("queue", "history"):
+                check_switches()
+        p.click('[data-panel="export"]')
+        self.assertEqual(p.locator("#fields .vie-chip-check").count(), 5)
+        p.locator("#fields .vie-chip-check", has_text="热评树").locator("input").check()
+        self.assertTrue(p.locator("#fields .vie-chip-check", has_text="热评树").locator("input").is_checked())
+        chip = p.locator("#fields .vie-chip-check input").first.evaluate(
+            "el=>{const s=getComputedStyle(el);return [s.appearance,s.webkitAppearance,s.borderTopLeftRadius]}")
+        self.assertEqual(chip, ["none", "none", "5px"])
+        p.click('[data-panel="history"]')
+        p.check("#deep")
+        self.assertTrue(p.is_checked("#deep"))
+        check_switches()
+        p.fill("#query", "片段")
+        p.wait_for_selector("#hits .vie-pick-check")
+        pick_style = p.locator("#hits .vie-pick-check").first.evaluate(
+            "el=>{const s=getComputedStyle(el);return [s.appearance,s.webkitAppearance,s.borderTopLeftRadius]}")
+        self.assertEqual(pick_style, ["none", "none", "6px"])
+        self.assertEqual(bare_checkboxes(), [])
+        p.locator("#hits .vie-pick-hit").first.click()
+        self.assertTrue(p.locator("#hits .vie-pick-check").first.is_checked())
+        self.assertFalse(p.locator("#combine").is_disabled())
+        p.fill("#query", "标题【】 https://b23.tv/abc123。")
+        p.wait_for_selector("#newLink", state="visible")
+        p.click("#newLink")
+        p.wait_for_function("document.querySelector('#videoUrlInput').value==='https://b23.tv/abc123'")
+        p.wait_for_timeout(120)
+        self.assertIsNotNone(self.submitted)
+        self.assertEqual(self.submitted.get("video_url"), "https://b23.tv/abc123")
+        self.assertNotIn("video_urls", self.submitted)
+        p.wait_for_function("document.querySelector('#progressPct').textContent==='100%'")
+        p.wait_for_timeout(120)
+        after_job = p.evaluate("""() => {
+          const e=document.querySelector('.vie-screen'), c=getComputedStyle(e);
+          const s=document.querySelector('.vie-subtitles-box'), sc=getComputedStyle(s);
+          return {image:c.backgroundImage,bg:c.backgroundColor,backdrop:c.backdropFilter,shadow:c.boxShadow,
+            subImage:sc.backgroundImage,subBg:sc.backgroundColor,subShadow:sc.boxShadow};
+        }""")
+        self.assertEqual(after_job["bg"], "rgb(8, 11, 17)")
+        self.assertEqual(after_job["image"], "none")
+        self.assertEqual(after_job["backdrop"], "none")
+        self.assertEqual(after_job["subBg"], "rgb(8, 11, 17)")
+        self.assertEqual(after_job["subImage"], "none")
+        for key in ("shadow", "subShadow"):
+            hits = [a for a in css_rgba_entries(after_job[key] + " | " + after_job["subImage"]) if a[:3] == GLOW_RGB["blue"]]
+            self.assertFalse(hits, (key, after_job))
+
+        messy = ('标题【合集】😀 https://www.bilibili.com/video/BV1JE411F741?p=1，另见 BV1xx411c7mD！\n'
+                 '粘连https://b23.tv/abc123https://youtu.be/dQw4w9WgXcQ 以及\n'
+                 'bilibili.com/video/BV1JE411F741?p=2）】"\' 重复 https://b23.tv/abc123。\n'
+                 '其他 https://example.org/a?x=1&y=2。')
+        expected = [
+            "https://www.bilibili.com/video/BV1JE411F741?p=1",
+            "BV1xx411c7mD",
+            "https://b23.tv/abc123",
+            "https://youtu.be/dQw4w9WgXcQ",
+            "https://bilibili.com/video/BV1JE411F741?p=2",
+            "https://example.org/a?x=1&y=2",
+        ]
+        p.fill("#videoUrlInput", messy)
+        p.wait_for_timeout(80)
+        self.assertEqual(p.inner_text("#urlCount"), "6 条链接")
+        self.assertGreater(p.locator("#videoUrlInput").evaluate("el=>el.getBoundingClientRect().height"), 42)
+        tools = p.evaluate("""() => {
+          const input=document.querySelector('#videoUrlInput'), tools=document.querySelector('.vie-url-tools');
+          const ir=input.getBoundingClientRect(), tr=tools.getBoundingClientRect();
+          const kids=[...tools.children].filter(n=>n.getClientRects().length).map(n=>{const r=n.getBoundingClientRect();return {l:r.left,r:r.right,t:r.top,b:r.bottom}});
+          return {count:kids.length,covers:tr.left<ir.right-1,
+            overlap:kids.some((a,i)=>kids.slice(i+1).some(b=>Math.min(a.r,b.r)-Math.max(a.l,b.l)>1 && Math.min(a.b,b.b)-Math.max(a.t,b.t)>1))};
+        }""")
+        self.assertGreaterEqual(tools["count"], 4)
+        self.assertFalse(tools["covers"], tools)
+        self.assertFalse(tools["overlap"], tools)
+        self.assertTrue(p.locator("#copyVideo").is_visible())
+        self.assertTrue(p.locator("#clearVideo").is_visible())
+        self.submitted = None
+        p.click("#runBtn")
+        p.wait_for_function("document.querySelector('#progressPct').textContent==='100%'")
+        self.assertEqual(self.submitted.get("video_urls"), expected)
+        self.assertEqual(self.submitted.get("video_url"), expected[0])
+
+        p.click("#clearVideo")
+        p.wait_for_timeout(50)
+        self.assertEqual(p.input_value("#videoUrlInput"), "")
+        self.assertLess(p.locator("#videoUrlInput").evaluate("el=>el.getBoundingClientRect().height"), 42)
+        self.assertTrue(p.locator("#urlCount").is_hidden())
+        self.assertTrue(p.locator("#copyVideo").is_hidden())
+        self.assertTrue(p.locator("#clearVideo").is_hidden())
+        self.assertTrue(p.locator("#pasteVideo").is_visible())
+        p.evaluate("navigator.clipboard.writeText('附加 https://example.net/v/9 😀')")
+        p.fill("#videoUrlInput", "https://b23.tv/abc123")
+        p.click("#pasteVideo")
+        p.wait_for_timeout(80)
+        self.assertEqual(p.input_value("#videoUrlInput"), "https://b23.tv/abc123\nhttps://example.net/v/9")
+        p.click("#copyVideo")
+        self.assertEqual(p.evaluate("navigator.clipboard.readText()").replace("\r\n", "\n"), p.input_value("#videoUrlInput"))
+        p.evaluate("navigator.clipboard.writeText('附加 https://example.net/v/9 😀')")
+        p.locator("#videoUrlInput").focus()
+        p.keyboard.press("Control+A")
+        p.click("#pasteVideo")
+        p.wait_for_timeout(80)
+        self.assertEqual(p.input_value("#videoUrlInput"), "https://example.net/v/9")
+        p.click("#clearVideo")
+        p.evaluate("navigator.clipboard.writeText('标题【】 https://b23.tv/silent01，')")
+        p.locator("#videoUrlInput").click(position={"x": 20, "y": 12})
+        p.wait_for_function("document.querySelector('#videoUrlInput').value==='https://b23.tv/silent01'")
+        p.click("#clearVideo")
+        p.evaluate("navigator.clipboard.writeText('没有链接的文字')")
+        p.locator("#videoUrlInput").click(position={"x": 20, "y": 12})
+        p.wait_for_timeout(120)
+        self.assertEqual(p.input_value("#videoUrlInput"), "")
+
+        def toolbar_info():
+            return p.evaluate("""() => {
+              const tb=document.querySelector('.vie-sub-toolbar-single');
+              const cs=s=>getComputedStyle(document.querySelector(s));
+              const sep=document.querySelector('.vie-sub-toolbar-sep');
+              const controls=[...tb.querySelectorAll('button,.vie-key-filter,.vie-sub-toolbar-sep')]
+                .filter(n=>n.getClientRects().length && getComputedStyle(n).display!=='none')
+                .map(n=>{const r=n.getBoundingClientRect();return {l:r.left,r:r.right,t:r.top,b:r.bottom}});
+              const box=tb.getBoundingClientRect();
+              return {leftShadow:cs('.vie-sub-toolbar-left').boxShadow,rightShadow:cs('.vie-sub-toolbar-right').boxShadow,
+                leftBorder:cs('.vie-sub-toolbar-left').borderTopWidth,rightBorder:cs('.vie-sub-toolbar-right').borderTopWidth,
+                sepW:sep.getBoundingClientRect().width,sepH:sep.getBoundingClientRect().height,sepDisplay:getComputedStyle(sep).display,
+                fit:controls.every(c=>c.l>=box.left-1 && c.r<=box.right+1),
+                overlap:controls.some((a,i)=>controls.slice(i+1).some(b=>Math.min(a.r,b.r)-Math.max(a.l,b.l)>2 && Math.min(a.b,b.b)-Math.max(a.t,b.t)>2)),
+                x:Math.max(0,document.documentElement.scrollWidth-document.documentElement.clientWidth)};
+            }""")
+        for width in (1440, 1280, 390):
+            p.set_viewport_size({"width": width, "height": 900 if width > 400 else 844})
+            p.wait_for_timeout(140)
+            info = toolbar_info()
+            self.assertEqual(info["leftShadow"], "none", (width, info))
+            self.assertEqual(info["rightShadow"], "none", (width, info))
+            self.assertEqual(info["leftBorder"], "0px", (width, info))
+            self.assertEqual(info["rightBorder"], "0px", (width, info))
+            self.assertTrue(info["fit"], (width, info))
+            self.assertFalse(info["overlap"], (width, info))
+            self.assertEqual(info["x"], 0, (width, info))
+            if width > 400:
+                self.assertEqual(info["sepW"], 1, (width, info))
+                self.assertGreater(info["sepH"], 10, (width, info))
+                self.assertNotEqual(info["sepDisplay"], "none", (width, info))
+        p.set_viewport_size({"width": 1440, "height": 900})
+        p.wait_for_timeout(140)
+
+        p.click("#openPoolBtn")
+        p.wait_for_selector("#poolPresetBar .vie-accent-btn")
+        p.click("#poolPresetBar .vie-accent-btn")
+        p.wait_for_selector("#poolNodeList .vie-switch input[type=checkbox]")
+        self.assertIsNotNone(p.locator("#poolNodeList .vie-switch input[type=checkbox]").first.evaluate("el=>el.closest('.vie-switch')"))
+        self.assertEqual(bare_checkboxes(), [])
+        check_switches()
+        p.keyboard.press("Escape")
+        p.wait_for_timeout(180)
+
+        p.click("#openSettingsBtn")
+        p.click("[data-settings-tab=appearance]")
+        panel = p.locator('[data-settings-pane="appearance"]')
+        p.wait_for_timeout(80)
+        panel.locator('[data-scheme="dark"]').click()
+        panel.locator('[data-texture="proglow"]').click()
+        panel.locator('[data-bg-choice="mesh"]').click()
+        panel.locator('[data-glow="blue"]').click()
+        p.wait_for_timeout(340)
+        check_switches()
+        dark_mesh = p.evaluate("""() => { const a=document.querySelector('.vie-ambient'), c=getComputedStyle(a);
+          return {color:c.backgroundColor,image:c.backgroundImage}; }""")
+        self.assertEqual(dark_mesh["color"], "rgb(7, 9, 14)")
+        self.assertIn("36, 78, 196", dark_mesh["image"])
+        self.assertIn("66, 133, 244", dark_mesh["image"])
+        self.assertNotIn("88, 198, 232", dark_mesh["image"])
+        self.assertNotIn("repeating-linear-gradient", dark_mesh["image"])
+        p.keyboard.press("Escape")
+        p.wait_for_timeout(300)
+        p.evaluate("document.querySelector('.vie-app').style.visibility='hidden'")
+        p.wait_for_timeout(60)
+        shot = Image.open(BytesIO(p.screenshot())).convert("RGB")
+        w, h = shot.size
+        cw = p.evaluate("document.documentElement.clientWidth")
+        def patch_mean(x, y, r=20):
+            return sum(ImageStat.Stat(shot.crop((x, y, x + r, y + r))).mean) / 3.0
+        corners = [patch_mean(0, 0), patch_mean(cw - 20, 0), patch_mean(0, h - 20), patch_mean(cw - 20, h - 20)]
+        center = patch_mean(w // 2 - 20, int(h * .34) - 20)
+        overall = sum(ImageStat.Stat(shot).mean) / 3.0
+        p.evaluate("document.querySelector('.vie-app').style.visibility=''")
+        self.assertLessEqual(overall, 32.0, overall)
+        self.assertLessEqual(max(corners), 18.0, corners)
+        self.assertGreater(center, max(corners) + 8.0, (center, corners))
+
+        p.click("#openSettingsBtn")
+        p.click("[data-settings-tab=appearance]")
+        p.wait_for_timeout(80)
+        carriers = ["#openSettingsBtn", "#subMoreBtn", "#themeControls .vie-seg-ctrl .vie-seg-indicator"]
+        sec = (88, 198, 232)
+        high = {}
+        for sel in carriers:
+            style = p.evaluate("""s => { const c=getComputedStyle(document.querySelector(s));
+              return {bg:c.backgroundColor,shadow:c.boxShadow,image:c.backgroundImage}; }""", sel)
+            bg = parse_css_color(style["bg"])
+            self.assertTrue(all(channel <= 35 for channel in bg), (sel, bg))
+            fog = [e for e in css_rgba_entries(style["shadow"] + " | " + style["image"]) if e[:3] == sec]
+            self.assertFalse(fog, (sel, style))
+            high[sel] = self._alpha6_glow_metrics(p, sel)
+            self.assertTrue(high[sel]["has"], (sel, high[sel]))
+            self.assertGreater(high[sel]["max"], 0.0, (sel, high[sel]))
+        for _ in range(4):
+            panel.locator('[data-param="glowStrengthDark"] [data-dir="-1"]').click()
+        self.assertEqual(panel.locator("#valGlowStrengthDark").inner_text(), "10")
+        p.wait_for_timeout(40)
+        for sel in carriers:
+            low = self._alpha6_glow_metrics(p, sel)
+            self.assertTrue(low["has"], (sel, low))
+            self.assertGreater(low["max"], 0.0, (sel, low))
+            self.assertGreater(high[sel]["max"], low["max"], (sel, high[sel], low))
+        for _ in range(4):
+            panel.locator('[data-param="glowStrengthDark"] [data-dir="1"]').click()
+        panel.locator('[data-texture="native"]').click()
+        p.wait_for_timeout(60)
+        for sel in carriers:
+            self.assertFalse(self._alpha6_glow_metrics(p, sel)["has"], sel)
+        panel.locator('[data-texture="proglow"]').click()
+        panel.locator('[data-scheme="light"]').click()
+        panel.locator('[data-glow="blue"]').click()
+        p.wait_for_timeout(80)
+        check_switches()
+        light_style = p.evaluate("""() => { const c=getComputedStyle(document.querySelector('#openSettingsBtn'));
+          return {bg:c.backgroundColor,shadow:c.boxShadow,image:c.backgroundImage}; }""")
+        self.assertEqual(parse_css_color(light_style["bg"]), (255, 255, 255))
+        self.assertIn("0.88", light_style["bg"])
+        self.assertTrue(self._alpha6_glow_metrics(p, "#openSettingsBtn")["has"])
+        self.assertFalse([e for e in css_rgba_entries(light_style["shadow"] + " | " + light_style["image"]) if e[:3] == sec])
+        panel.locator('[data-bg-choice="mesh"]').click()
+        p.wait_for_timeout(340)
+        light_mesh = p.evaluate("""() => { const c=getComputedStyle(document.querySelector('.vie-ambient'));
+          return {color:c.backgroundColor,image:c.backgroundImage}; }""")
+        self.assertEqual(light_mesh["color"], "rgb(242, 245, 251)")
+        alphas = [a[3] for a in css_rgba_entries(light_mesh["image"])]
+        self.assertTrue(alphas and max(alphas) <= .18 + 1e-6, (alphas, light_mesh))
         self.assertFalse(self.errors, self.errors)
 
     def test_vision(self):

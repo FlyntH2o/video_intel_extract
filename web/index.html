@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#17191e">
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="apple-touch-icon" href="/icon-192.png">
-  <title>哈基米省流 HaTLDW · 0.1.2-alpha.8</title>
+  <title>哈基米省流 HaTLDW · 0.1.2-alpha.9</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2032%2032%22%3E%3Crect%20width%3D%2232%22%20height%3D%2232%22%20rx%3D%228%22%20fill%3D%22%231d4ed8%22%2F%3E%3Crect%20x%3D%226%22%20y%3D%229%22%20width%3D%2220%22%20height%3D%2214%22%20rx%3D%223%22%20fill%3D%22none%22%20stroke%3D%22%23ffffff%22%20stroke-width%3D%222%22%2F%3E%3Cpath%20d%3D%22M13.5%2013l6%203-6%203z%22%20fill%3D%22%23ffffff%22%2F%3E%3C%2Fsvg%3E">
   <script>
     /* 首帧前同步读取偏好，避免浅色刷新先黑后白与按钮高亮冲突。 */
@@ -74,7 +74,7 @@
         </span>
         <div class="vie-brand-text">
           <h1>哈基米省流 HaTLDW</h1>
-          <span id="versionBadge">0.1.2-alpha.8</span>
+          <span id="versionBadge">0.1.2-alpha.9</span>
         </div>
         <button type="button" class="vie-health-tag" id="healthPill" aria-live="polite">
           <span class="vie-status-dot" aria-hidden="true"></span>
@@ -148,7 +148,12 @@
             <path d="M21 21l-4.35-4.35"></path>
           </svg>
           <textarea rows="1" id="videoUrlInput" aria-label="视频链接或 BV 号" autocapitalize="off" spellcheck="false" class="vie-hero-input" placeholder="视频链接或 BV · Shift+Enter 换行"></textarea>
-          <button type="button" class="vie-paste" id="pasteVideo">粘贴</button>
+          <div class="vie-url-tools" role="group" aria-label="链接工具">
+            <span id="urlCount" class="vie-url-count" aria-live="polite" hidden>0 条链接</span>
+            <button type="button" class="vie-soft-btn vie-btn-compact vie-url-btn" id="copyVideo" aria-label="复制输入内容" title="复制" hidden>复制</button>
+            <button type="button" class="vie-soft-btn vie-btn-compact vie-url-btn" id="pasteVideo" title="智能追加并去重">粘贴</button>
+            <button type="button" class="vie-soft-btn vie-btn-compact vie-url-btn" id="clearVideo" aria-label="清空输入" title="清空" hidden>×</button>
+          </div>
         </div>
 
         <div id="inputPaneLocal" class="vie-hero-local-wrap" hidden>
@@ -443,16 +448,20 @@
               </div>
             </div>
             <div class="vie-sub-toolbar-right">
-              <div id="cueGroup" data-label="分组 · 每段字幕条数" data-prefix="分组 " data-options="1:1,3:3,5:5,10:10" data-wheel="cue"></div>
-              <label class="vie-key-filter" for="onlyKeyCues">
-                <span>仅看要点</span>
-                <span class="vie-switch">
-                  <input id="onlyKeyCues" type="checkbox" role="switch" aria-controls="subtitlesBox">
-                  <span class="vie-switch-track" aria-hidden="true"></span>
-                </span>
-              </label>
-              <button type="button" class="vie-soft-btn vie-btn-compact" id="copySubBtn" disabled aria-label="复制纯字幕"><span>复制</span></button>
-              <div class="vie-sub-more-wrap">
+              <div class="vie-sub-toolbar-filter">
+                <div id="cueGroup" data-label="分组 · 每段字幕条数" data-prefix="分组 " data-options="1:1,3:3,5:5,10:10" data-wheel="cue"></div>
+                <label class="vie-key-filter" for="onlyKeyCues">
+                  <span>仅看要点</span>
+                  <span class="vie-switch">
+                    <input id="onlyKeyCues" type="checkbox" role="switch" aria-controls="subtitlesBox">
+                    <span class="vie-switch-track" aria-hidden="true"></span>
+                  </span>
+                </label>
+              </div>
+              <span class="vie-sub-toolbar-sep" aria-hidden="true"></span>
+              <div class="vie-sub-toolbar-actions">
+                <button type="button" class="vie-soft-btn vie-btn-compact" id="copySubBtn" disabled aria-label="复制纯字幕"><span>复制</span></button>
+                <div class="vie-sub-more-wrap">
                 <button type="button" class="vie-soft-btn vie-btn-compact" id="subMoreBtn" aria-haspopup="menu" aria-expanded="false" aria-controls="subMoreMenu" aria-label="更多字幕操作">
                   <span>更多</span>
                   <svg class="vie-ico" data-icon="more" viewBox="0 0 24 24" width="13" height="13" fill="currentColor" stroke="none" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -468,6 +477,7 @@
                   <a role="menuitem" class="vie-menu-item is-disabled" id="downloadSubTxtBtn" download="subtitles.txt" aria-disabled="true">下载 .txt</a>
                   <a role="menuitem" class="vie-menu-item is-disabled" id="downloadSubSrtBtn" download="subtitles.srt" aria-disabled="true">下载 .srt</a>
                 </div>
+                </div>
               </div>
             </div>
           </div>
@@ -481,9 +491,12 @@
             <span class="vie-muted-inline" id="subStatusNote"></span>
           </div>
           <div class="vie-sub-action-drawer" id="polishSubPanel" hidden>
-            <label class="vie-row-label vie-click-label" for="useAiPolishToggle">
-              <input type="checkbox" id="useAiPolishToggle">
+            <label class="vie-switch-row" for="useAiPolishToggle">
               <span>调用免费 API 轮换池校对（忠实原意不删减）</span>
+              <span class="vie-switch">
+                <input type="checkbox" id="useAiPolishToggle">
+                <span class="vie-switch-track" aria-hidden="true"></span>
+              </span>
             </label>
             <div id="polishThinkSelect" data-label="字幕整理思考模式" data-options="off:关闭思考,on:开启思考"></div>
             <button type="button" class="vie-accent-btn vie-btn-compact" id="runPolishSubBtn">立即整理</button>
@@ -500,9 +513,12 @@
               <button type="button" data-comment-filter="all" class="is-active">全部原始评论</button>
               <button type="button" data-comment-filter="ai">AI 精选</button>
             </div>
-            <label class="vie-row-label vie-click-label">
-              <input type="checkbox" id="aiFilterOnRefetch">
+            <label class="vie-switch-row" for="aiFilterOnRefetch">
               <span>重爬后自动 AI 筛评</span>
+              <span class="vie-switch">
+                <input type="checkbox" id="aiFilterOnRefetch">
+                <span class="vie-switch-track" aria-hidden="true"></span>
+              </span>
             </label>
           </div>
           <div class="vie-sub-toolbar-group">
@@ -1154,21 +1170,21 @@
     <p id="libError" role="status" hidden></p>
     <section id="lib-history">
       <input id="query" type="search" class="vie-input" placeholder="搜索标题、链接或画面要点" aria-label="搜索视频">
-      <div class="lib-row"><label><input id="deep" type="checkbox"> 深度搜索字幕和评论</label>
+      <div class="lib-row"><label class="vie-switch-row" for="deep"><span>深度搜索字幕和评论</span><span class="vie-switch"><input id="deep" type="checkbox"><span class="vie-switch-track" aria-hidden="true"></span></span></label>
       <button class="vie-soft-btn" id="combine" disabled>合并导出</button></div>
       <div id="hits"></div><button id="newLink" class="vie-accent-btn" hidden>立即提取此链接</button>
     </section>
     <section id="lib-queue" hidden>
-      <label><input id="notify" type="checkbox"> 完成时发送系统通知</label>
+      <label class="vie-switch-row" for="notify"><span>完成时发送系统通知</span><span class="vie-switch"><input id="notify" type="checkbox"><span class="vie-switch-track" aria-hidden="true"></span></span></label>
       <div id="queueRows"></div>
     </section>
     <section id="lib-export" hidden>
       <div class="lib-row" id="fields">
-        <label><input type="checkbox" value="subs" checked> 字幕</label>
-        <label><input type="checkbox" value="screen" checked> 画面增量</label>
-        <label><input type="checkbox" value="vision" checked> 视觉描述</label>
-        <label><input type="checkbox" value="comments"> 热评树</label>
-        <label><input type="checkbox" value="image"> 关键帧配图</label>
+        <label class="vie-chip-check"><input type="checkbox" value="subs" checked><span>字幕</span></label>
+        <label class="vie-chip-check"><input type="checkbox" value="screen" checked><span>画面增量</span></label>
+        <label class="vie-chip-check"><input type="checkbox" value="vision" checked><span>视觉描述</span></label>
+        <label class="vie-chip-check"><input type="checkbox" value="comments"><span>热评树</span></label>
+        <label class="vie-chip-check"><input type="checkbox" value="image"><span>关键帧配图</span></label>
       </div>
       <pre id="preview"></pre><p id="estimate"></p>
       <div class="lib-row"><div id="format" data-label="导出格式" data-options="md:Markdown,epub:EPUB 3,txt:TXT,srt:SRT · 仅字幕,json:JSON"></div><button id="copyExport" class="vie-soft-btn">复制文本</button><button id="saveExport" class="vie-accent-btn">下载</button></div>
