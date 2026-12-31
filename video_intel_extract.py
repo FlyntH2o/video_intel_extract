@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-视频内容多模态提取工具（本地优先、省词元原型 0.1.3-alpha.1）
+视频内容多模态提取工具（本地优先、省词元原型 0.1.3-alpha.2）
 管线流程：
 1. 低帧率扫描 + 像素差值/感知哈希去重 + 大跳变区间二分补帧 + 稳定性/清晰度过滤
 2. 本地离线 RapidOCR 提取画面文字，按文本相似度去重
@@ -38,7 +38,10 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-APP_VERSION = "0.1.3-alpha.1"
+APP_VERSION = "0.1.3-alpha.2"
+# 底部硬字幕物理隔离带（占画面底部 22%，位于要求的 20%–25% 区间内）。
+HARD_SUB_BAND = (0.78, 1.0)
+CONTENT_ROI_BOTTOM_RATIO = 0.22
 MODELS_DIR = Path(__file__).resolve().parent / "models"
 log = logging.getLogger("video_intel_extract")
 
@@ -258,6 +261,24 @@ def _keyframe_feature(frame: np.ndarray) -> tuple[np.ndarray, np.ndarray, float]
     return small, compute_dhash(small), laplacian_blur_score(gray)
 
 
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as fp:
+        for block in iter(lambda: fp.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _crop_content_region(frame: np.ndarray, bottom_ratio: float = CONTENT_ROI_BOTTOM_RATIO) -> np.ndarray:
+    """裁掉底部字幕带，只保留上半主画面参与切变/帧差与抽帧。"""
+    height = int(frame.shape[0]) if getattr(frame, "shape", None) is not None and len(frame.shape) >= 2 else 0
+    if height <= 2:
+        return frame
+    ratio = max(0.20, min(0.25, float(bottom_ratio)))
+    keep = max(1, min(height - 1, int(round(height * (1.0 - ratio)))))
+    return frame[:keep, :]
+
+
 def extract_keyframes(
     video_path: Path,
     out_dir: Path,
@@ -270,226 +291,198 @@ def extract_keyframes(
     max_bisect_depth: int = 2,
     cancel_event: threading.Event | None = None,
     progress_cb: ProgressCallback | None = None,
+    cache_dir: Path | None = None,
+    sub_band_top: float = HARD_SUB_BAND[0],
+    static_diff_threshold: float = 0.02,
+    stats_out: dict[str, Any] | None = None,
 ) -> list[KeyframeItem]:
+    """PyAV 容器时间戳解码 + PySceneDetect 裁底切变检测 + 静态画面低阈值增量辅检。
+
+    切变与帧差只在去掉底部 20%–25% 后的上半主画面计算，底部滚动字幕不会触发重复帧。
+    """
     frames_dir = out_dir / "frames"
     frames_dir.mkdir(parents=True, exist_ok=True)
-
-    cap = cv2.VideoCapture(str(video_path))
-    if not cap.isOpened():
-        raise RuntimeError(f"无法打开视频文件: {video_path}")
-    seek_cap = cv2.VideoCapture(str(video_path))
-    fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
-    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-    step = max(1, int(round(fps / max(sample_fps, 0.2))))
-    candidate_indices: list[int] = list(range(0, max(total_frames, 1), step))
-    if total_frames > 1 and candidate_indices[-1] != total_frames - 1:
-        candidate_indices.append(total_frames - 1)
-    target_set = set(candidate_indices)
-    max_target = candidate_indices[-1]
-
-    feature_workers = max(1, min(8, os.cpu_count() or 1, max(1, len(candidate_indices))))
-    prefetch_window = feature_workers + 2
-    frame_queue: Queue = Queue(maxsize=max(2, min(4, feature_workers)))
-    stop_decoder = threading.Event()
-    decoder_errors: list[BaseException] = []
-
-    def decode_sequential() -> None:
-        cur_idx = 0
+    roi_bottom_ratio = max(0.20, min(0.25, 1.0 - float(sub_band_top)))
+    cache_root: Path | None = None
+    source_sha = ""
+    params_key = {
+        "v": 1,
+        "sample_fps": round(float(sample_fps), 4),
+        "diff_threshold": round(float(diff_threshold), 4),
+        "big_jump_threshold": round(float(big_jump_threshold), 4),
+        "dhash_threshold": round(float(dhash_threshold), 4),
+        "min_blur": round(float(min_blur), 2),
+        "min_gap_sec": round(float(min_gap_sec), 3),
+        "max_bisect_depth": int(max_bisect_depth),
+        "static_diff_threshold": round(float(static_diff_threshold), 4),
+        "roi_bottom_ratio": round(roi_bottom_ratio, 4),
+        "engine": "pyav+scenedetect-roi",
+    }
+    if cache_dir is not None:
         try:
-            while cur_idx <= max_target:
-                if stop_decoder.is_set():
-                    break
-                _check_cancel(cancel_event)
-                if not cap.grab():
-                    break
-                if cur_idx in target_set:
-                    ok, frame = cap.retrieve()
-                    if ok and frame is not None:
-                        try:
-                            pos_ms = float(cap.get(cv2.CAP_PROP_POS_MSEC))
-                        except Exception:
-                            pos_ms = float("nan")
-                        item = (cur_idx, frame, pos_ms)
-                        while not stop_decoder.is_set():
-                            try:
-                                frame_queue.put(item, timeout=0.05)
-                                break
-                            except Full:
-                                _check_cancel(cancel_event)
-                        if stop_decoder.is_set():
-                            break
-                cur_idx += 1
-        except BaseException as exc:
-            decoder_errors.append(exc)
-            stop_decoder.set()
-        finally:
-            cap.release()
-            while True:
-                try:
-                    frame_queue.put(None, timeout=0.05)
-                    break
-                except Full:
-                    if stop_decoder.is_set():
-                        break
-
-    kept_meta: list[dict[str, Any]] = []
-    prev_small: np.ndarray | None = None
-    prev_hash: np.ndarray | None = None
-    prev_idx = -1
-    last_ts_sec: float | None = None
-    writer_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="kf-write")
-    write_gate = threading.Semaphore(4)
-
-    def store_kept(f_idx: int, diff: float, blur: float, frame: np.ndarray, raw_ts: float) -> None:
-        n = len(kept_meta) + 1
-        ts_sec = raw_ts if math.isfinite(raw_ts) and raw_ts >= 0 else (f_idx / fps)
-        ts_str = fmt_ts(ts_sec)
-        safe_ts = ts_str.replace(":", "-")
-        img_path = frames_dir / f"kf_{n:04d}_{safe_ts}.jpg"
-        write_gate.acquire()
-        try:
-            fut = writer_pool.submit(save_jpeg_safe, img_path, frame, 88)
+            source_sha = _sha256_file(video_path)
+            cache_key = hashlib.sha256(
+                (source_sha + "|" + json.dumps(params_key, sort_keys=True, separators=(",", ":"))).encode("utf-8")
+            ).hexdigest()
+            cache_root = Path(cache_dir) / "keyframes" / cache_key
+            manifest_path = cache_root / "manifest.json"
+            if manifest_path.is_file():
+                cached = json.loads(manifest_path.read_text(encoding="utf-8"))
+                items: list[KeyframeItem] = []
+                for rec in cached.get("items") or []:
+                    fname = Path(str(rec.get("file") or "")).name
+                    src_path = cache_root / "frames" / fname
+                    if not fname or not src_path.is_file():
+                        raise FileNotFoundError(fname)
+                    dst_path = frames_dir / fname
+                    if not dst_path.exists():
+                        shutil.copy2(src_path, dst_path)
+                    items.append(KeyframeItem(
+                        index=int(rec["index"]), timestamp_sec=float(rec["timestamp_sec"]),
+                        timestamp_str=str(rec["timestamp_str"]), frame_path=str(dst_path),
+                        diff_score=float(rec["diff_score"]), blur_score=float(rec["blur_score"]),
+                    ))
+                if items:
+                    if stats_out is not None:
+                        stats_out.update({
+                            "cache_hit": True, "decoded_frames": int(cached.get("decoded_frames", 0)),
+                            "scene_cuts": list(cached.get("scene_cuts") or []),
+                            "roi_bottom_ratio": roi_bottom_ratio, "engine": "pyav+scenedetect-roi",
+                        })
+                    return items
         except Exception:
-            write_gate.release()
-            raise
-        fut.add_done_callback(lambda _f: write_gate.release())
-        kept_meta.append({
-            "f_idx": f_idx,
-            "timestamp_sec": round(ts_sec, 2),
-            "timestamp_str": ts_str,
-            "frame_path": str(img_path),
-            "diff_score": diff,
-            "blur_score": round(blur, 1),
-            "future": fut,
-        })
+            cache_root = None
 
-    def to_small_gray(bgr: np.ndarray) -> np.ndarray:
-        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-        return cv2.resize(gray, (160, 90), interpolation=cv2.INTER_AREA)
+    import av
+    from scenedetect import ContentDetector, FrameTimecode
 
-    def fast_diff(small_a: np.ndarray, small_b: np.ndarray) -> float:
-        diff = cv2.absdiff(small_a, small_b)
-        mean_delta = float(np.mean(diff)) / 255.0
-        changed_ratio = float(np.mean(diff > 22))
-        return round(mean_delta * 0.45 + changed_ratio * 0.55, 4)
+    next_sample_gap = 1.0 / max(0.2, float(sample_fps))
+    raw_kept: list[dict[str, Any]] = []
+    cut_times: list[float] = []
+    decoded = 0
+    fps = 25.0
+    total_frames = 0
+    duration_sec = 0.0
 
-    def inspect_and_add(
-        idx_a: int,
-        small_a: np.ndarray | None,
-        idx_b: int,
-        frame_b: np.ndarray,
-        depth: int = 0,
-        ts_b: float | None = None,
-        feature_b: tuple[np.ndarray, np.ndarray, float] | None = None,
-    ) -> tuple[np.ndarray, np.ndarray]:
-        nonlocal prev_small, prev_hash, prev_idx, last_ts_sec
-        if feature_b is None:
-            small_b, hash_b, blur_b = _keyframe_feature(frame_b)
-        else:
-            small_b, hash_b, blur_b = feature_b
-        frame_ts_b = ts_b if ts_b is not None else (idx_b / fps)
+    with av.open(str(video_path)) as container:
+        if not container.streams.video:
+            raise RuntimeError(f"无法打开视频文件: {video_path}")
+        vstream = container.streams.video[0]
+        try:
+            fps = float(vstream.average_rate or vstream.guessed_rate or 25.0)
+        except Exception:
+            fps = 25.0
+        if not math.isfinite(fps) or fps <= 0:
+            fps = 25.0
+        try:
+            total_frames = int(vstream.frames or 0)
+        except Exception:
+            total_frames = 0
+        try:
+            duration_sec = float(container.duration or 0.0) / 1_000_000.0
+        except Exception:
+            duration_sec = 0.0
+        if duration_sec <= 0 and total_frames > 0:
+            duration_sec = total_frames / fps
+        detector = ContentDetector(threshold=27.0, min_scene_len=max(1, int(round(fps * max(0.1, float(min_gap_sec))))))
+        next_sample_ts = 0.0
+        last_kept_small: np.ndarray | None = None
+        last_kept_hash: np.ndarray | None = None
+        last_kept_ts = -1e9
+        saved_count = 0
 
-        if small_a is None:
-            store_kept(idx_b, 1.0, blur_b, frame_b, frame_ts_b)
-            last_ts_sec = frame_ts_b
-            return small_b, hash_b
-
-        diff = fast_diff(small_a, small_b)
-        h_dist = hamming_ratio(prev_hash, hash_b) if prev_hash is not None else 1.0
-
-        if (
-            diff >= big_jump_threshold
-            and depth < max_bisect_depth
-            and (idx_b - idx_a) >= max(2, int(fps * min_gap_sec))
-        ):
-            mid_idx = (idx_a + idx_b) // 2
-            mid_frame = read_frame_at(seek_cap, mid_idx) if seek_cap.isOpened() else None
-            if mid_frame is not None:
-                mid_ts = _resolve_frame_ts_sec(seek_cap, mid_idx, fps, last_ts_sec)
-                prev_small, prev_hash = inspect_and_add(idx_a, small_a, mid_idx, mid_frame, depth + 1, mid_ts)
-                prev_idx = mid_idx
-                small_a = prev_small
-                diff = fast_diff(small_a, small_b)
-                h_dist = hamming_ratio(prev_hash, hash_b)
-
-        if diff >= diff_threshold or h_dist >= dhash_threshold:
-            best_frame, best_idx, best_blur, best_ts = frame_b, idx_b, blur_b, frame_ts_b
-            if blur_b < min_blur and idx_b + 2 < total_frames:
-                probe = read_frame_at(seek_cap, idx_b + 2) if seek_cap.isOpened() else None
-                if probe is not None:
-                    probe_ts = _resolve_frame_ts_sec(seek_cap, idx_b + 2, fps, last_ts_sec)
-                    probe_small, probe_hash, probe_blur = _keyframe_feature(probe)
-                    if probe_blur > best_blur:
-                        best_frame, best_idx, best_blur, best_ts = probe, idx_b + 2, probe_blur, probe_ts
-                        small_b, hash_b = probe_small, probe_hash
-
-            if not kept_meta or (best_idx - kept_meta[-1]["f_idx"]) >= int(fps * min_gap_sec):
-                store_kept(best_idx, diff, best_blur, best_frame, best_ts)
-                last_ts_sec = best_ts
-                return small_b, hash_b
-
-        return small_a, (prev_hash if prev_hash is not None else hash_b)
-
-    total_cands = max(len(candidate_indices), 1)
-    sampled_pos = 0
-    decoder_thread = threading.Thread(target=decode_sequential, name="kf-decode", daemon=True)
-    score_pool = ThreadPoolExecutor(max_workers=feature_workers, thread_name_prefix="kf-score")
-    decoder_thread.start()
-    pending_feats: deque = deque()
-    eof = False
-    try:
-        while True:
-            while not eof and len(pending_feats) < prefetch_window:
-                try:
-                    item = frame_queue.get(timeout=0.05)
-                except Empty:
-                    if decoder_errors:
-                        raise decoder_errors[0]
-                    _check_cancel(cancel_event)
-                    if decoder_thread.is_alive():
-                        continue
-                    eof = True
-                    break
-                if item is None:
-                    eof = True
-                    break
-                idx, frame, pos_ms = item
-                pending_feats.append((idx, frame, pos_ms, score_pool.submit(_keyframe_feature, frame)))
-            if not pending_feats:
-                break
-            idx, frame, pos_ms, feature_future = pending_feats.popleft()
-            feature = feature_future.result()
+        for decoded, frame in enumerate(container.decode(vstream), start=1):
             _check_cancel(cancel_event)
-            ts = _resolve_frame_ts_from_ms(pos_ms, idx, fps, last_ts_sec)
-            prev_small, prev_hash = inspect_and_add(prev_idx, prev_small, idx, frame, 0, ts, feature_b=feature)
-            prev_idx = idx
-            sampled_pos += 1
-            if sampled_pos == 1 or sampled_pos == total_cands or sampled_pos % max(1, total_cands // 6) == 0:
-                pct = 5 + int((sampled_pos / total_cands) * 20)
-                _emit(progress_cb, 1, pct, f"扫描候选帧 {sampled_pos}/{total_cands}，已初筛 {len(kept_meta)} 张")
-        if decoder_errors:
-            raise decoder_errors[0]
-        decoder_thread.join(timeout=2)
-    finally:
-        stop_decoder.set()
-        score_pool.shutdown(wait=True, cancel_futures=True)
-        decoder_thread.join(timeout=3)
-        seek_cap.release()
-        writer_pool.shutdown(wait=True)
+            try:
+                ts = float(frame.time) if frame.time is not None else float(decoded - 1) / fps
+            except Exception:
+                ts = float(decoded - 1) / fps
+            if not math.isfinite(ts) or ts < 0:
+                ts = float(decoded - 1) / fps
+            bgr = frame.to_ndarray(format="bgr24")
+            content = _crop_content_region(bgr, roi_bottom_ratio)
+            gray = cv2.cvtColor(content, cv2.COLOR_BGR2GRAY)
+            small = cv2.resize(gray, (160, 90), interpolation=cv2.INTER_AREA)
+            hash_b = compute_dhash(small)
+            blur = laplacian_blur_score(gray)
+            try:
+                cuts = detector.process_frame(FrameTimecode(decoded - 1, fps), content) or []
+            except Exception:
+                cuts = []
+            is_cut = bool(cuts)
+            if is_cut:
+                cut_times.append(round(ts, 3))
+
+            sample_due = (not raw_kept) or (ts + 1e-6 >= next_sample_ts)
+            if sample_due:
+                next_sample_ts = ts + next_sample_gap
+            if not (sample_due or is_cut):
+                if progress_cb and duration_sec > 0 and decoded % max(1, int(fps * 2)) == 0:
+                    pct = 5 + int(min(1.0, ts / duration_sec) * 20)
+                    _emit(progress_cb, 1, pct, f"扫描主画面 {fmt_ts(ts)}，已初筛 {len(raw_kept)} 张")
+                continue
+
+            gap = ts - last_kept_ts
+            if last_kept_small is None:
+                should_keep = True
+                diff_score = 1.0
+            else:
+                diff = cv2.absdiff(last_kept_small, small)
+                mean_delta = float(np.mean(diff)) / 255.0
+                changed_ratio = float(np.mean(diff > 22))
+                diff_score = round(mean_delta * 0.45 + changed_ratio * 0.55, 4)
+                h_dist = hamming_ratio(last_kept_hash, hash_b) if last_kept_hash is not None else 1.0
+                strong = is_cut or diff_score >= diff_threshold or h_dist >= dhash_threshold
+                static_increment = diff_score >= max(0.005, float(static_diff_threshold))
+                gap_ok = gap >= max(0.0, float(min_gap_sec) - 0.05)
+                blur_ok = blur >= float(min_blur) or is_cut or diff_score >= float(big_jump_threshold)
+                should_keep = gap_ok and blur_ok and (strong or static_increment)
+            if should_keep:
+                saved_count += 1
+                ts_str = fmt_ts(ts)
+                img_path = frames_dir / f"kf_{saved_count:04d}_{ts_str.replace(':', '-')}.jpg"
+                save_jpeg_safe(img_path, bgr, 88)
+                raw_kept.append({
+                    "f_idx": decoded - 1, "timestamp_sec": round(ts, 2), "timestamp_str": ts_str,
+                    "frame_path": str(img_path), "file": img_path.name,
+                    "diff_score": float(diff_score), "blur_score": round(float(blur), 1),
+                })
+                last_kept_small, last_kept_hash, last_kept_ts = small, hash_b, ts
+            if progress_cb and duration_sec > 0 and decoded % max(1, int(fps * 2)) == 0:
+                pct = 5 + int(min(1.0, ts / duration_sec) * 20)
+                _emit(progress_cb, 1, pct, f"扫描主画面 {fmt_ts(ts)}，已初筛 {len(raw_kept)} 张")
 
     items: list[KeyframeItem] = []
-    for n, rec in enumerate(kept_meta, start=1):
-        rec["future"].result()
-        items.append(
-            KeyframeItem(
-                index=n,
-                timestamp_sec=rec["timestamp_sec"],
-                timestamp_str=rec["timestamp_str"],
-                frame_path=rec["frame_path"],
-                diff_score=rec["diff_score"],
-                blur_score=rec["blur_score"],
-            )
-        )
+    for n, rec in enumerate(raw_kept, start=1):
+        items.append(KeyframeItem(
+            index=n, timestamp_sec=rec["timestamp_sec"], timestamp_str=rec["timestamp_str"],
+            frame_path=rec["frame_path"], diff_score=rec["diff_score"], blur_score=rec["blur_score"],
+        ))
+    if stats_out is not None:
+        stats_out.update({
+            "cache_hit": False, "decoded_frames": decoded, "scene_cuts": cut_times,
+            "roi_bottom_ratio": roi_bottom_ratio, "engine": "pyav+scenedetect-roi",
+        })
+    if cache_root is not None and raw_kept:
+        try:
+            cached_frames = cache_root / "frames"
+            cached_frames.mkdir(parents=True, exist_ok=True)
+            rec_items = []
+            for n, rec in enumerate(raw_kept, start=1):
+                src = Path(rec["frame_path"])
+                dst = cached_frames / src.name
+                shutil.copy2(src, dst)
+                rec_items.append({
+                    "index": n, "timestamp_sec": rec["timestamp_sec"], "timestamp_str": rec["timestamp_str"],
+                    "file": src.name, "diff_score": rec["diff_score"], "blur_score": rec["blur_score"],
+                })
+            manifest = {"v": 1, "source_sha256": source_sha, "params": params_key,
+                        "decoded_frames": decoded, "scene_cuts": cut_times, "items": rec_items}
+            tmp_manifest = cache_root / ".manifest.tmp"
+            tmp_manifest.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp_manifest, cache_root / "manifest.json")
+        except OSError:
+            pass
     return items
 
 
@@ -1061,6 +1054,14 @@ _UI_CHROME_TOKENS = (
     "最后登录", "注册时间", "发短消息", "返回顶部", "举报", "引用", "编辑", "管理",
     "发件人", "上次同步", "队列", "应用程序", "下载 中简", "自动扣款", "担保放款",
     "KDE Connect", "AutoPay", "Visa", "USDT", "Debian", "中简",
+    "弹幕礼仪", "发一条友善的弹幕", "自动连播", "接下来播放", "视频选集", "稍后再看",
+    "画中画", "清晰度", "倍速", "已关注", "充电", "点赞", "投币", "收藏", "分享",
+    "登录", "注册", "请先登录", "发送弹幕", "全屏", "音量",
+)
+_UI_SINGLE_CONTROLS_RE = re.compile(
+    r"(?:(?:弹幕|倍速|清晰度|自动|字幕|音量|全屏|画中画|稍后再看|自动连播|接下来播放|视频选集|"
+    r"登录|注册|充电|已关注|收藏|分享|点赞|投币|发送|请先登录|发送弹幕|弹幕礼仪|"
+    r"发一条友善的弹幕|稿件举报|精件举报|发件举报)[\s·|｜/，,、]*)+$"
 )
 
 
@@ -1096,6 +1097,8 @@ def _is_ui_chrome_text(txt: str) -> bool:
     player_text = re.sub(r"[\s·|｜，、。…⋯]+", "", s)
     if re.fullmatch(r"(?:发送|[稿精]件举报|弹幕礼仪|发一条友善的(?:弹幕)?)+", player_text):
         return True
+    if _UI_SINGLE_CONTROLS_RE.fullmatch(s):
+        return True
     hits = sum(1 for tok in _UI_CHROME_TOKENS if tok in s)
     if hits >= 2:
         return True
@@ -1111,13 +1114,15 @@ def merge_authoritative_subtitles(
     hard_subs: list[dict[str, Any]],
     soft_is_ai: bool = False,
     subtitle_priority: str = "hard_first",
+    asr_subs: list[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], str]:
-    """根据字幕源类型与用户偏好选出唯一权威字幕；AI 软字幕与画面硬字幕并存时支持互补去重。"""
+    """字幕最终优先级锁死：人工官方软字幕 ＞ 在线 ASR 轮换池 ＞ 净化底部硬字幕 ＞ 平台 AI 软字幕。"""
+    asr_list = list(asr_subs or [])
     if soft_dicts and not soft_is_ai:
         return list(soft_dicts), "官方人工软字幕"
+    if asr_list:
+        return asr_list, "在线免费 ASR 轮换池"
     if soft_dicts and hard_subs:
-        if subtitle_priority == "soft_first":
-            return list(soft_dicts), "官方 AI 软字幕优先"
         combined = [dict(h) for h in hard_subs]
         for s in soft_dicts:
             st = float(s.get("start_sec", 0.0) or 0.0)
@@ -1133,10 +1138,12 @@ def merge_authoritative_subtitles(
         combined.sort(key=lambda x: float(x.get("start_sec", 0.0) or 0.0))
         return combined, "画面硬字幕优先（AI 软字幕补漏）"
     if hard_subs:
-        src_lbl = "视觉 API 提取硬字幕" if str(hard_subs[0].get("source") or "") == "vlm_vision" else "画面硬字幕 OCR 拆分"
-        return list(hard_subs), src_lbl
+        # 底部字幕带只写硬字幕；若走视觉提取则保留原来源标识。
+        if str(hard_subs[0].get("source") or "") == "vlm_vision":
+            return list(hard_subs), "视觉 API 提取硬字幕"
+        return list(hard_subs), "净化底部硬字幕 OCR"
     if soft_dicts:
-        return list(soft_dicts), ("官方 AI 软字幕" if soft_is_ai else "官方/外挂软字幕")
+        return list(soft_dicts), ("平台 AI 软字幕" if soft_is_ai else "官方/外挂软字幕")
     return [], "暂无字幕"
 
 
@@ -1244,7 +1251,7 @@ def split_ocr_subtitle_and_screen(
             if low_res and (y_lo, y_hi) == (0.82, 0.98):
                 in_sub_band = 0.79 <= yc <= 0.985
             is_horizontal = abs(angle_deg) <= 12.0
-            is_centered = (0.22 <= xc <= 0.78) or (x0 <= 0.45 and x1 >= 0.55)
+            is_centered = (0.25 <= xc <= 0.75) or (x0 <= 0.45 and x1 >= 0.55)
             good_conf = score >= (0.65 if low_res else 0.72)
             is_dialogue_box = (
                 in_sub_band
@@ -1256,6 +1263,9 @@ def split_ocr_subtitle_and_screen(
             )
             if is_dialogue_box:
                 sub_boxes.append(b)
+            elif y_lo <= yc <= y_hi:
+                # 物理隔离：底部字幕带内的非台词杂字（底栏/侧栏 UI 等）直接丢弃，绝不回流画面要点。
+                removed_count += 1
             else:
                 scr_boxes.append(b)
 
@@ -1278,10 +1288,7 @@ def split_ocr_subtitle_and_screen(
     raw_hard_subs: list[dict[str, Any]] = []
     for fr, sub_boxes, scr_boxes in frame_work:
         if not has_real_hard_sub_track and sub_boxes:
-            scr_boxes = sorted(
-                scr_boxes + sub_boxes,
-                key=lambda b: (round(float(b.get("y_min", 0.0)) / 0.04), float(b.get("x_min", 0.0))),
-            )
+            # 物理隔离：底部带绝不回写 screen_text；无可靠硬字幕轨时直接丢弃。
             sub_boxes = []
         sub_text = " ".join(str(b.get("text") or "").strip() for b in sub_boxes).strip()
         scr_text = " | ".join(str(b.get("text") or "").strip() for b in scr_boxes).strip()
@@ -1307,6 +1314,7 @@ def split_ocr_subtitle_and_screen(
         stats_out["samples"] = [k for k, _ in top_samples]
         stats_out["hard_sub_rejected_as_props"] = not has_real_hard_sub_track
         stats_out["valid_dialogue_frames"] = valid_dialogue_frames
+        stats_out["bottom_band_isolated"] = True
 
     return _dedup_hard_subtitles(raw_hard_subs) if dedup_rolling_subs else raw_hard_subs
 
@@ -1671,7 +1679,7 @@ def run_local_ocr(
     text_dedup_ratio: float = 0.88,
     ocr_threads: int = 4,
     ocr_max_width: int = 1280,
-    sub_band: tuple[float, float] = (0.82, 0.98),
+    sub_band: tuple[float, float] = HARD_SUB_BAND,
     author_name: str = "",
     remove_watermarks: bool = True,
     corner_pixel_mask: bool = True,
@@ -3432,9 +3440,10 @@ def merge_timeline_markdown(
     source_meta: dict[str, Any] | None = None,
     comments: list[CommentItem] | None = None,
     hard_subtitles: list[dict[str, Any]] | None = None,
+    asr_subtitles: list[dict[str, Any]] | None = None,
     polished_subtitles: list[dict[str, Any]] | None = None,
     subtitle_source_label: str = "",
-    sub_band: tuple[float, float] = (0.82, 0.98),
+    sub_band: tuple[float, float] = HARD_SUB_BAND,
     author_name: str = "",
     soft_is_ai: bool = False,
     subtitle_priority: str = "hard_first",
@@ -3471,6 +3480,7 @@ def merge_timeline_markdown(
         hard_list,
         soft_is_ai=soft_is_ai,
         subtitle_priority=subtitle_priority,
+        asr_subs=asr_subtitles,
     )
     raw_primary = auto_primary
     primary_source = subtitle_source_label or auto_label
@@ -3705,6 +3715,7 @@ def merge_timeline_markdown(
                 "subtitles": [asdict(s) for s in subtitles],
                 "soft_subtitles": soft_dicts,
                 "hard_subtitles": hard_list,
+                "asr_subtitles": list(asr_subtitles or []),
                 "raw_subtitles": raw_primary,
                 "polished_subtitles": polished_subtitles or [],
                 "comments": [asdict(c) for c in comments_list],
@@ -3773,8 +3784,13 @@ def run_pipeline(
     use_cls: bool = False,
     vlm_skip_event: threading.Event | None = None,
     max_vlm_batches: int = 16,
+    cache_dir: Path | None = None,
+    asr_enabled: bool = True,
+    asr_language: str = "auto",
 ) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
+    stage_cache = Path(cache_dir) if cache_dir is not None else (out_dir / ".hatldw_cache")
+    stage_cache.mkdir(parents=True, exist_ok=True)
     comments_list = comments or []
     author_name = str((source_meta or {}).get("uploader") or (source_meta or {}).get("author") or "").strip()
     _check_cancel(cancel_event)
@@ -3788,6 +3804,7 @@ def run_pipeline(
         min_blur=min_blur,
         cancel_event=cancel_event,
         progress_cb=progress_cb,
+        cache_dir=stage_cache,
     )
     stage1_sec = round(time.perf_counter() - t1, 2)
     _emit(progress_cb, 1, 26, f"[1/4] 完成，耗时 {stage1_sec:.1f}s（初筛保留 {len(kfs)} 张关键帧）")
@@ -3802,6 +3819,7 @@ def run_pipeline(
             ocr_device=ocr_device,
             use_cls=use_cls,
             ocr_max_width=ocr_max_width,
+            sub_band=HARD_SUB_BAND,
             author_name=author_name,
             remove_watermarks=remove_watermarks,
             corner_pixel_mask=corner_pixel_mask,
@@ -3892,11 +3910,50 @@ def run_pipeline(
     _emit(progress_cb, 4, 88, "[4/4] 正在按时间戳合并字幕、去水印与精简档案...")
     subs = load_subtitles(sub_path)
     detected_soft_ai = bool(soft_is_ai) if soft_is_ai is not None else is_ai_subtitle_path(sub_path)
+    asr_subs: list[dict[str, Any]] = []
+    asr_sec = 0.0
+    asr_result: dict[str, Any] = {"status": "skipped", "reason": "未启用", "subtitles_count": 0, "source": ""}
+    official_soft = bool(subs) and not detected_soft_ai
+    if asr_enabled and pool_client is not None and not official_soft:
+        try:
+            has_asr_nodes = bool(pool_client.available_nodes(capability="asr"))
+        except Exception:
+            has_asr_nodes = False
+        if not has_asr_nodes:
+            asr_result["reason"] = "无可用 ASR 节点"
+        else:
+            ta = time.perf_counter()
+            _emit(progress_cb, 4, 86, "[4/4] 在线 ASR 轮换池静音切片与多线程抢单听写...")
+            try:
+                from asr_router import transcribe_with_pool
+
+                asr_res = transcribe_with_pool(
+                    video_path, pool_client, cache_dir=stage_cache, language=asr_language,
+                    cancel_event=cancel_event,
+                    progress_cb=lambda msg: _emit(progress_cb, 4, 86, f"[4/4] {msg}"),
+                )
+                if asr_res.get("ok") and asr_res.get("subtitles"):
+                    asr_subs = list(asr_res["subtitles"])
+                    asr_result = {"status": "done", "reason": "", "subtitles_count": len(asr_subs),
+                                  "source": str(asr_res.get("source") or "在线免费 ASR 轮换池"),
+                                  "stats": asr_res.get("stats") or {}}
+                else:
+                    asr_result = {"status": "failed", "reason": str(asr_res.get("error") or "未返回有效字幕"),
+                                  "subtitles_count": 0, "source": str(asr_res.get("source") or "在线免费 ASR 轮换池"),
+                                  "stats": asr_res.get("stats") or {}}
+            except JobCancelledError:
+                raise
+            except Exception as exc:
+                asr_result = {"status": "failed", "reason": f"调用异常（{type(exc).__name__}）",
+                              "subtitles_count": 0, "source": "在线免费 ASR 轮换池", "stats": {}}
+            asr_sec = round(time.perf_counter() - ta, 2)
+    elif official_soft:
+        asr_result["reason"] = "官方人工软字幕优先"
     wm_stats: dict[str, Any] = {"removed_count": 0, "samples": []}
     if ocr_enabled:
         hard_subs = split_ocr_subtitle_and_screen(
             kfs,
-            sub_band=(0.82, 0.98),
+            sub_band=HARD_SUB_BAND,
             author_name=author_name,
             remove_watermarks=remove_watermarks,
             dedup_rolling_subs=dedup_rolling_subs,
@@ -3922,6 +3979,7 @@ def run_pipeline(
         hard_subs,
         soft_is_ai=detected_soft_ai,
         subtitle_priority=subtitle_priority,
+        asr_subs=asr_subs,
     )
     md_path, json_path, md_text = merge_timeline_markdown(
         video_path,
@@ -3931,8 +3989,9 @@ def run_pipeline(
         source_meta=source_meta,
         comments=comments_list,
         hard_subtitles=hard_subs,
+        asr_subtitles=asr_subs,
         subtitle_source_label=primary_source,
-        sub_band=(0.82, 0.98),
+        sub_band=HARD_SUB_BAND,
         author_name=author_name,
         soft_is_ai=detected_soft_ai,
         subtitle_priority=subtitle_priority,
@@ -3954,8 +4013,8 @@ def run_pipeline(
         4,
         100,
         f"[4/4] 完成｜下载 {stage0_sec:.1f}s / 评论 {comment_sec:.1f}s / 抽帧 {stage1_sec:.1f}s / "
-        f"OCR {stage2_sec:.1f}s / 视觉 {stage3_sec:.1f}s / 合稿 {stage4_sec:.1f}s｜总耗时 {total_sec:.1f}s"
-        f"（{len(kfs)} 帧，软字幕 {len(soft_dicts)} / 硬字幕 {len(hard_subs)}，{len(comments_list)} 评论{wm_log}）",
+        f"OCR {stage2_sec:.1f}s / 视觉 {stage3_sec:.1f}s / 合稿 {stage4_sec:.1f}s（其中 ASR {asr_sec:.1f}s）｜总耗时 {total_sec:.1f}s"
+        f"（{len(kfs)} 帧，软字幕 {len(soft_dicts)} / ASR {len(asr_subs)} / 硬字幕 {len(hard_subs)}，{len(comments_list)} 评论{wm_log}）",
     )
 
     return {
@@ -3976,10 +4035,12 @@ def run_pipeline(
         "subtitles": [asdict(s) for s in subs],
         "soft_subtitles": soft_dicts,
         "hard_subtitles": hard_subs,
+        "asr_subtitles": asr_subs,
+        "asr": asr_result,
         "raw_subtitles": primary_subs,
         "polished_subtitles": [],
         "primary_subtitle_source": primary_source,
-        "sub_band": [0.82, 0.98],
+        "sub_band": [round(HARD_SUB_BAND[0], 3), round(HARD_SUB_BAND[1], 3)],
         "comments_count": len(comments_list),
         "comments": [asdict(c) for c in comments_list],
         "timings": {
@@ -3989,6 +4050,7 @@ def run_pipeline(
             "stage2_sec": stage2_sec,
             "stage3_sec": stage3_sec,
             "stage4_sec": stage4_sec,
+            "asr_sec": asr_sec,
             "total_sec": total_sec,
         },
     }

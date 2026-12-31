@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-视频内容多模态提取工具本地 Web 服务（0.1.3-alpha.1）
+视频内容多模态提取工具本地 Web 服务（0.1.3-alpha.2）
 - 仅使用 Python 标准库（ThreadingHTTPServer），严格绑定 127.0.0.1
 - 支持链接直扒（yt-dlp＋B 站多 CDN＋多级树状热评）与本地视频/字幕上传双模式
 - 预留 POST /api/ingest/bilibili 接收队列，并支持 POST /api/ingest/bilibili/run 一键触发提取
@@ -41,6 +41,7 @@ from api_pool import (
 )
 from video_intel_extract import (
     APP_VERSION,
+    HARD_SUB_BAND,
     MAX_COOKIE_FILE_BYTES,
     OCR_BACKEND,
     YTDLP_AVAILABLE,
@@ -59,6 +60,7 @@ from video_intel_extract import (
     inspect_netscape_cookie_file,
     is_bilibili_url,
     merge_timeline_markdown,
+    merge_authoritative_subtitles,
     normalize_video_url,
     polish_subtitles_with_ai,
     run_pipeline,
@@ -267,6 +269,8 @@ def _run_job(job_id: str, params: dict[str, Any]) -> None:
             corner_pixel_mask=params.get("corner_pixel_mask", True),
             export_mode=params.get("export_mode", "compact"),
             max_vlm_batches=params.get("max_vlm_batches", 16),
+            cache_dir=RUNS_DIR / "_stage_cache",
+            asr_language=params.get("asr_language", "auto"),
             vlm_skip_event=vlm_skip_event,
             cancel_event=cancel_event,
             progress_cb=progress_cb_pipeline,
@@ -303,10 +307,12 @@ def _run_job(job_id: str, params: dict[str, Any]) -> None:
                 "subtitles_count": res["subtitles_count"],
                 "soft_subtitles": res.get("soft_subtitles") or [],
                 "hard_subtitles": res.get("hard_subtitles") or [],
+                "asr_subtitles": res.get("asr_subtitles") or [],
+                "asr": res.get("asr") or {},
                 "raw_subtitles": res.get("raw_subtitles") or [],
                 "polished_subtitles": res.get("polished_subtitles") or [],
                 "primary_subtitle_source": res.get("primary_subtitle_source") or "暂无字幕",
-                "sub_band": res.get("sub_band") or [0.82, 0.98],
+                "sub_band": res.get("sub_band") or list(HARD_SUB_BAND),
                 "comments": res.get("comments") or [],
                 "comments_count": res.get("comments_count", 0),
                 "comment_note": comment_note if video_url else "",
@@ -832,7 +838,7 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
             cfg = load_pool_config(POOL_CONFIG_PATH)
             safe = sanitize_pool_for_api(cfg, _POOL_CLIENT.get_cooldowns_snapshot())
             if self.remote:
-                safe = {k: safe[k] for k in ("enabled_count", "vision_enabled_count", "available_count", "vision_available_count", "retry_after_sec") if k in safe}
+                safe = {k: safe[k] for k in ("enabled_count", "vision_enabled_count", "available_count", "vision_available_count", "asr_enabled_count", "asr_available_count", "retry_after_sec") if k in safe}
             self._send_json({"ok": True, **safe})
             return
 
@@ -1131,8 +1137,9 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
                         for s in tdata["subtitles"]
                     ]
                 hard_list = list(tdata.get("hard_subtitles") or [])
+                asr_list = list(tdata.get("asr_subtitles") or [])
                 polished_list = list(tdata.get("polished_subtitles") or [])
-                sb_raw = tdata.get("sub_band") or [0.82, 0.98]
+                sb_raw = tdata.get("sub_band") or list(HARD_SUB_BAND)
                 sub_band = (float(sb_raw[0]), float(sb_raw[1]))
                 primary_source = str(tdata.get("primary_subtitle_source") or "")
                 note = ""
@@ -1174,8 +1181,11 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
                         base_subs = hard_list
                     elif target_src == "soft":
                         base_subs = soft_list
+                    elif target_src == "asr":
+                        base_subs = asr_list
                     else:
-                        base_subs = soft_list if soft_list else hard_list
+                        official_soft = [s for s in soft_list if str(s.get("source") or "") != "soft_ai"]
+                        base_subs = official_soft or asr_list or hard_list or soft_list
                     if not base_subs:
                         self._send_json({"ok": False, "error": "当前暂无可供整理的字幕"}, status=400)
                         return
@@ -1188,9 +1198,10 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
                         log_fn=lambda m: _append_log(job_id, 4, 100, m),
                     )
 
-                raw_primary = soft_list if soft_list else hard_list
-                if not primary_source:
-                    primary_source = "官方/外挂软字幕" if soft_list else ("画面硬字幕 OCR 拆分" if hard_list else "暂无字幕")
+                soft_is_ai_flag = bool(soft_list) and all(str(s.get("source") or "") == "soft_ai" for s in soft_list)
+                raw_primary, primary_source = merge_authoritative_subtitles(
+                    soft_list, hard_list, soft_is_ai=soft_is_ai_flag, subtitle_priority="hard_first", asr_subs=asr_list
+                )
                 sub_items = [
                     SubtitleItem(float(s.get("start_sec", 0.0)), float(s.get("end_sec", 0.0)), str(s.get("text") or ""))
                     for s in soft_list
@@ -1207,6 +1218,7 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
                     source_meta=tdata.get("source_meta"),
                     comments=comments_objs,
                     hard_subtitles=hard_list,
+                    asr_subtitles=asr_list,
                     polished_subtitles=polished_list or None,
                     subtitle_source_label=primary_source,
                     sub_band=sub_band,
@@ -1224,6 +1236,7 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
                         job["result"]["keyframes"] = kfs_ui
                         job["result"]["soft_subtitles"] = soft_list
                         job["result"]["hard_subtitles"] = hard_list
+                        job["result"]["asr_subtitles"] = asr_list
                         job["result"]["raw_subtitles"] = raw_primary
                         job["result"]["polished_subtitles"] = polished_list
                         job["result"]["subtitles_count"] = len(polished_list or raw_primary)
@@ -1238,6 +1251,7 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
                         "note": note,
                         "soft_subtitles": soft_list,
                         "hard_subtitles": hard_list,
+                        "asr_subtitles": asr_list,
                         "raw_subtitles": raw_primary,
                         "polished_subtitles": polished_list,
                         "primary_subtitle_source": primary_source,
@@ -1329,7 +1343,7 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
                     SubtitleItem(float(s.get("start_sec", 0.0)), float(s.get("end_sec", 0.0)), str(s.get("text") or ""))
                     for s in soft_list
                 ]
-                sb_raw = tdata.get("sub_band") or [0.82, 0.98]
+                sb_raw = tdata.get("sub_band") or list(HARD_SUB_BAND)
                 _md_p, _js_p, md_text = merge_timeline_markdown(
                     Path(str(tdata.get("video") or "video.mp4")),
                     kfs_objs,
@@ -1338,6 +1352,7 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
                     source_meta=tdata.get("source_meta"),
                     comments=comments_objs,
                     hard_subtitles=tdata.get("hard_subtitles"),
+                    asr_subtitles=tdata.get("asr_subtitles") or [],
                     polished_subtitles=tdata.get("polished_subtitles") or None,
                     subtitle_source_label=str(tdata.get("primary_subtitle_source") or ""),
                     sub_band=(float(sb_raw[0]), float(sb_raw[1])),

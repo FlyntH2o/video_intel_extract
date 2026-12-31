@@ -1,0 +1,636 @@
+#!/usr/bin/env python3
+"""全链路离线单测：ASR 轮换池、动态抢单、缓存、合并、双轨裁底抽帧与硬字幕隔离（零真实密钥）。"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import tempfile
+import threading
+import time
+import unittest
+import wave
+from collections import Counter
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlparse
+
+import numpy as np
+
+import api_pool as pool
+import asr_router as asr
+import video_intel_extract as video
+
+def _fake_key(label: str, number: int) -> str:
+    return "-".join(("unit", "test", "key", label, f"{number:04d}"))
+
+
+KEY_SLOW = _fake_key("slow", 1)
+KEY_FAST = _fake_key("fast", 2)
+KEY_429 = _fake_key("429", 3)
+KEY_BAD = _fake_key("bad", 4)
+KEY_CF = _fake_key("cf", 5)
+KEY_DG = _fake_key("dg", 6)
+KEY_AA = _fake_key("aa", 7)
+KEY_NONE = _fake_key("none", 8)
+KEY_LOCAL = _fake_key("local", 9)
+KEY_MED = _fake_key("med", 10)
+ALL_KEYS = (KEY_SLOW, KEY_FAST, KEY_429, KEY_BAD, KEY_CF, KEY_DG, KEY_AA, KEY_NONE, KEY_LOCAL, KEY_MED)
+
+
+def make_wav(path: Path, seconds: float = 4.0, sample_rate: int = 16000) -> Path:
+    total = int(seconds * sample_rate)
+    samples = np.zeros(total, dtype=np.float32)
+    for k in range(int(math.ceil(seconds))):
+        start = int((k + 0.15) * sample_rate)
+        end = min(total, start + int(0.35 * sample_rate))
+        if end > start:
+            waves = np.sin(2.0 * math.pi * 440.0 * np.arange(end - start) / sample_rate)
+            samples[start:end] = 0.28 * waves
+    pcm = np.clip(samples * 32767.0, -32767, 32767).astype(np.int16)
+    with wave.open(str(path), "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(sample_rate)
+        wav.writeframes(pcm.tobytes())
+    return path
+
+
+class MockAsrServer:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.calls: list[dict] = []
+        self.counts: Counter = Counter()
+        self.active: Counter = Counter()
+        self.peaks: Counter = Counter()
+        self.schemes: dict[str, set] = {}
+        self.delays = {"slow": 0.12, "med": 0.03, "fast": 0.01}
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt, *args):  # noqa: A002
+                return
+
+            def _auth_key(self) -> tuple[str, str]:
+                raw = str(self.headers.get("Authorization") or "")
+                if raw.lower().startswith("bearer "):
+                    return "bearer", raw[7:].strip()
+                if raw.lower().startswith("token "):
+                    return "token", raw[6:].strip()
+                return ("bare" if raw else "none"), raw.strip()
+
+            def _send(self, code: int, payload: dict, extra: dict | None = None) -> None:
+                raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                for k, v in (extra or {}).items():
+                    self.send_header(k, v)
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def _handle(self, method: str, body: bytes) -> None:
+                scheme, key = self._auth_key()
+                path = urlparse(self.path).path
+                ident = key or "local-anon"
+                with outer.lock:
+                    outer.counts[ident] += 1
+                    outer.active[ident] += 1
+                    outer.peaks[ident] = max(outer.peaks[ident], outer.active[ident])
+                    outer.calls.append({"method": method, "path": path, "key": ident, "scheme": scheme,
+                                        "auth": str(self.headers.get("Authorization") or ""),
+                                        "body_len": len(body), "t": time.monotonic()})
+                    outer.schemes.setdefault(ident, set()).add(scheme)
+                try:
+                    if "slow" in ident:
+                        time.sleep(outer.delays["slow"])
+                    elif "med" in ident:
+                        time.sleep(outer.delays["med"])
+                    elif "fast" in ident or "local" in ident:
+                        time.sleep(outer.delays["fast"])
+                    if ident == KEY_429:
+                        self._send(429, {"error": {"message": f"too many requests for {ident}"}}, {"Retry-After": "1"})
+                        return
+                    if ident == KEY_BAD:
+                        self._send(401, {"error": {"message": f"invalid credential {ident}"}})
+                        return
+                    if path == "/openai/audio/transcriptions":
+                        if ident == KEY_NONE:
+                            self._send(200, {"text": "纯文本短句"})
+                        else:
+                            self._send(200, {"text": "alpha beta", "segments": [
+                                {"start": 0.0, "end": 0.5, "text": "alpha"},
+                                {"start": 0.6, "end": 1.0, "text": "beta"},
+                            ]})
+                        return
+                    if path.startswith("/cf/"):
+                        vtt = ("WEBVTT\n\n00:00:00.000 --> 00:00:00.600\nhello cue\n\n"
+                               "00:00:00.600 --> 00:00:01.000\nsecond cue\n")
+                        self._send(200, {"success": True, "result": {"vtt": vtt, "text": "hello cue second cue"}})
+                        return
+                    if path.startswith("/deepgram/"):
+                        self._send(200, {"results": {"channels": [{"alternatives": [{
+                            "transcript": "Hello world.",
+                            "words": [
+                                {"word": "hello", "punctuated_word": "Hello", "start": 0.0, "end": 0.4},
+                                {"word": "world", "punctuated_word": "world.", "start": 0.5, "end": 1.0},
+                            ],
+                        }]}]}})
+                        return
+                    if path == "/assembly/v2/upload":
+                        self._send(200, {"upload_url": f"{outer.url}/uploaded/audio"})
+                        return
+                    if path == "/assembly/v2/transcript":
+                        self._send(200, {"id": "aa-task-1", "status": "queued"})
+                        return
+                    if path == "/assembly/v2/transcript/aa-task-1":
+                        self._send(200, {"status": "completed", "text": "Assembly words.", "words": [
+                            {"start": 0, "end": 450, "word": "Assembly", "punctuated_word": "Assembly"},
+                            {"start": 500, "end": 900, "word": "words", "punctuated_word": "words."},
+                        ]})
+                        return
+                    self._send(404, {"error": {"message": "not found"}})
+                finally:
+                    with outer.lock:
+                        outer.active[ident] -= 1
+
+            def do_POST(self):  # noqa: N802
+                length = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(length) if length > 0 else b""
+                self._handle("POST", body)
+
+            def do_GET(self):  # noqa: N802
+                self._handle("GET", b"")
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.httpd.daemon_threads = True
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+
+    @property
+    def url(self) -> str:
+        host, port = self.httpd.server_address[:2]
+        return f"http://{host}:{port}"
+
+    def start(self) -> "MockAsrServer":
+        self.thread.start()
+        return self
+
+    def stop(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=3)
+
+
+def make_node(nid: str, key: str, base: str, model: str, *, protocol: str = "openai", provider: str = "custom",
+              ts: str = "segment", conc: int = 1, priority: int = 10, gift: bool = False,
+              language_hint: list[str] | None = None, max_file_bytes: int = 26214400) -> dict:
+    return {
+        "id": nid, "name": nid, "provider": provider, "base_url": base, "api_key": key, "model": model,
+        "capabilities": ["asr"], "protocol": protocol, "timestamp_mode": ts, "max_concurrency": conc,
+        "priority": priority, "enabled": True, "max_file_bytes": max_file_bytes, "max_chunk_seconds": 480,
+        "language_hint": language_hint or ["*"], "is_gift_credit": gift, "thinking_mode": "off",
+    }
+
+
+FAST_OVERRIDES = {"target_sec": 1.2, "min_chunk_sec": 0.8, "max_chunk_sec": 1.6, "overlap_sec": 0.3}
+
+
+class AsrRouterTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.root = Path(cls.tmp.name)
+        cls.server = MockAsrServer().start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.stop()
+        cls.tmp.cleanup()
+
+    def setUp(self):
+        with self.server.lock:
+            self.server.calls.clear()
+            self.server.counts.clear()
+            self.server.active.clear()
+            self.server.peaks.clear()
+            self.server.schemes.clear()
+
+    def _wav(self, name: str, seconds: float = 4.0) -> Path:
+        return make_wav(self.root / name, seconds)
+
+    def _client(self, nodes: list[dict]):
+        return pool.ApiPoolClient(config_data={"global_thinking_mode": "off", "nodes": nodes})
+
+    def test_presets_pool_fields_and_secret_sanitization(self):
+        by_id = {p["id"]: p for p in pool.FREE_API_PRESETS}
+        expected = {"siliconflow-sensevoice", "groq-whisper-turbo", "cloudflare-whisper-turbo",
+                    "deepgram-nova3", "assemblyai-universal2", "local-asr-openai"}
+        self.assertTrue(expected.issubset(by_id))
+        for pid in expected:
+            self.assertFalse(by_id[pid]["enabled"])
+            self.assertIn("asr", by_id[pid]["capabilities"])
+        g = by_id["groq-whisper-turbo"]
+        self.assertEqual((g["rpm_limit"], g["rpd_limit"], g["ash_limit"], g["asd_limit"]), (10, 100, 1800, 7200))
+        self.assertEqual(g["base_url"], "https://api.groq.com/openai/v1")
+        self.assertEqual(g["max_file_bytes"], 25 * 1024 * 1024)
+        self.assertEqual(g["timestamp_mode"], "segment")
+        self.assertEqual(by_id["cloudflare-whisper-turbo"]["protocol"], "native_cloudflare")
+        self.assertEqual(by_id["deepgram-nova3"]["timestamp_mode"], "word")
+        self.assertTrue(by_id["deepgram-nova3"]["is_gift_credit"])
+        self.assertTrue(by_id["assemblyai-universal2"]["is_gift_credit"])
+        self.assertEqual(by_id["siliconflow-sensevoice"]["timestamp_mode"], "none")
+        self.assertEqual(by_id["siliconflow-sensevoice"]["language_hint"], ["zh", "en", "yue", "ja", "ko"])
+        self.assertEqual(by_id["local-asr-openai"]["provider"], "local")
+
+        text_node = pool._normalize_node({"id": "t", "provider": "x", "base_url": "https://one.invalid/v1",
+                                          "model": "m", "capabilities": ["text"], "enabled": True, "api_key": KEY_FAST})
+        self.assertEqual(text_node["capabilities"], ["text"])
+        self.assertEqual(text_node["protocol"], "openai")
+        asr_node = pool._normalize_node({"id": "a", "provider": "deepgram", "base_url": "https://two.invalid/v1",
+                                         "model": "nova-3", "capabilities": ["asr"], "enabled": True,
+                                         "api_key": KEY_DG, "protocol": "native_deepgram", "max_concurrency": 99,
+                                         "timestamp_mode": "bad", "language_hint": "zh, en", "is_gift_credit": 1})
+        self.assertEqual(asr_node["protocol"], "native_deepgram")
+        self.assertEqual(asr_node["max_concurrency"], 16)
+        self.assertEqual(asr_node["timestamp_mode"], "word")
+        self.assertEqual(asr_node["language_hint"], ["zh", "en"])
+        self.assertTrue(asr_node["is_gift_credit"])
+
+        cfg = {"global_thinking_mode": "off", "nodes": [
+            {"id": "a", "name": "asr", "provider": "groq", "base_url": self.server.url + "/openai", "model": "m",
+             "api_key": KEY_FAST, "capabilities": ["asr"], "enabled": True, "protocol": "openai",
+             "timestamp_mode": "segment", "max_concurrency": 2},
+            {"id": "t", "name": "txt", "provider": "x", "base_url": "https://one.invalid/v1", "model": "m",
+             "api_key": KEY_SLOW, "capabilities": ["text"], "enabled": True},
+            {"id": "v", "name": "vis", "provider": "x", "base_url": "https://two.invalid/v1", "model": "m",
+             "api_key": KEY_MED, "capabilities": ["vision"], "enabled": True},
+        ]}
+        safe = pool.sanitize_pool_for_api(cfg)
+        self.assertEqual(safe["asr_available_count"], 1)
+        self.assertEqual(safe["asr_enabled_count"], 1)
+        self.assertEqual(safe["available_count"], 3)
+        self.assertEqual(safe["vision_available_count"], 1)
+        dumped = json.dumps(safe, ensure_ascii=False)
+        for key in (KEY_FAST, KEY_SLOW, KEY_MED):
+            self.assertNotIn(key, dumped)
+        self.assertEqual(safe["nodes"][0]["protocol"], "openai")
+        self.assertEqual(safe["nodes"][0]["max_concurrency"], 2)
+
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "pool.json"
+            saved = pool.save_pool_config(path, cfg)
+            self.assertEqual(pool.load_pool_config(path)["nodes"][0]["timestamp_mode"], "segment")
+            self.assertEqual(saved["nodes"][0]["api_key"], KEY_FAST)
+            outside = dict(cfg)
+            outside["nodes"] = [dict(cfg["nodes"][0], api_key="")]
+            kept = pool.save_pool_config(path, outside)
+            self.assertEqual(kept["nodes"][0]["api_key"], KEY_FAST)
+
+        hidden_mail = "hidden" + chr(64) + "example.invalid"
+        dirty = f"Authorization: Bearer {KEY_FAST} Token {KEY_DG} key={KEY_AA} email {hidden_mail}"
+        clean = pool._sanitize_error_text(dirty, (KEY_FAST, KEY_DG, KEY_AA))
+        for key in (KEY_FAST, KEY_DG, KEY_AA):
+            self.assertNotIn(key, clean)
+        self.assertNotIn(hidden_mail, clean)
+
+    def test_audio_extraction_defaults_silence_and_timestamp_plans(self):
+        src = self._wav("defaults.wav", 6.0)
+        out = self.root / "defaults.mp3"
+        meta = asr.extract_audio_16k_mono_mp3(src, out)
+        self.assertEqual((meta["sample_rate"], meta["channels"], meta["bitrate"]), (16000, 1, 24000))
+        self.assertGreater(out.stat().st_size, 1000)
+        self.assertLess(out.stat().st_size, int(6.5 * 24000 / 8) + 4096)
+        with __import__("av").open(str(out)) as container:
+            stream = container.streams.audio[0]
+            self.assertEqual(int(stream.cctx.rate), 16000)
+            self.assertEqual(stream.cctx.layout.name, "mono")
+
+        timed = asr.plan_chunks(900.0, True)
+        self.assertGreaterEqual(len(timed), 2)
+        for chunk in timed[:-1]:
+            self.assertGreaterEqual(chunk["duration_sec"], 300.0)
+            self.assertLessEqual(chunk["duration_sec"], 480.0)
+        self.assertLessEqual(max(c["duration_sec"] for c in timed), 600.0)
+        self.assertEqual(timed[0]["start_sec"], 0.0)
+        for prev, cur in zip(timed, timed[1:]):
+            self.assertAlmostEqual(prev["end_sec"] - cur["start_sec"], 2.0, delta=0.001)
+            self.assertGreaterEqual(cur["start_sec"], prev["start_sec"])
+
+        short = asr.plan_chunks(120.0, False)
+        for chunk in short[:-1]:
+            self.assertGreaterEqual(chunk["duration_sec"], 30.0)
+            self.assertLessEqual(chunk["duration_sec"], 45.0)
+
+        sr = 16000
+        pcm = 0.2 * np.sin(2.0 * math.pi * 440.0 * np.arange(sr * 80) / sr).astype(np.float32)
+        pcm[int(sr * 38):int(sr * 39.5)] = 0.0
+        gaps = asr._find_silences(pcm, -30.0, 0.45)
+        self.assertTrue(any(abs(a - 38.0) < 0.1 and abs(b - 39.5) < 0.1 for a, b in gaps))
+        plan = asr.plan_chunks(80.0, False, silences=gaps)
+        self.assertLess(abs(plan[0]["end_sec"] - 38.75), 0.15)
+        self.assertAlmostEqual(plan[1]["start_sec"], plan[0]["end_sec"] - 2.0, delta=0.01)
+
+    def test_openai_offsets_and_protocol_variants(self):
+        src = self._wav("protocols.wav", 4.0)
+        cases = [
+            ("groq", make_node("groq", KEY_FAST, self.server.url + "/openai", "whisper", provider="groq"),
+             self.server.url + "/openai", "alpha", 0.0),
+            ("cf", make_node("cf", KEY_CF, self.server.url + "/cf/accounts/acct/ai/run",
+                             "@cf/openai/whisper-large-v3-turbo", protocol="native_cloudflare", provider="cloudflare", ts="vtt"),
+             self.server.url + "/cf/accounts/acct/ai/run", "hello cue", 0.0),
+            ("dg", make_node("dg", KEY_DG, self.server.url + "/deepgram/v1/listen", "nova-3",
+                             protocol="native_deepgram", provider="deepgram", ts="word"),
+             self.server.url + "/deepgram/v1/listen", "Hello world.", 0.0),
+            ("aa", make_node("aa", KEY_AA, self.server.url + "/assembly/v2", "universal-2",
+                             protocol="native_assemblyai", provider="assemblyai", ts="word"),
+             self.server.url + "/assembly/v2", "Assembly words.", 0.0),
+        ]
+        for name, node, _base, expected_text, expected_offset in cases:
+            with self.subTest(name=name):
+                cache = self.root / f"cache_{name}"
+                res = asr.transcribe_with_pool(src, self._client([node]), cache_dir=cache,
+                                               poll_interval=0.01, cooldown_sec=0.05, chunk_overrides=FAST_OVERRIDES)
+                self.assertTrue(res["ok"], res)
+                subs = res["subtitles"]
+                self.assertTrue(subs)
+                self.assertEqual(res["source"], "在线免费 ASR 轮换池")
+                self.assertTrue(any(expected_text in s["text"] for s in subs), subs)
+                self.assertAlmostEqual(subs[0]["start_sec"], expected_offset, delta=0.01)
+                # 至少有一个非首块片段严格落在块偏移之后，证明偏移加法生效。
+                self.assertTrue(any(s["start_sec"] >= 0.85 for s in subs), subs)
+                dumped = json.dumps(res, ensure_ascii=False)
+                for key in ALL_KEYS:
+                    self.assertNotIn(key, dumped)
+                # 缓存键只包含音频哈希与毫秒区间，不含供应商/模型。
+                files = list((cache / "asr_chunks").rglob("*.json"))
+                self.assertTrue(files)
+                for fp in files:
+                    rel = fp.relative_to(cache).as_posix()
+                    self.assertNotIn("groq", rel)
+                    self.assertNotIn("nova-3", rel)
+                    self.assertRegex(fp.name, r"^\d{10}_\d{10}\.json$")
+        self.assertIn("bearer", self.server.schemes.get(KEY_CF, set()))
+        self.assertIn("token", self.server.schemes.get(KEY_DG, set()))
+        self.assertIn("bare", self.server.schemes.get(KEY_AA, set()))
+        # 每个请求都带鉴权，且 CF/DG 路径正确。
+        self.assertTrue(any(c["path"].startswith("/cf/accounts/acct/ai/run/@cf/") for c in self.server.calls))
+        self.assertTrue(any(c["path"] == "/deepgram/v1/listen" for c in self.server.calls))
+
+    def test_untimed_short_chunks_and_local_endpoint(self):
+        src = self._wav("untimed.wav", 3.0)
+        node = make_node("sense", KEY_NONE, self.server.url + "/openai", "FunAudioLLM/SenseVoiceSmall",
+                         provider="siliconflow", ts="none")
+        cache = self.root / "cache_untimed"
+        res = asr.transcribe_with_pool(src, self._client([node]), cache_dir=cache,
+                                       chunk_overrides={"target_sec": 1.0, "min_chunk_sec": 0.7,
+                                                        "max_chunk_sec": 1.2, "overlap_sec": 0.25})
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["stats"]["plans"].get("short"), res["stats"]["total_chunks"])
+        self.assertGreaterEqual(res["stats"]["network_calls"], 2)
+        # 重叠前缀去重：相同文本的短块不能原样堆叠（模拟端点每块返回同一句）。
+        self.assertGreaterEqual(len(res["subtitles"]), 1)
+        self.assertEqual(len({s["text"] for s in res["subtitles"]}), 1)
+        self.assertTrue(all(s["end_sec"] > s["start_sec"] for s in res["subtitles"]))
+
+        local = make_node("local", "", self.server.url + "/openai", "local-whisper", provider="local", ts="segment", conc=1)
+        res2 = asr.transcribe_with_pool(src, self._client([local]), cache_dir=self.root / "cache_local",
+                                        chunk_overrides=FAST_OVERRIDES)
+        self.assertTrue(res2["ok"], res2)
+        self.assertTrue(res2["subtitles"])
+
+    def test_dynamic_grab_and_node_concurrency_locks(self):
+        src = self._wav("dynamic.wav", 8.0)
+        slow = make_node("slow-node", KEY_SLOW, self.server.url + "/openai", "whisper-slow",
+                         conc=1, priority=10, provider="groq")
+        fast = make_node("fast-node", KEY_FAST, self.server.url + "/openai", "whisper-fast",
+                         conc=2, priority=20, provider="groq")
+        res = asr.transcribe_with_pool(src, self._client([slow, fast]), cache_dir=self.root / "cache_dynamic",
+                                       max_global_concurrency=6, cooldown_sec=0.05,
+                                       chunk_overrides=FAST_OVERRIDES)
+        self.assertTrue(res["ok"], res)
+        with self.server.lock:
+            slow_calls = self.server.counts[KEY_SLOW]
+            fast_calls = self.server.counts[KEY_FAST]
+            slow_peak = self.server.peaks[KEY_SLOW]
+            fast_peak = self.server.peaks[KEY_FAST]
+        self.assertGreater(fast_calls, slow_calls, (slow_calls, fast_calls))
+        self.assertEqual(slow_peak, 1)
+        self.assertLessEqual(fast_peak, 2)
+        stats = res["stats"]
+        self.assertLessEqual(stats["global_peak_concurrency"], 6)
+        self.assertGreaterEqual(stats["global_peak_concurrency"], 2)
+        self.assertLessEqual(stats["node_peak_concurrency"]["fast-node"], 2)
+        self.assertEqual(stats["node_peak_concurrency"]["slow-node"], 1)
+
+    def test_429_failover_cooldown_and_no_secret_leak(self):
+        src = self._wav("failover.wav", 5.0)
+        bad = make_node("rate-limited", KEY_429, self.server.url + "/openai", "whisper-rate",
+                        conc=1, priority=1, provider="groq")
+        healthy = make_node("healthy", KEY_FAST, self.server.url + "/openai", "whisper-ok",
+                            conc=2, priority=20, provider="groq")
+        res = asr.transcribe_with_pool(src, self._client([bad, healthy]), cache_dir=self.root / "cache_failover",
+                                       max_retries=2, cooldown_sec=0.2, chunk_overrides=FAST_OVERRIDES)
+        self.assertTrue(res["ok"], res)
+        with self.server.lock:
+            bad_calls = self.server.counts[KEY_429]
+            healthy_calls = self.server.counts[KEY_FAST]
+        self.assertGreaterEqual(bad_calls, 1)
+        self.assertLessEqual(bad_calls, 2, "429 冷却期内不应继续打同一节点")
+        self.assertEqual(healthy_calls, res["stats"]["total_chunks"])
+        blob = json.dumps(res, ensure_ascii=False)
+        for key in ALL_KEYS:
+            self.assertNotIn(key, blob)
+        self.assertTrue(any("HTTP 429" in e for e in res["stats"]["node_errors"]))
+
+        only_bad = asr.transcribe_with_pool(src, self._client([bad]), cache_dir=self.root / "cache_only_bad",
+                                            max_retries=1, cooldown_sec=0.05, chunk_overrides=FAST_OVERRIDES)
+        self.assertFalse(only_bad["ok"])
+        blob = json.dumps(only_bad, ensure_ascii=False)
+        for key in ALL_KEYS:
+            self.assertNotIn(key, blob)
+
+        unauthorized = asr.transcribe_with_pool(src, self._client([
+            make_node("bad-auth", KEY_BAD, self.server.url + "/openai", "whisper-bad", priority=1)
+        ]), cache_dir=self.root / "cache_bad_auth", max_retries=0, cooldown_sec=0.05, chunk_overrides=FAST_OVERRIDES)
+        self.assertFalse(unauthorized["ok"])
+        self.assertNotIn(KEY_BAD, json.dumps(unauthorized, ensure_ascii=False))
+
+    def test_cache_reuse_across_nodes_and_audio_stage(self):
+        src = self._wav("cache.wav", 4.0)
+        node_a = make_node("a", KEY_FAST, self.server.url + "/openai", "model-a", provider="groq")
+        cache = self.root / "cache_shared"
+        first = asr.transcribe_with_pool(src, self._client([node_a]), cache_dir=cache, chunk_overrides=FAST_OVERRIDES)
+        self.assertTrue(first["ok"], first)
+        first_calls = len(self.server.calls)
+        self.assertGreater(first["stats"]["network_calls"], 0)
+        self.assertFalse(first["stats"]["audio_cached"])
+
+        node_b = make_node("b", KEY_FAST, self.server.url + "/openai", "different-model", provider="local", ts="segment")
+        second = asr.transcribe_with_pool(src, self._client([node_b]), cache_dir=cache, chunk_overrides=FAST_OVERRIDES)
+        self.assertTrue(second["ok"], second)
+        self.assertEqual(len(self.server.calls), first_calls)
+        self.assertEqual(second["stats"]["network_calls"], 0)
+        self.assertGreater(second["stats"]["cache_hits"], 0)
+        self.assertTrue(second["stats"]["audio_cached"])
+        self.assertEqual([s["text"] for s in first["subtitles"]], [s["text"] for s in second["subtitles"]])
+        self.assertEqual(cache.exists(), True)
+        for fp in (cache / "asr_chunks").rglob("*.json"):
+            self.assertRegex(fp.name, r"^\d{10}_\d{10}\.json$")
+
+    def test_language_admission_and_gift_overflow_priority(self):
+        src = self._wav("lang.wav", 2.0)
+        zh_only = make_node("zh", KEY_FAST, self.server.url + "/openai", "zh-model", language_hint=["zh", "en"])
+        wrong = asr.transcribe_with_pool(src, self._client([zh_only]), cache_dir=self.root / "cache_fr",
+                                         language="fr", chunk_overrides=FAST_OVERRIDES)
+        self.assertFalse(wrong["ok"])
+        self.assertEqual(len(self.server.calls), 0)
+        ok = asr.transcribe_with_pool(src, self._client([zh_only]), cache_dir=self.root / "cache_zh",
+                                      language="zh-en", chunk_overrides=FAST_OVERRIDES)
+        self.assertTrue(ok["ok"], ok)
+
+        normal = make_node("normal", KEY_FAST, self.server.url + "/openai", "normal", conc=2, priority=200)
+        gift = make_node("gift", KEY_SLOW, self.server.url + "/openai", "gift", conc=2, priority=1,
+                         provider="deepgram", gift=True)
+        res = asr.transcribe_with_pool(src, self._client([gift, normal]), cache_dir=self.root / "cache_gift",
+                                       max_global_concurrency=2, chunk_overrides=FAST_OVERRIDES)
+        self.assertTrue(res["ok"], res)
+        # 只有 2 个 worker 且普通节点容量足够时，赠金节点不应抢占。
+        self.assertEqual(self.server.counts[KEY_SLOW], 0)
+        self.assertGreaterEqual(self.server.counts[KEY_FAST], 1)
+
+    def test_70_percent_time_dedup_and_untimed_overlap_trim(self):
+        chunks = [{"start_sec": 100.0, "duration_sec": 20.0, "overlap_prev_sec": 0.0}]
+        results = {0: {"timed": True, "segments": [
+            {"start": 1.0, "end": 5.0, "text": "Hello, 世界！"},
+            {"start": 2.0, "end": 4.0, "text": "hello 世界"},
+            {"start": 6.0, "end": 9.0, "text": "unique line."},
+        ], "text": ""}}
+        merged = asr.merge_chunk_results(chunks, results)
+        self.assertEqual([s["text"] for s in merged], ["Hello, 世界！", "unique line."])
+        self.assertAlmostEqual(merged[0]["start_sec"], 101.0, places=3)
+
+        # 时间交集为较短段 50% 时不去重。
+        results2 = {0: {"timed": True, "segments": [
+            {"start": 0.0, "end": 2.0, "text": "same words"},
+            {"start": 1.0, "end": 4.0, "text": "same words"},
+        ], "text": ""}}
+        merged2 = asr.merge_chunk_results([{"start_sec": 0.0, "duration_sec": 10.0}], results2)
+        self.assertEqual(len(merged2), 2)
+
+        untimed_chunks = [
+            {"start_sec": 0.0, "duration_sec": 40.0, "overlap_prev_sec": 0.0},
+            {"start_sec": 38.0, "duration_sec": 40.0, "overlap_prev_sec": 2.0},
+            {"start_sec": 76.0, "duration_sec": 20.0, "overlap_prev_sec": 2.0},
+        ]
+        untimed_results = {0: {"timed": False, "text": "第一句话说完了，重叠开头", "segments": []},
+                           1: {"timed": False, "text": "重叠开头第二句话继续", "segments": []},
+                           2: {"timed": False, "text": "第三句话收尾", "segments": []}}
+        merged3 = asr.merge_chunk_results(untimed_chunks, untimed_results)
+        self.assertTrue(merged3[1]["text"].startswith("第二句话"), merged3)
+        self.assertNotIn("重叠开头", merged3[1]["text"])
+        self.assertAlmostEqual(merged3[1]["start_sec"], 40.0, places=3)
+        self.assertEqual(len(merged3), 3)
+
+    def test_hard_subtitle_isolation_and_priority_lock(self):
+        bottom_noise = {"text": "自动连播 接下来播放 清晰度", "x_min": 0.2, "x_max": 0.8,
+                        "y_min": 0.90, "y_max": 0.94, "score": 0.99, "angle_deg": 0.0, "source_height": 1080}
+        top_content = {"text": "本页要点：季度营收", "x_min": 0.15, "x_max": 0.7,
+                       "y_min": 0.20, "y_max": 0.30, "score": 0.95, "angle_deg": 0.0, "source_height": 1080}
+        dialogue = {"text": "这是一句真正的人工硬字幕", "x_min": 0.3, "x_max": 0.7,
+                    "y_min": 0.86, "y_max": 0.92, "score": 0.95, "angle_deg": 0.0, "source_height": 1080}
+        frames = [{"timestamp_sec": i * 1.0, "ocr_boxes_detail": [dict(bottom_noise), dict(top_content), dict(dialogue)]}
+                  for i in range(6)]
+        stats: dict = {}
+        hard = video.split_ocr_subtitle_and_screen(frames, sub_band=video.HARD_SUB_BAND, stats_out=stats)
+        self.assertTrue(hard)
+        self.assertTrue(all("人工硬字幕" in h["text"] for h in hard))
+        for fr in frames:
+            self.assertIn("季度营收", fr["screen_text"])
+            self.assertNotIn("自动连播", fr["screen_text"])
+            self.assertNotIn("清晰度", fr["screen_text"])
+            self.assertNotIn("自动连播", fr["subtitle_text"])
+        self.assertTrue(stats["bottom_band_isolated"])
+        # 没有可靠台词时，底部候选也绝不回流 screen_text。
+        frames2 = [{"timestamp_sec": 0.0, "ocr_boxes_detail": [dict(dialogue), dict(top_content)]}]
+        video.split_ocr_subtitle_and_screen(frames2, sub_band=video.HARD_SUB_BAND)
+        self.assertNotIn("人工硬字幕", frames2[0]["screen_text"])
+        self.assertIn("季度营收", frames2[0]["screen_text"])
+
+        soft = {"start_sec": 1.0, "end_sec": 2.0, "start_str": "00:01", "end_str": "00:02",
+                "text": "official", "source": "soft_official"}
+        ai = {"start_sec": 1.0, "end_sec": 2.0, "start_str": "00:01", "end_str": "00:02",
+              "text": "ai", "source": "soft_ai"}
+        hard_s = {"start_sec": 1.0, "end_sec": 2.0, "start_str": "00:01", "end_str": "00:02",
+                  "text": "hard", "source": "ocr_hard"}
+        asr_s = {"start_sec": 1.0, "end_sec": 2.0, "start_str": "00:01", "end_str": "00:02",
+                 "text": "asr", "source": "asr_pool"}
+        self.assertEqual(video.merge_authoritative_subtitles([soft, ai], [hard_s], soft_is_ai=False, asr_subs=[asr_s]),
+                         ([soft, ai], "官方人工软字幕"))
+        self.assertEqual(video.merge_authoritative_subtitles([ai], [hard_s], soft_is_ai=True, asr_subs=[asr_s]),
+                         ([asr_s], "在线免费 ASR 轮换池"))
+        combined, label = video.merge_authoritative_subtitles([ai], [hard_s], soft_is_ai=True, asr_subs=[])
+        self.assertEqual(label, "画面硬字幕优先（AI 软字幕补漏）")
+        self.assertEqual(combined[0]["text"], "hard")
+        self.assertEqual(video.merge_authoritative_subtitles([], [], asr_subs=[asr_s]), ([asr_s], "在线免费 ASR 轮换池"))
+        self.assertEqual(video.merge_authoritative_subtitles([], [hard_s]), ([hard_s], "净化底部硬字幕 OCR"))
+        self.assertEqual(video.merge_authoritative_subtitles([ai], [], soft_is_ai=True), ([ai], "平台 AI 软字幕"))
+
+    def test_keyframe_crop_resists_rolling_bottom_and_caches(self):
+        import cv2
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rolling = root / "rolling.mp4"
+            writer = cv2.VideoWriter(str(rolling), cv2.VideoWriter_fourcc(*"mp4v"), 20.0, (320, 180))
+            self.assertTrue(writer.isOpened())
+            for i in range(80):
+                frame = np.full((180, 320, 3), 210, dtype=np.uint8)
+                cv2.rectangle(frame, (30, 25), (290, 120), (120, 160, 200), -1)
+                # 底部 25% 每 2 帧滚动一次高对比字幕条，模拟持续滚动字幕。
+                bar = 255 if (i // 2) % 2 == 0 else 0
+                x0 = (i * 13) % 120
+                cv2.rectangle(frame, (x0, 136), (x0 + 170, 172), (bar, bar, bar), -1)
+                writer.write(frame)
+            writer.release()
+            cache = root / "cache"
+            stats: dict = {}
+            kfs = video.extract_keyframes(rolling, root / "out1", sample_fps=2.0, min_gap_sec=0.4,
+                                          cache_dir=cache, stats_out=stats)
+            self.assertTrue(kfs)
+            self.assertLessEqual(len(kfs), 2, f"底部滚动字幕不应炸出大量重复帧: {len(kfs)}")
+            self.assertEqual(stats["scene_cuts"], [])
+            self.assertAlmostEqual(stats["roi_bottom_ratio"], 0.22, places=3)
+            self.assertFalse(stats["cache_hit"])
+
+            stats2: dict = {}
+            kfs2 = video.extract_keyframes(rolling, root / "out2", sample_fps=2.0, min_gap_sec=0.4,
+                                           cache_dir=cache, stats_out=stats2)
+            self.assertTrue(stats2["cache_hit"])
+            self.assertEqual([k.timestamp_sec for k in kfs2], [k.timestamp_sec for k in kfs])
+            self.assertTrue(all(Path(k.frame_path).is_file() for k in kfs2))
+            self.assertTrue(all(Path(k.frame_path).parent == root / "out2" / "frames" for k in kfs2))
+
+            # 静态 PPT：上半主画面后段新增一块内容，低阈值增量帧差应捕获而不漏帧。
+            slides = root / "slides.mp4"
+            writer = cv2.VideoWriter(str(slides), cv2.VideoWriter_fourcc(*"mp4v"), 20.0, (320, 180))
+            self.assertTrue(writer.isOpened())
+            for i in range(80):
+                frame = np.full((180, 320, 3), 235, dtype=np.uint8)
+                cv2.rectangle(frame, (20, 20), (120, 80), (40, 80, 160), -1)
+                if i >= 30:
+                    cv2.rectangle(frame, (140, 90), (300, 130), (20, 20, 20), -1)
+                writer.write(frame)
+            writer.release()
+            kfs3 = video.extract_keyframes(slides, root / "out3", sample_fps=2.0, diff_threshold=0.12,
+                                           min_gap_sec=0.4, static_diff_threshold=0.02, cache_dir=root / "cache2")
+            stamps = [k.timestamp_sec for k in kfs3]
+            self.assertGreaterEqual(len(kfs3), 2, stamps)
+            self.assertTrue(any(1.4 <= t <= 2.2 for t in stamps), stamps)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

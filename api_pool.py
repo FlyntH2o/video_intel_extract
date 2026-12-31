@@ -103,10 +103,120 @@ FREE_API_PRESETS: list[dict[str, Any]] = [
         "enabled": False,
         "priority": 90,
     },
+    {
+        "id": "siliconflow-sensevoice",
+        "name": "硅基流动 SenseVoice（FunAudioLLM/SenseVoiceSmall）",
+        "provider": "siliconflow",
+        "base_url": "https://api.siliconflow.cn/v1",
+        "model": "FunAudioLLM/SenseVoiceSmall",
+        "capabilities": ["asr"],
+        "protocol": "openai",
+        "max_concurrency": 2,
+        "max_file_bytes": 52428800,
+        "timestamp_mode": "none",
+        "max_chunk_seconds": 40,
+        "language_hint": ["zh", "en", "yue", "ja", "ko"],
+        "thinking_mode": "off",
+        "enabled": False,
+        "priority": 110,
+    },
+    {
+        "id": "groq-whisper-turbo",
+        "name": "Groq Whisper（whisper-large-v3-turbo）",
+        "provider": "groq",
+        "base_url": "https://api.groq.com/openai/v1",
+        "model": "whisper-large-v3-turbo",
+        "capabilities": ["asr"],
+        "protocol": "openai",
+        "max_concurrency": 2,
+        "rpm_limit": 10,
+        "rpd_limit": 100,
+        "ash_limit": 1800,
+        "asd_limit": 7200,
+        "max_file_bytes": 26214400,
+        "timestamp_mode": "segment",
+        "max_chunk_seconds": 480,
+        "language_hint": ["*"],
+        "thinking_mode": "off",
+        "enabled": False,
+        "priority": 120,
+    },
+    {
+        "id": "cloudflare-whisper-turbo",
+        "name": "Cloudflare Workers AI Whisper（large-v3-turbo）",
+        "provider": "cloudflare",
+        "base_url": "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run",
+        "model": "@cf/openai/whisper-large-v3-turbo",
+        "capabilities": ["asr"],
+        "protocol": "native_cloudflare",
+        "max_concurrency": 2,
+        "max_file_bytes": 26214400,
+        "timestamp_mode": "vtt",
+        "max_chunk_seconds": 480,
+        "language_hint": ["*"],
+        "thinking_mode": "off",
+        "enabled": False,
+        "priority": 130,
+    },
+    {
+        "id": "local-asr-openai",
+        "name": "本地 OpenAI 兼容听写外挂",
+        "provider": "local",
+        "base_url": "http://127.0.0.1:8000/v1",
+        "model": "",
+        "capabilities": ["asr"],
+        "protocol": "openai",
+        "max_concurrency": 1,
+        "max_file_bytes": 104857600,
+        "timestamp_mode": "segment",
+        "max_chunk_seconds": 480,
+        "language_hint": ["*"],
+        "thinking_mode": "off",
+        "enabled": False,
+        "priority": 160,
+    },
+    {
+        "id": "deepgram-nova3",
+        "name": "Deepgram Nova-3（赠金溢出）",
+        "provider": "deepgram",
+        "base_url": "https://api.deepgram.com/v1/listen",
+        "model": "nova-3",
+        "capabilities": ["asr"],
+        "protocol": "native_deepgram",
+        "max_concurrency": 3,
+        "max_file_bytes": 104857600,
+        "timestamp_mode": "word",
+        "max_chunk_seconds": 480,
+        "language_hint": ["*"],
+        "is_gift_credit": True,
+        "thinking_mode": "off",
+        "enabled": False,
+        "priority": 310,
+    },
+    {
+        "id": "assemblyai-universal2",
+        "name": "AssemblyAI Universal-2（赠金溢出）",
+        "provider": "assemblyai",
+        "base_url": "https://api.assemblyai.com/v2",
+        "model": "universal-2",
+        "capabilities": ["asr"],
+        "protocol": "native_assemblyai",
+        "max_concurrency": 3,
+        "max_file_bytes": 104857600,
+        "timestamp_mode": "word",
+        "max_chunk_seconds": 480,
+        "language_hint": ["*"],
+        "is_gift_credit": True,
+        "thinking_mode": "off",
+        "enabled": False,
+        "priority": 320,
+    },
 ]
 
 _VALID_THINKING_MODES = {"off", "on", "auto"}
-_VALID_CAPS = {"text", "vision"}
+_VALID_CAPS = {"text", "vision", "asr"}
+_VALID_ASR_PROTOCOLS = {"openai", "native_cloudflare", "native_deepgram", "native_assemblyai"}
+_VALID_TIMESTAMP_MODES = {"word", "segment", "vtt", "none"}
 
 
 def _sanitize_error_text(text: str, secrets: tuple[str, ...] = ()) -> str:
@@ -117,6 +227,7 @@ def _sanitize_error_text(text: str, secrets: tuple[str, ...] = ()) -> str:
             safe = safe.replace(secret, "[REDACTED]")
     safe = re.sub(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "[email]", safe)
     safe = re.sub(r"(?i)\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{4,}", "Bearer [REDACTED]", safe)
+    safe = re.sub(r"(?i)\btoken\s+[A-Za-z0-9._~+/=-]{4,}", "Token [REDACTED]", safe)
     safe = re.sub(r"(?i)\b(?:AQ\.|AIza|sk-|hf_|ghp_|github_pat_|xox[baprs]-)[A-Za-z0-9._~+/=-]{4,}", "[REDACTED]", safe)
     safe = re.sub(r"(?i)((?:x-goog-api-key|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|authorization|token|secret|cookie)\s*[:=]\s*)[^\s,;]+", r"\1[REDACTED]", safe)
     safe = re.sub(r"(?i)([?&](?:key|api_key|token|access_token)=)[^&\s]+", r"\1[REDACTED]", safe)
@@ -299,10 +410,36 @@ def _normalize_node(raw: dict[str, Any], fallback_priority: int = 50) -> dict[st
         prio = int(raw.get("priority", fallback_priority))
     except (TypeError, ValueError):
         prio = fallback_priority
+    provider = str(raw.get("provider") or "custom").strip().lower()[:32]
+    protocol = str(raw.get("protocol") or "").strip().lower()
+    if protocol not in _VALID_ASR_PROTOCOLS:
+        protocol = {"cloudflare": "native_cloudflare", "deepgram": "native_deepgram",
+                    "assemblyai": "native_assemblyai"}.get(provider, "openai")
+    default_ts = {"native_cloudflare": "vtt", "native_deepgram": "word",
+                  "native_assemblyai": "word"}.get(protocol, "segment")
+    timestamp_mode = str(raw.get("timestamp_mode") or default_ts).strip().lower()
+    if timestamp_mode not in _VALID_TIMESTAMP_MODES:
+        timestamp_mode = default_ts
+
+    def _bounded_int(key: str, default: int, lo: int, hi: int) -> int:
+        try:
+            return max(lo, min(hi, int(raw.get(key, default))))
+        except (TypeError, ValueError):
+            return default
+
+    hint_raw = raw.get("language_hint")
+    if isinstance(hint_raw, str):
+        hint_raw = re.split(r"[\s,;/]+", hint_raw)
+    if isinstance(hint_raw, list):
+        hints = [str(x).strip().lower() for x in hint_raw if str(x).strip()][:24]
+    else:
+        hints = []
+    if not hints:
+        hints = ["*"]
     return {
         "id": nid,
         "name": str(raw.get("name") or nid).strip()[:80],
-        "provider": str(raw.get("provider") or "custom").strip().lower()[:32],
+        "provider": provider,
         "base_url": str(raw.get("base_url") or "").strip()[:300],
         "api_key": str(raw.get("api_key") or "").strip(),
         "model": str(raw.get("model") or "").strip()[:120],
@@ -310,6 +447,17 @@ def _normalize_node(raw: dict[str, Any], fallback_priority: int = 50) -> dict[st
         "thinking_mode": tmode,
         "enabled": bool(raw.get("enabled", False)),
         "priority": max(1, min(999, prio)),
+        "protocol": protocol,
+        "max_concurrency": _bounded_int("max_concurrency", 1, 1, 16),
+        "rpm_limit": _bounded_int("rpm_limit", 0, 0, 1000000),
+        "rpd_limit": _bounded_int("rpd_limit", 0, 0, 10000000),
+        "ash_limit": _bounded_int("ash_limit", 0, 0, 100000000),
+        "asd_limit": _bounded_int("asd_limit", 0, 0, 1000000000),
+        "max_file_bytes": _bounded_int("max_file_bytes", 26214400, 1048576, 1073741824),
+        "max_chunk_seconds": _bounded_int("max_chunk_seconds", 480 if timestamp_mode != "none" else 40, 30, 600),
+        "timestamp_mode": timestamp_mode,
+        "language_hint": hints,
+        "is_gift_credit": bool(raw.get("is_gift_credit", False)),
     }
 
 
@@ -436,6 +584,17 @@ def sanitize_pool_for_api(cfg: dict[str, Any], cooldown_map: dict[str, float] | 
                 "has_key": bool(raw_key),
                 "masked_key": mask_api_key(raw_key),
                 "cooldown_sec": cooldown_left,
+                "protocol": n.get("protocol", "openai"),
+                "max_concurrency": int(n.get("max_concurrency", 1)),
+                "rpm_limit": int(n.get("rpm_limit", 0)),
+                "rpd_limit": int(n.get("rpd_limit", 0)),
+                "ash_limit": int(n.get("ash_limit", 0)),
+                "asd_limit": int(n.get("asd_limit", 0)),
+                "max_file_bytes": int(n.get("max_file_bytes", 26214400)),
+                "max_chunk_seconds": int(n.get("max_chunk_seconds", 480)),
+                "timestamp_mode": n.get("timestamp_mode", "segment"),
+                "language_hint": list(n.get("language_hint") or ["*"]),
+                "is_gift_credit": bool(n.get("is_gift_credit", False)),
             }
         )
     # 启用计数保留给旧客户端。指示灯只统计配置完整、未冷却的节点。
@@ -445,6 +604,7 @@ def sanitize_pool_for_api(cfg: dict[str, Any], cooldown_map: dict[str, float] | 
     return {
         "available_count": len(ready),
         "vision_available_count": sum("vision" in n["capabilities"] for n in ready),
+        "asr_available_count": sum("asr" in n["capabilities"] for n in ready),
         "retry_after_sec": min((n["cooldown_sec"] for n in configured if n["cooldown_sec"]), default=0),
         "global_thinking_mode": cfg.get("global_thinking_mode", "off"),
         "nodes": safe_nodes,
@@ -453,6 +613,11 @@ def sanitize_pool_for_api(cfg: dict[str, Any], cooldown_map: dict[str, float] | 
             1
             for x in safe_nodes
             if x["enabled"] and "vision" in (x.get("capabilities") or []) and (x["has_key"] or x["provider"] == "local")
+        ),
+        "asr_enabled_count": sum(
+            1
+            for x in safe_nodes
+            if x["enabled"] and "asr" in (x.get("capabilities") or []) and (x["has_key"] or x["provider"] == "local")
         ),
         "presets": FREE_API_PRESETS,
     }

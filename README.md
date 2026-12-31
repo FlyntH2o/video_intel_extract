@@ -6,7 +6,7 @@
 
 **本地优先、极度省词元的视频多模态省流工作台 —— 把长视频压成图文时间轴与精华热评**
 
-[![Version](https://img.shields.io/badge/Version-0.1.3--alpha.1-6366f1?style=flat-square)](#快速开始)
+[![Version](https://img.shields.io/badge/Version-0.1.3--alpha.2-6366f1?style=flat-square)](#快速开始)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-38bdf8?style=flat-square)](#快速开始)
 [![Mode](https://img.shields.io/badge/Local--First-Zero%20Telemetry-10b981?style=flat-square)](#隐私与安全)
 [![Suite](https://img.shields.io/badge/HaGemini%20Suite-HaTLDW-818cf8?style=flat-square)](#致谢与免责声明)
@@ -32,6 +32,13 @@
 </div>
 
 ---
+
+## 0.1.3-alpha.2 纯后端更新
+
+- 抽帧升级为 PyAV 容器时间戳解码与 PySceneDetect 裁底切变检测：切变与帧差仅计算去掉底部 20%–25% 后的上半主画面，静态 PPT 用低阈值增量帧差辅检；底部字幕带只写硬字幕列表，非台词底栏杂字直接丢弃，不再回流画面要点。
+- API 池新增 `asr` 听写能力与 6 组默认关闭的免费/外挂预设（硅基流动 SenseVoice、Groq Whisper Turbo、Cloudflare Whisper Turbo、Deepgram Nova-3 赠金溢出、AssemblyAI Universal-2 赠金溢出、本地 OpenAI 兼容端点）；`/api/pool` 同步输出 `asr_available_count` / `asr_enabled_count`，鉴权头一律使用不随重定向转发的请求头并脱敏错误文本。
+- 新增 `asr_router.py`：16 kHz 单声道 24 kbps MP3 静音切片（默认 2s 重叠）、时戳节点 5–8 分钟长块、无时戳节点 30–45 秒短块、共享待办队列 + 节点级信号量 + 全局并发不超过 6 的动态抢单、429/5xx/超时冷却与自动退回队列、按 `(source_audio_sha256, start_ms, end_ms)` 复用的通用切片缓存、确定性偏移合并与 70% 时间交集去重。
+- 字幕优先级锁死为：人工官方软字幕 ＞ 在线 ASR 轮换池 ＞ 净化底部硬字幕 OCR ＞ 平台 AI 软字幕；音轨、切片听写与抽帧产物均支持阶段缓存复用，既有 AI 整理字幕入口继续兼容。
 
 ## 0.1.1 纯后端更新
 
