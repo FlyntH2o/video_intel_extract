@@ -6,7 +6,7 @@
 
 **本地优先、极度省词元的视频多模态省流工作台 —— 把长视频压成图文时间轴与精华热评**
 
-[![Version](https://img.shields.io/badge/Version-0.1.2--alpha.3-6366f1?style=flat-square)](#快速开始)
+[![Version](https://img.shields.io/badge/Version-0.1.2--alpha.4-6366f1?style=flat-square)](#快速开始)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-38bdf8?style=flat-square)](#快速开始)
 [![Mode](https://img.shields.io/badge/Local--First-Zero%20Telemetry-10b981?style=flat-square)](#隐私与安全)
 [![Suite](https://img.shields.io/badge/HaGemini%20Suite-HaTLDW-818cf8?style=flat-square)](#致谢与免责声明)

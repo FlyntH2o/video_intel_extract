@@ -1,4 +1,4 @@
-const cacheName = 'vie-shell-0.1.2-alpha3-v1';
+const cacheName = 'vie-shell-0.1.2-alpha4-v1';
 self.addEventListener('install', event => event.waitUntil(self.skipWaiting()));
 
 // 旧页面没有更新监听器。只迁移本机、无任务、无查询参数的旧工作台。

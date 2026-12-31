@@ -81,7 +81,7 @@ class BrowserReview(unittest.TestCase):
         if path in ("", "app.js", "app.css"):
             route.fulfill(path=WEB / (path or "index.html"))
         elif path == "api/health":
-            route.fulfill(json={"ok": True, "version": "0.1.2-alpha.3", "ytdlp_available": True, "ocr_backend": "rapidocr", "ocr_device": "DirectML GPU"})
+            route.fulfill(json={"ok": True, "version": "0.1.2-alpha.4", "ytdlp_available": True, "ocr_backend": "rapidocr", "ocr_device": "DirectML GPU"})
         elif path == "api/pool":
             route.fulfill(json={"ok": True, "nodes": [], "available_count": 1, "vision_available_count": 1})
         elif path == "api/extract":
@@ -182,7 +182,7 @@ class BrowserReview(unittest.TestCase):
         from threading import Thread
         import mimetypes
         old, down, count = True, False, 1
-        version = '0.1.2-alpha.3'
+        version = '0.1.2-alpha.4'
         old_worker = b"""self.oninstall=e=>e.waitUntil(caches.open('vie-shell-alpha10-v1')
           .then(c=>c.put('/',new Response('stale alpha.10'))));
           self.onactivate=e=>e.waitUntil(self.clients.claim());"""
@@ -250,7 +250,7 @@ class BrowserReview(unittest.TestCase):
                 for page in pages:
                     self.assertEqual(page.evaluate('window.checks')[2]['percent'],42)
                 self.assertFalse([k for k in a.evaluate('caches.keys()') if k.startswith('vie-shell-')])
-                self.assertIn("vie-shell-0.1.2-alpha3-v1", a.request.get(base + "sw.js").text())
+                self.assertIn("vie-shell-0.1.2-alpha4-v1", a.request.get(base + "sw.js").text())
                 a.fill('#videoUrlInput','保留输入')
                 b.reload()
                 b.click('#openLibrary')
@@ -755,7 +755,7 @@ class BrowserReview(unittest.TestCase):
                 strip.dispatch_event("pointerleave", {"pointerType": "mouse"})
                 self.assertFalse(strip.evaluate("e=>e.classList.contains('is-pull-hover')"))
                 hit.hover()
-                p.wait_for_function("getComputedStyle(document.getElementById('toggleLogsBtn')).opacity==='1'")
+                p.wait_for_function("document.querySelector('.vie-progress-strip .vie-disclosure-pull').getBoundingClientRect().height>0")
                 btn.click()
             else:
                 self.assertEqual(btn.evaluate("e=>getComputedStyle(e).opacity"), "1")
@@ -833,7 +833,7 @@ class BrowserReview(unittest.TestCase):
         self.assertEqual(p.locator("#valVlmBatches").text_content(), "16")
         self.assertFalse(self.errors, self.errors)
 
-    def test_alpha3_materials_and_interaction(self):
+    def test_alpha4_materials_and_interaction(self):
         p = self.start(1440,900)
         self.data["keyframes"][0]["visual_desc"] = "足够长度的多行画面笔记。" * 55
         p.evaluate("""() => {
@@ -879,19 +879,22 @@ class BrowserReview(unittest.TestCase):
         self.assertLessEqual(geometry["dot"],.5)
         self.assertLessEqual(geometry["label"],1)
         p.uncheck("#onlyKeyCues")
-        p.locator("#runBtn").evaluate("el=>el.classList.add('is-pressed')")
         press=p.locator("#runBtn").evaluate("""el=>{
+          const before=getComputedStyle(el).color;
+          el.classList.add('is-pressed');
           const s=getComputedStyle(el);
-          return [s.filter,s.color,s.boxShadow,s.outlineStyle];
+          const out=[s.filter,s.color,s.boxShadow,s.outlineStyle,before];
+          el.classList.remove('is-pressed');
+          return out;
         }""")
-        self.assertEqual(press[:2],["none","rgb(255, 255, 255)"])
+        self.assertEqual(press[0],"none")
+        self.assertEqual(press[1],press[4])
         self.assertIn("inset",press[2])
         self.assertEqual(press[3],"none")
-        p.locator("#runBtn").evaluate("el=>el.classList.remove('is-pressed')")
 
         card=p.locator("#frameNoteCard")
         card.hover()
-        p.wait_for_function("getComputedStyle(document.getElementById('frameNoteExpandBtn')).opacity==='1'")
+        p.wait_for_function("document.querySelector('#frameNoteCard .vie-disclosure-pull').getBoundingClientRect().height>0")
         btn=p.locator("#frameNoteExpandBtn")
         self.assertAlmostEqual(btn.evaluate("e=>e.getBoundingClientRect().x+e.offsetWidth/2"),
             card.evaluate("e=>e.getBoundingClientRect().x+e.clientWidth/2"),delta=2)
@@ -916,7 +919,7 @@ class BrowserReview(unittest.TestCase):
         }"""))
         self.assertFalse(self.errors,self.errors)
 
-    def test_alpha3_appearance_first_paint_and_reset(self):
+    def test_alpha4_appearance_first_paint_and_reset(self):
         p = self.start(1440,900)
         panel=p.locator('[data-settings-pane=appearance]')
         p.click("#openSettingsBtn")
@@ -961,6 +964,289 @@ class BrowserReview(unittest.TestCase):
         self.assertEqual(p.locator("html").get_attribute("data-pull-mode"),"hover")
         self.assertEqual(p.locator("html").get_attribute("data-page-scheme"),"dark")
         self.assertFalse(self.errors,self.errors)
+
+
+    def test_alpha4_disclosure_extension_and_whole_card_click(self):
+        p = self.start(1440, 900)
+        self.data["keyframes"][0]["visual_desc"] = "足够长度的多行画面笔记。" * 55
+        self.run_job(p)
+        p.mouse.move(0, 0)
+        p.wait_for_timeout(260)
+        p.wait_for_function("document.getElementById('frameNoteCard').classList.contains('is-expandable')")
+        self.assertEqual(p.locator("#toggleLogsBtn").evaluate("el=>[el.tagName,el.type,el.getAttribute('aria-controls')]"), ["BUTTON","button","logBox"])
+        self.assertEqual(p.locator("#frameNoteExpandBtn").evaluate("el=>[el.tagName,el.type,el.getAttribute('aria-controls')]"), ["BUTTON","button","frameNoteContent"])
+
+        def pulls():
+            return p.evaluate("""() => [...document.querySelectorAll('.vie-disclosure-pull')].map(el => ({
+              h: el.getBoundingClientRect().height, opacity: parseFloat(getComputedStyle(el).opacity)
+            }))""")
+        initial = pulls()
+        self.assertEqual(len(initial), 2)
+        for item in initial:
+            self.assertLess(item["h"], 0.5)
+        self.assertEqual(initial[0]["opacity"], 0)
+
+        p.evaluate("""() => {
+          window.__pullDelay = null;
+          const strip = document.querySelector('.vie-progress-strip');
+          let entered = 0;
+          strip.addEventListener('pointerenter', () => { if (!entered) entered = performance.now(); }, {capture:true, once:true});
+          const mo = new MutationObserver(() => {
+            if (!strip.classList.contains('is-pull-hover')) return;
+            window.__pullDelay = performance.now() - entered;
+            mo.disconnect();
+          });
+          mo.observe(strip, {attributes:true, attributeFilter:['class']});
+        }""")
+        box = p.locator(".vie-progress-strip").bounding_box()
+        p.mouse.move(box["x"] + 40, box["y"] + 12)
+        p.wait_for_function("window.__pullDelay !== null")
+        delay = p.evaluate("window.__pullDelay")
+        self.assertGreaterEqual(delay, 159)
+        self.assertLess(delay, 450)
+        p.wait_for_timeout(240)
+        hovered = pulls()[0]
+        self.assertGreater(hovered["h"], 0)
+        self.assertEqual(hovered["opacity"], 1)
+
+        # 延伸区的空白处也属于整卡点击热区。
+        pull_box = p.locator(".vie-progress-strip .vie-disclosure-pull").bounding_box()
+        p.mouse.click(pull_box["x"] + 8, pull_box["y"] + pull_box["height"] / 2)
+        p.wait_for_selector("#logBox", state="visible")
+        self.assertIn("is-log-open", p.locator(".vie-progress-strip").get_attribute("class"))
+        # 点日志文本区域不折叠，方便选中复制。
+        p.locator("#logBox").click()
+        self.assertIn("is-log-open", p.locator(".vie-progress-strip").get_attribute("class"))
+        p.locator(".vie-progress-track").click()
+        p.wait_for_function("!document.querySelector('.vie-progress-strip').classList.contains('is-log-open')")
+        # 点在卡片主体也能展开
+        p.locator(".vie-progress-hit").click()
+        p.wait_for_function("document.querySelector('.vie-progress-strip').classList.contains('is-log-open')")
+        self.assertEqual(p.locator("#toggleLogsBtn").get_attribute("aria-expanded"), "true")
+
+        # 键盘 Enter / Space 保留
+        p.locator("#toggleLogsBtn").focus()
+        p.keyboard.press("Enter")
+        p.wait_for_function("!document.querySelector('.vie-progress-strip').classList.contains('is-log-open')")
+        p.keyboard.press("Space")
+        p.wait_for_function("document.querySelector('.vie-progress-strip').classList.contains('is-log-open')")
+        p.locator("#toggleLogsBtn").focus()
+        p.keyboard.press("Escape")
+        p.wait_for_function("!document.querySelector('.vie-progress-strip').classList.contains('is-log-open')")
+        p.evaluate("document.activeElement && document.activeElement.blur()")
+        p.mouse.move(0, 0)
+        p.wait_for_timeout(260)
+        self.assertLess(pulls()[0]["h"], 0.5)
+
+        p.evaluate("window.getSelection()?.removeAllRanges()")
+        # 直接点击当前帧笔记正文：展开，再收起。
+        p.locator("#frameNoteContent").click(position={"x": 20, "y": 40})
+        p.wait_for_function("document.getElementById('frameNoteContent').classList.contains('is-expanded')")
+        p.wait_for_function("document.getElementById('frameNoteContent').clientHeight > 113")
+        self.assertIn("is-expanded", p.locator("#frameNoteCard").get_attribute("class"))
+        self.assertEqual(p.locator("#frameNoteExpandBtn").get_attribute("aria-expanded"), "true")
+        p.locator("#frameNoteContent").click(position={"x": 20, "y": 40})
+        p.wait_for_function("!document.getElementById('frameNoteContent').classList.contains('is-expanded')")
+        p.wait_for_function("document.getElementById('frameNoteContent').clientHeight <= 113")
+
+        # 选中文本时，click 事件不能误折叠。
+        p.locator("#frameNoteContent").click(position={"x": 20, "y": 40})
+        p.wait_for_function("document.getElementById('frameNoteContent').clientHeight > 113")
+        p.evaluate("""() => {
+          const el = document.getElementById('frameDescription');
+          const range = document.createRange(); range.selectNodeContents(el);
+          const sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(range);
+        }""")
+        self.assertTrue(p.evaluate("window.getSelection().toString().length > 0"))
+        p.evaluate("document.getElementById('frameNoteContent').dispatchEvent(new MouseEvent('click',{bubbles:true}))")
+        self.assertTrue(p.locator("#frameNoteContent").evaluate("el=>el.classList.contains('is-expanded')"))
+        p.evaluate("window.getSelection().removeAllRanges()")
+        p.locator("#frameNoteContent").click(position={"x": 20, "y": 40})
+        p.wait_for_function("!document.getElementById('frameNoteContent').classList.contains('is-expanded')")
+
+        # 点分段切换钮只切 tab，不切换展开状态。
+        p.locator("[data-frame-note-tab=summary]").click()
+        self.assertFalse(p.locator("#frameNoteContent").evaluate("el=>el.classList.contains('is-expanded')"))
+        p.locator("[data-frame-note-tab=meta]").click()
+        self.assertTrue(p.locator("#frameNoteMeta").is_visible())
+        p.locator("[data-frame-note-tab=summary]").click()
+        self.assertTrue(p.locator("#frameNoteSummary").is_visible())
+        self.assertFalse(p.locator("#frameNoteContent").evaluate("el=>el.classList.contains('is-expanded')"))
+
+        # 保留按钮键盘 Enter / Space。
+        p.locator("#frameNoteExpandBtn").focus()
+        p.keyboard.press("Enter")
+        p.wait_for_function("document.getElementById('frameNoteContent').classList.contains('is-expanded')")
+        p.keyboard.press("Space")
+        p.wait_for_function("!document.getElementById('frameNoteContent').classList.contains('is-expanded')")
+        self.assertEqual(p.locator("#frameNoteExpandBtn").get_attribute("aria-expanded"), "false")
+        self.assertFalse(self.errors, self.errors)
+
+    def _alpha4_button_metrics(self, p):
+        return p.locator("#runBtn").evaluate("""el => {
+          const cv = document.createElement('canvas'); cv.width = cv.height = 1;
+          const cx = cv.getContext('2d', {willReadFrequently: true});
+          const rgb = s => { cx.clearRect(0,0,1,1); cx.fillStyle = '#000'; cx.fillStyle = s; cx.fillRect(0,0,1,1); return Array.from(cx.getImageData(0,0,1,1).data).slice(0,3); };
+          const lin = v => { v /= 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); };
+          const lum = c => 0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2]);
+          const s = getComputedStyle(el), bg = rgb(s.backgroundColor), fg = rgb(s.color);
+          return {ratio:(Math.max(lum(bg),lum(fg))+.05)/(Math.min(lum(bg),lum(fg))+.05),
+            bg, fg, chroma:Math.max.apply(null,bg)-Math.min.apply(null,bg),
+            filter:s.filter, backgroundImage:s.backgroundImage, color:s.color};
+        }""")
+
+    def test_alpha4_primary_button_tonal_contrast(self):
+        p = self.start(1440, 900)
+        seen_light = set()
+        for scheme in ("light", "dark"):
+            for texture in ("native", "proglow"):
+                for glow in ("blue", "green", "amber", "red"):
+                    p.locator(f"#themeControls [data-scheme={scheme}]").click()
+                    p.locator(f"#themeControls [data-texture={texture}]").click()
+                    p.locator(f"#themeControls [data-glow={glow}]").click()
+                    p.wait_for_timeout(190)
+                    info = self._alpha4_button_metrics(p)
+                    self.assertEqual(info["backgroundImage"], "none", (scheme, texture, glow))
+                    threshold = 6.0 if scheme == "light" else 5.5
+                    self.assertGreaterEqual(info["ratio"], threshold, (scheme, texture, glow, info))
+                    if scheme == "light":
+                        self.assertLessEqual(info["chroma"], 44, (scheme, glow, info))
+                        self.assertGreaterEqual(min(info["bg"]), 200, (glow, info))
+                        self.assertLessEqual(info["ratio"], 20)
+                        seen_light.add(tuple(info["bg"]))
+                    else:
+                        self.assertGreaterEqual(info["ratio"], 5.5)
+                    p.locator("#runBtn").hover()
+                    p.wait_for_timeout(190)
+                    hover = self._alpha4_button_metrics(p)
+                    self.assertGreaterEqual(hover["ratio"], threshold, ("hover", scheme, texture, glow, hover))
+                    self.assertEqual(hover["backgroundImage"], "none")
+                    pressed = p.locator("#runBtn").evaluate("""async el => {
+                      const before = getComputedStyle(el).color;
+                      el.classList.add('is-pressed');
+                      await new Promise(r => setTimeout(r, 170));
+                      const s = getComputedStyle(el);
+                      const out = {before, color:s.color, filter:s.filter, boxShadow:s.boxShadow};
+                      el.classList.remove('is-pressed');
+                      return out;
+                    }""")
+                    self.assertEqual(pressed["filter"], "none", (scheme, texture, glow))
+                    self.assertEqual(pressed["color"], pressed["before"], (scheme, texture, glow))
+                    self.assertNotEqual(pressed["color"], "rgb(255, 255, 255)", (scheme, texture, glow))
+                    self.assertIn("inset", pressed["boxShadow"], (scheme, texture, glow))
+                    p.mouse.move(0, 0)
+                    p.wait_for_timeout(140)
+        self.assertEqual(len(seen_light), 4)
+        self.assertFalse(self.errors, self.errors)
+
+    def test_alpha4_background_styles_and_first_paint(self):
+        p = self.start(1440, 900)
+        root = p.locator("html")
+        self.assertEqual(root.get_attribute("data-bg-style"), "mesh")
+        p.locator("#openSettingsBtn").click()
+        p.locator("[data-settings-tab=appearance]").click()
+        panel = p.locator("[data-settings-pane=appearance]")
+        self.assertEqual(panel.locator("[data-bg-choice]").count(), 4)
+        panel.locator("[data-scheme=light]").click()
+        panel.locator("[data-texture=proglow]").click()
+        sig = {}
+        for style in ("mesh", "mist", "grid", "plain"):
+            panel.locator(f"[data-bg-choice={style}]").click()
+            p.wait_for_timeout(60)
+            self.assertEqual(root.get_attribute("data-bg-style"), style)
+            self.assertEqual(panel.locator(f"[data-bg-choice={style}]").get_attribute("aria-pressed"), "true")
+            sig[style] = p.evaluate("""() => {
+              const a=document.querySelector('.vie-ambient'), s=getComputedStyle(a), b=getComputedStyle(a,'::before');
+              return {image:s.backgroundImage,color:s.backgroundColor,opacity:s.opacity,before:b.display};
+            }""")
+            self.assertEqual(sig[style]["opacity"], "1")
+        self.assertNotEqual(sig["mesh"]["image"], sig["mist"]["image"])
+        self.assertNotEqual(sig["mist"]["image"], sig["grid"]["image"])
+        self.assertGreaterEqual(sig["mesh"]["image"].count("radial-gradient"), 5)
+        self.assertIn("repeating-linear-gradient", sig["grid"]["image"])
+        self.assertEqual(sig["plain"]["image"], "none")
+        self.assertEqual(sig["plain"]["color"], p.evaluate("getComputedStyle(document.body).backgroundColor"))
+        self.assertEqual(sig["plain"]["before"], "none")
+        self.assertEqual(sig["mesh"]["color"], "rgb(238, 243, 250)")
+        # 暗色默认网格底色
+        panel.locator("[data-scheme=dark]").click()
+        panel.locator("[data-bg-choice=mesh]").click()
+        p.wait_for_timeout(60)
+        self.assertEqual(p.evaluate("getComputedStyle(document.querySelector('.vie-ambient')).backgroundColor"), "rgb(13, 16, 22)")
+        # 原生扁平模式必须回归干净素底
+        panel.locator("[data-texture=native]").click()
+        p.wait_for_timeout(280)
+        self.assertEqual(p.evaluate("getComputedStyle(document.querySelector('.vie-ambient')).opacity"), "0")
+        panel.locator("[data-texture=proglow]").click()
+        p.wait_for_timeout(240)
+        # 首帧预读 + 刷新持久化
+        panel.locator("[data-scheme=light]").click()
+        panel.locator("[data-bg-choice=grid]").click()
+        p.add_init_script("""(() => {
+          const observer=new MutationObserver(()=>{
+            if (!document.getElementById('startupCover')) return;
+            window.firstBg=[document.documentElement.dataset.bgStyle,
+              document.documentElement.dataset.pageScheme,document.documentElement.dataset.capsuleTheme];
+            observer.disconnect();
+          });
+          observer.observe(document,{subtree:true,childList:true});
+        })()""")
+        p.reload()
+        p.wait_for_selector("#startupCover", state="detached")
+        self.assertEqual(p.evaluate("window.firstBg"), ["grid", "light", "proglow"])
+        self.assertEqual(root.get_attribute("data-bg-style"), "grid")
+        self.assertIn("repeating-linear-gradient", p.evaluate("getComputedStyle(document.querySelector('.vie-ambient')).backgroundImage"))
+        p.locator("#openSettingsBtn").click()
+        p.locator("[data-settings-tab=appearance]").click()
+        p.locator("#resetParamsBtn").click()
+        self.assertEqual(root.get_attribute("data-bg-style"), "mesh")
+        self.assertEqual(panel.locator("[data-bg-choice=mesh]").get_attribute("aria-pressed"), "true")
+        self.assertFalse(self.errors, self.errors)
+
+    def test_alpha4_local_upload_strip_alignment(self):
+        for w, h in ((1440, 900), (390, 844)):
+            p = self.start(w, h)
+            well = p.evaluate("""() => {
+              const s=getComputedStyle(document.querySelector('#videoUrlInput'));
+              return {backgroundColor:s.backgroundColor,borderTopColor:s.borderTopColor,boxShadow:s.boxShadow};
+            }""")
+            if w < 500:
+                p.locator("[data-input-mode=local]").tap()
+            else:
+                p.locator("[data-input-mode=local]").click()
+            p.wait_for_selector("#inputPaneLocal", state="visible")
+            info = p.evaluate("""() => {
+              const wrap=document.querySelector('.vie-hero-local-wrap');
+              const nodes=['#videoDropzone','#videoPathInput','#subDropzone'].map(s=>document.querySelector(s));
+              const rs=nodes.map(n=>n.getBoundingClientRect()), cs=nodes.map(n=>getComputedStyle(n));
+              return {heights:rs.map(r=>Math.round(r.height*100)/100), tops:rs.map(r=>Math.round(r.top*100)/100),
+                radii:cs.map(s=>s.borderRadius), borders:cs.map(s=>s.borderTopStyle),
+                bg:cs.map(s=>s.backgroundColor), shadow:cs.map(s=>s.boxShadow), border:cs.map(s=>s.borderTopColor),
+                control:parseFloat(getComputedStyle(document.querySelector('.vie-hero-main')).getPropertyValue('--vie-control')),
+                overflow:Math.max(0,document.documentElement.scrollWidth-document.documentElement.clientWidth,wrap.scrollWidth-wrap.clientWidth)};
+            }""")
+            self.assertEqual(info["heights"], [info["control"]] * 3, (w, info))
+            self.assertEqual(len(set(info["radii"])), 1)
+            self.assertEqual(info["radii"][0], "999px")
+            self.assertEqual(info["borders"], ["solid"] * 3)
+            self.assertEqual(info["bg"], [well["backgroundColor"]] * 3)
+            self.assertEqual(info["shadow"], [well["boxShadow"]] * 3)
+            self.assertEqual(info["border"], [well["borderTopColor"]] * 3)
+            self.assertEqual(info["overflow"], 0)
+            if w > 500:
+                self.assertLessEqual(max(info["tops"]) - min(info["tops"]), 1, (w, info["tops"]))
+                p.locator("#videoDropzone").hover()
+                p.wait_for_timeout(180)
+                normal = p.locator("#videoDropzone").evaluate("el=>{const s=getComputedStyle(el);return [s.borderTopStyle,s.borderTopColor];}")
+                self.assertEqual(normal, ["solid", well["borderTopColor"]])
+                p.locator("#videoDropzone").evaluate("el=>el.classList.add('is-dragover')")
+                p.wait_for_timeout(200)
+                drag = p.locator("#videoDropzone").evaluate("el=>{const s=getComputedStyle(el);return [s.borderTopStyle,s.borderTopColor];}")
+                self.assertEqual(drag[0], "dashed")
+                self.assertNotEqual(drag[1], normal[1])
+                p.locator("#videoDropzone").evaluate("el=>el.classList.remove('is-dragover')")
+            self.assertFalse(self.errors, self.errors)
+            p.context.close()
 
     def test_vision(self):
         p=self.start(1280,800)

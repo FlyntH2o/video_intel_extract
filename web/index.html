@@ -1,12 +1,12 @@
 <!doctype html>
-<html lang="zh-CN" data-page-scheme="dark" data-capsule-theme="proglow" data-glow-color="blue" data-press-style="glow-inset" data-progress-shine="on" data-status-motion="typing" data-pull-mode="hover">
+<html lang="zh-CN" data-page-scheme="dark" data-capsule-theme="proglow" data-bg-style="mesh" data-glow-color="blue" data-press-style="glow-inset" data-progress-shine="on" data-status-motion="typing" data-pull-mode="hover">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#17191e">
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="apple-touch-icon" href="/icon-192.png">
-  <title>哈基米省流 HaTLDW · 0.1.2-alpha.3</title>
+  <title>哈基米省流 HaTLDW · 0.1.2-alpha.4</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2032%2032%22%3E%3Crect%20width%3D%2232%22%20height%3D%2232%22%20rx%3D%228%22%20fill%3D%22%231d4ed8%22%2F%3E%3Crect%20x%3D%226%22%20y%3D%229%22%20width%3D%2220%22%20height%3D%2214%22%20rx%3D%223%22%20fill%3D%22none%22%20stroke%3D%22%23ffffff%22%20stroke-width%3D%222%22%2F%3E%3Cpath%20d%3D%22M13.5%2013l6%203-6%203z%22%20fill%3D%22%23ffffff%22%2F%3E%3C%2Fsvg%3E">
   <script>
     /* 首帧前同步读取偏好，避免浅色刷新先黑后白与按钮高亮冲突。 */
@@ -17,6 +17,7 @@
         const prefs = JSON.parse(localStorage.getItem('vie_prefs_v1') || 'null');
         if (['dark', 'light'].includes(prefs?.scheme)) root.dataset.pageScheme = prefs.scheme;
         if (['native', 'proglow'].includes(prefs?.texture)) root.dataset.capsuleTheme = prefs.texture;
+        if (['mesh', 'mist', 'grid', 'plain'].includes(prefs?.bgStyle)) root.dataset.bgStyle = prefs.bgStyle;
         if (['blue', 'green', 'amber', 'red'].includes(prefs?.glow)) root.dataset.glowColor = prefs.glow;
         if (['glow-inset', 'inset', 'glow'].includes(prefs?.pressStyle)) root.dataset.pressStyle = prefs.pressStyle;
         if (typeof prefs?.progressShine === 'boolean') root.dataset.progressShine = prefs.progressShine ? 'on' : 'off';
@@ -66,7 +67,7 @@
         </span>
         <div class="vie-brand-text">
           <h1>哈基米省流 HaTLDW</h1>
-          <span id="versionBadge">0.1.2-alpha.3</span>
+          <span id="versionBadge">0.1.2-alpha.4</span>
         </div>
         <button type="button" class="vie-health-tag" id="healthPill" aria-live="polite">
           <span class="vie-status-dot" aria-hidden="true"></span>
@@ -248,7 +249,9 @@
         </div>
       </div>
       <div class="vie-disclosure-pull">
-        <button type="button" class="vie-disclosure-handle" id="toggleLogsBtn" aria-controls="logBox" aria-expanded="false">点击展开详细日志</button>
+        <div class="vie-disclosure-inner">
+          <button type="button" class="vie-disclosure-handle" id="toggleLogsBtn" aria-controls="logBox" aria-expanded="false">点击展开详细日志</button>
+        </div>
       </div>
       <div class="vie-log-body">
         <div class="vie-log-inner">
@@ -383,7 +386,9 @@
                   <div id="frameNoteEmpty" class="vie-frame-note-empty" hidden>本帧无额外画面文字或视觉描述</div>
                 </div>
                 <div class="vie-disclosure-pull" hidden>
-                  <button type="button" id="frameNoteExpandBtn" class="vie-disclosure-handle" aria-expanded="false" aria-controls="frameNoteContent">点击展开全部</button>
+                  <div class="vie-disclosure-inner">
+                    <button type="button" id="frameNoteExpandBtn" class="vie-disclosure-handle" aria-expanded="false" aria-controls="frameNoteContent">点击展开全部</button>
+                  </div>
                 </div>
               </div>
               <div id="frameNoteMeta" role="tabpanel" class="vie-frame-note-body" hidden>
@@ -944,6 +949,15 @@
                 <div class="vie-seg-ctrl" role="group" aria-label="面板质感">
                   <button type="button" data-texture="native">原生</button>
                   <button type="button" data-texture="proglow">Pro 辉光</button>
+                </div>
+              </div>
+              <div class="vie-drawer-row vie-choice">
+                <span class="vie-field-label">背景风格</span>
+                <div class="vie-seg-ctrl" role="group" aria-label="背景风格">
+                  <button type="button" data-bg-choice="mesh">极光柔网</button>
+                  <button type="button" data-bg-choice="mist">冰川浅雾</button>
+                  <button type="button" data-bg-choice="grid">建筑极简</button>
+                  <button type="button" data-bg-choice="plain">纯净素底</button>
                 </div>
               </div>
               <div class="vie-drawer-row vie-choice">

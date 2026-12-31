@@ -64,6 +64,7 @@
   const APPEARANCE_FIELDS = [
     ['data-scheme', 'data-page-scheme', 'dark'],
     ['data-texture', 'data-capsule-theme', 'proglow'],
+    ['data-bg-choice', 'data-bg-style', 'mesh'],
     ['data-glow', 'data-glow-color', 'blue'],
     ['data-press-choice', 'data-press-style', 'glow-inset'],
     ['data-status-choice', 'data-status-motion', 'typing'],
@@ -126,6 +127,7 @@
       const prefs = {
         scheme: document.documentElement.getAttribute('data-page-scheme') || 'dark',
         texture: document.documentElement.getAttribute('data-capsule-theme') || 'proglow',
+        bgStyle: document.documentElement.dataset.bgStyle || 'mesh',
         glow: document.documentElement.getAttribute('data-glow-color') || 'blue',
         pressStyle: document.documentElement.dataset.pressStyle,
         progressShine: $('progressShineToggle').checked,
@@ -1239,8 +1241,10 @@
       btn.textContent = expanded ? '点击收起详细日志' : '点击展开详细日志';
       if (expanded) renderLogBox();
     }
-    btn.addEventListener('click', toggleLogs);
-    strip.querySelector('.vie-progress-hit').addEventListener('click', toggleLogs);
+    strip.addEventListener('click', (event) => {
+      if (event.target.closest?.('#logBox')) return;
+      toggleLogs();
+    });
     strip.addEventListener('keydown', (event) => {
       if (event.key === 'Escape' && !box.inert) {
         event.preventDefault();
@@ -1393,20 +1397,38 @@
     });
     if ($('frameNoteSummary')) $('frameNoteSummary').hidden = next !== 'summary';
     if ($('frameNoteMeta')) $('frameNoteMeta').hidden = next !== 'meta';
-    if (next === 'summary') updateFrameNoteExpandState();
+    updateFrameNoteExpandState();
   }
 
   function updateFrameNoteExpandState() {
     const content = $('frameNoteContent');
     const btn = $('frameNoteExpandBtn');
-    if (!content.clientWidth) return;
+    const card = $('frameNoteCard');
+    if (!content || !btn || !card) return;
     const expanded = content.classList.contains('is-expanded');
+    const visible = content.clientWidth > 0;
+    if (!visible) {
+      card.classList.remove('is-expandable', 'is-expanded');
+      return;
+    }
     const limit = parseFloat(getComputedStyle(content).getPropertyValue('--vie-note-limit'));
     const height = content.scrollHeight;
+    const expandable = height > limit + 4;
     content.style.setProperty('--vie-note-expanded', height + 'px');
-    btn.parentElement.hidden = !expanded && height <= limit + 4;
+    if (!expandable && expanded) content.classList.remove('is-expanded');
+    card.classList.toggle('is-expandable', expandable);
+    card.classList.toggle('is-expanded', expandable && expanded);
+    const pull = btn.closest('.vie-disclosure-pull');
+    if (pull) pull.hidden = !expandable;
     btn.textContent = expanded ? '点击收起' : '点击展开全部';
     btn.setAttribute('aria-expanded', String(expanded));
+  }
+
+  function toggleFrameNoteExpanded() {
+    const content = $('frameNoteContent');
+    if (!content || !$('frameNoteCard').classList.contains('is-expandable')) return;
+    content.classList.toggle('is-expanded');
+    updateFrameNoteExpandState();
   }
 
   function nearestIndex(times, time, intervals) {
@@ -2714,11 +2736,12 @@
     });
     bindDisclosureHover($('frameNoteCard'));
     window.addEventListener('resize', updateFrameNoteExpandState);
-    $('frameNoteExpandBtn').addEventListener('click', () => {
-      const content = $('frameNoteContent');
-      if (!content) return;
-      content.classList.toggle('is-expanded');
-      updateFrameNoteExpandState();
+    $('frameNoteCard').addEventListener('click', (event) => {
+      const card = event.currentTarget;
+      if (!card.classList.contains('is-expandable') || $('frameNoteSummary').hidden) return;
+      if (event.target.closest?.('.vie-frame-note-tabs')) return;
+      if ((window.getSelection()?.toString() || '').length) return;
+      toggleFrameNoteExpanded();
     });
 
     $('subMoreBtn')?.addEventListener('click', (e) => {
