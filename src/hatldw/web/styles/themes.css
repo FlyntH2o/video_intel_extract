@@ -1,0 +1,103 @@
+/* 主题材质与 0.1.2-beta.1 深色炭灰收官覆盖；层序第五。 */
+
+#completedToast {position:fixed;bottom:18px;right:16px;background:var(--vie-sheet);z-index:80;box-shadow:var(--vie-shadow)}
+
+:is(.vie-soft-btn,.vie-accent-btn,.vie-icon-control,.vie-step-btn,.vie-seg-ctrl button.is-active):not(:disabled,.is-disabled),
+:is(#pasteVideo,#copyVideo,#clearVideo):not(:disabled,.is-disabled) {
+  --vie-control-shadow:var(--vie-raised-shadow);
+  background-color:var(--vie-surface-raised);
+  box-shadow:var(--vie-control-shadow);
+  border-color:var(--vie-raised-border);
+}
+
+#expandFrame:not(:disabled) {background-color:var(--vie-panel-glass);}
+
+html[data-capsule-theme="proglow"] :is(.vie-soft-btn,.vie-accent-btn,.vie-icon-control,#pasteVideo):not(:disabled,.is-disabled,[aria-disabled="true"]) {
+  background-image: var(--vie-pro-glow-image);
+  --vie-control-shadow: var(--vie-capsule-glow), var(--vie-raised-shadow);
+  box-shadow: var(--vie-control-shadow);
+  border-color: var(--vie-raised-border);
+}
+
+html[data-capsule-theme="proglow"] .vie-seg-ctrl button.is-active {
+  background-image: var(--vie-pro-glow-image);
+  --vie-control-shadow: var(--vie-capsule-glow), var(--vie-btn-shadow);
+  box-shadow: var(--vie-control-shadow);
+}
+
+/* ===== 0.1.2-beta.1 深色六阶中性炭灰收官：普通按钮平面化，仅大玻璃壳/浮窗/主动作留光 ===== */
+html[data-capsule-theme="proglow"][data-page-scheme="dark"] .vie-settings-dialog { background-color: rgba(34, 38, 47, .82); }
+
+html[data-capsule-theme="proglow"][data-page-scheme="dark"] :is(.vie-topbar.vie-surface,.vie-hero-bar.vie-surface,.vie-progress-strip.vie-surface,.vie-results-panel.vie-surface,.vie-settings-dialog) { border-color: rgba(255,255,255,.12); }
+
+html[data-page-scheme="dark"] :is(.vie-soft-btn,.vie-accent-btn,.vie-url-btn,.vie-icon-control,.vie-disclosure-handle,#pasteVideo,#copyVideo,#clearVideo):not(:disabled,.is-disabled,[aria-disabled="true"]) {
+  background-color:#2a2f3a; background-image:none; border-color:rgba(255,255,255,.12);
+  color:var(--vie-ink); box-shadow:inset 0 1px 0 rgba(255,255,255,.08);
+}
+
+html[data-page-scheme="dark"] :is(.vie-soft-btn,.vie-accent-btn,.vie-url-btn,.vie-icon-control,.vie-disclosure-handle,#pasteVideo,#copyVideo,#clearVideo):not(:disabled,.is-disabled,[aria-disabled="true"]):hover {
+  background-color:#343a48; background-image:none; border-color:rgba(255,255,255,.20);
+  color:var(--vie-base-text); box-shadow:inset 0 1px 0 rgba(255,255,255,.10);
+}
+
+html[data-page-scheme="dark"] :is(.vie-soft-btn,.vie-accent-btn,.vie-url-btn,.vie-icon-control,.vie-disclosure-handle,#pasteVideo,#copyVideo,#clearVideo):is(:disabled,.is-disabled,[aria-disabled="true"]),
+html[data-page-scheme="dark"] :is(#copySubBtn,#subMoreBtn):disabled {
+  background-color:#1b1e25; background-image:none; border-color:rgba(255,255,255,.10);
+  color:var(--vie-muted); box-shadow:none; opacity:1;
+}
+
+html[data-page-scheme="dark"] .vie-chip-pill { background-color:transparent; border-color:rgba(255,255,255,.12); color:var(--vie-muted); box-shadow:none; }
+
+html[data-page-scheme="dark"] .vie-chip-pill.is-on { background-color:rgba(var(--vie-glow-rgb),.14); border-color:rgba(var(--vie-glow-rgb),.34); color:var(--vie-base-text); }
+
+html[data-page-scheme="dark"] .vie-chip-pill:hover { background-color:rgba(255,255,255,.07); border-color:rgba(255,255,255,.20); color:var(--vie-ink); }
+
+html[data-page-scheme="dark"] .vie-chip-pill.is-on:hover { background-color:rgba(var(--vie-glow-rgb),.20); border-color:rgba(var(--vie-glow-rgb),.42); color:var(--vie-base-text); }
+
+html[data-page-scheme="dark"] .vie-seg-indicator {
+  background-color:#333e55; background-color:color-mix(in srgb, rgb(var(--vie-glow-rgb)) 22%, #2a2f3a);
+  background-image:none; border-color:rgba(var(--vie-glow-rgb),.42);
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.10);
+}
+
+html[data-capsule-theme="proglow"][data-page-scheme="dark"] .vie-seg-indicator {
+  background-color:#333e55; background-color:color-mix(in srgb, rgb(var(--vie-glow-rgb)) 22%, #2a2f3a);
+  background-image:radial-gradient(ellipse 86% 100% at 50% 112%,rgba(var(--vie-glow-rgb),calc(var(--vie-glow-strength) * .44)) 0%,rgba(var(--vie-glow-rgb),calc(var(--vie-glow-strength) * .14)) 48%,transparent 82%);
+  border-color:rgba(var(--vie-glow-rgb),.48);
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.10),0 0 14px rgba(var(--vie-glow-rgb),calc(var(--vie-glow-strength) * .18)),var(--vie-btn-shadow);
+}
+
+html[data-page-scheme="dark"] .vie-seg-ctrl:not(.has-seg-indicator) button.is-active:not(:disabled,.is-disabled,[aria-disabled="true"]) {
+  background-color:#333e55; background-color:color-mix(in srgb, rgb(var(--vie-glow-rgb)) 22%, #2a2f3a);
+  background-image:none; border-color:rgba(var(--vie-glow-rgb),.40);
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.08);
+}
+
+html[data-page-scheme="dark"] .vie-settings-nav-btn.is-active {
+  background-color:#333e55; background-color:color-mix(in srgb, rgb(var(--vie-glow-rgb)) 22%, #2a2f3a);
+  background-image:none; border-color:rgba(var(--vie-glow-rgb),.42); color:var(--vie-base-text);
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.08);
+}
+
+html[data-page-scheme="dark"] .vie-step-btn { background:rgba(255,255,255,.08); border-color:transparent; box-shadow:none; }
+
+html[data-page-scheme="dark"] .vie-step-btn:hover:not(:disabled) { background-color:rgba(255,255,255,.16); box-shadow:none; }
+
+html[data-page-scheme="dark"] .vie-step-btn:disabled { background:rgba(255,255,255,.04); border-color:transparent; box-shadow:none; opacity:.5; }
+
+html[data-capsule-theme="proglow"][data-page-scheme="light"] :is(.vie-soft-btn,.vie-accent-btn,.vie-icon-control,.vie-disclosure-handle,.vie-url-btn):not(:disabled,.is-disabled,[aria-disabled="true"]),
+html[data-capsule-theme="proglow"][data-page-scheme="light"] .vie-seg-indicator,
+html[data-capsule-theme="proglow"][data-page-scheme="light"] .vie-seg-ctrl button.is-active:not(:disabled,.is-disabled,[aria-disabled="true"]) {
+  background-color: rgba(255, 255, 255, .88);
+  background-image: var(--vie-pro-glow-image);
+  border-color: var(--vie-raised-border);
+  box-shadow: var(--vie-capsule-glow);
+}
+
+/* 滑动指示器承载激活材质时，按钮本体保持透明命中层，避免盖住指示器。 */
+html[data-capsule-theme="proglow"] .vie-seg-ctrl.has-seg-indicator > button.is-active:not(:active,.is-pressed,[aria-disabled="true"]) {
+  background-color: transparent;
+  background-image: none;
+  border-color: transparent;
+  box-shadow: none;
+}

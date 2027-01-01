@@ -6,7 +6,7 @@
 
 **本地优先、极度省词元的视频多模态省流工作台 —— 把长视频压成图文时间轴与精华热评**
 
-[![Version](https://img.shields.io/badge/Version-0.1.3--alpha.4-6366f1?style=flat-square)](#快速开始)
+[![Version](https://img.shields.io/badge/Version-0.1.3--alpha.5-6366f1?style=flat-square)](#快速开始)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-38bdf8?style=flat-square)](#快速开始)
 [![Mode](https://img.shields.io/badge/Local--First-Zero%20Telemetry-10b981?style=flat-square)](#隐私与安全)
 [![Suite](https://img.shields.io/badge/HaGemini%20Suite-HaTLDW-818cf8?style=flat-square)](#致谢与免责声明)
@@ -33,6 +33,14 @@
 
 ---
 
+## 0.1.3-alpha.5 前端原生分层与 ES Modules 拆分
+
+- 保持零视觉改动：`app.css` 拆为 `styles/` 下 tokens、base、layout、components、themes、states 六层，全部 `!important` 收归末层 `states.css`，`@property --vie-prism-angle` 归入 `tokens.css`；原深色炭灰收官、三档按压与键盘焦点环层叠顺序保持等价。
+- `app.js` 拆为 `modules/` 下 9 个原生 ES Modules，入口仅静态 import 并保持 `init()` 原有调用顺序与 `vie-shell-ready` 末次派发；共享常量、状态、DOM 辅助集中于底层模块，静态依赖图零循环。
+- 服务端新增 `/styles/*.css` 与 `/modules/*.js` 白名单静态路由（resolve 后目录约束与精确 MIME）；Service Worker 缓存名升至 `vie-shell-0.1.3-alpha5-v1` 并覆盖新模块路径；便携清单与离线/浏览器契约测试同步。
+- 新增 `scripts/verify_release.py` 发布总检脚本（外部只读锚点自校验、语法/隐私/导入边界/ES Modules 循环依赖/全量离线测试，`--with-browser` 单次合跑浏览器验收）。
+
+[返回顶部](#哈基米省流-hatldw)
 ## 0.1.3-alpha.4 目录重整与路径加固
 
 - 后端迁入标准 PyPA `src/hatldw/` 包，`web/` 与 `assets/` 随包分发；根目录保留零状态单向兼容转发入口，`packaging/pack_portable.py` 为唯一打包实现。

@@ -1,4 +1,4 @@
-const cacheName = 'vie-shell-0.1.3-alpha4-v1';
+const cacheName = 'vie-shell-0.1.3-alpha5-v1';
 self.addEventListener('install', event => event.waitUntil(self.skipWaiting()));
 
 // 旧页面没有更新监听器。只迁移本机、无任务、无查询参数的旧工作台。
@@ -50,7 +50,8 @@ setTimeout(retry,delay);
 self.addEventListener('fetch', event => {
   const r = event.request, url = new URL(r.url);
   if (r.method !== 'GET' || url.origin !== self.location.origin || url.pathname.startsWith('/api/')) return;
-  if (!['/','/index.html','/app.js','/app.css'].includes(url.pathname)) return;
+  if (!['/','/index.html','/app.js','/app.css'].includes(url.pathname) &&
+      !/^\/(?:styles\/[a-z0-9-]+\.css|modules\/[a-z0-9-]+\.js)$/.test(url.pathname)) return;
   event.respondWith(fetch(r,{cache:'no-store'}).catch(() => r.mode === 'navigate'
     ? new Response(offline,{status:503,headers:{'Content-Type':'text/html;charset=utf-8','Cache-Control':'no-store'}})
     : Response.error()));

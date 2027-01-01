@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-视频内容多模态提取工具本地 Web 服务（0.1.3-alpha.4）
+视频内容多模态提取工具本地 Web 服务（0.1.3-alpha.5）
 - 仅使用 Python 标准库（ThreadingHTTPServer），严格绑定 127.0.0.1
 - 支持链接直扒（yt-dlp＋B 站多 CDN＋多级树状热评）与本地视频/字幕上传双模式
 - 预留 POST /api/ingest/bilibili 接收队列，并支持 POST /api/ingest/bilibili/run 一键触发提取
@@ -644,6 +644,18 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
 
     def _deny(self, status, message):
         self.close_connection = True
+        if self.command == "POST" and not getattr(self, "_body_consumed", False):
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except (TypeError, ValueError):
+                length = -1
+            # Drain small rejected JSON bodies so Windows does not reset the socket before the 4xx arrives.
+            if 0 < length <= 65536:
+                try:
+                    self.rfile.read(length)
+                    self._body_consumed = True
+                except OSError:
+                    pass
         self._send_json({"ok": False, "error": message}, status)
         return False
 
@@ -763,6 +775,7 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
             self.close_connection = True
             raise ValueError("请求体体积超出限制")
         raw = self.rfile.read(length) if length > 0 else b"{}"
+        self._body_consumed = True
         data = json.loads(raw.decode("utf-8"))
         if not isinstance(data, dict):
             raise ValueError("JSON 顶层必须是对象")
@@ -781,6 +794,14 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
                     raise PermissionError
             data["auto_cleanup_video"] = True
         return data
+
+    def _serve_layer_asset(self, folder: str, filename: str, mime: str) -> None:
+        base = (WEB_DIR / folder).resolve()
+        target = (base / filename).resolve()
+        if (base.parent != WEB_DIR.resolve() or target.parent != base or not target.is_file()):
+            self._send_json({"ok": False, "error": "资源不存在"}, status=404)
+            return
+        self._send_bytes(target.read_bytes(), mime, status=200)
 
     def _serve_static(self, rel_name: str, mime: str) -> None:
         target = (WEB_DIR / rel_name).resolve()
@@ -815,7 +836,15 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
             self._serve_static("app.css", "text/css; charset=utf-8")
             return
         if path == "/app.js":
-            self._serve_static("app.js", "application/javascript; charset=utf-8")
+            self._serve_static("app.js", "text/javascript; charset=utf-8")
+            return
+        style_match = re.fullmatch(r"/styles/([a-z0-9-]+\.css)", path)
+        if style_match:
+            self._serve_layer_asset("styles", style_match.group(1), "text/css; charset=utf-8")
+            return
+        module_match = re.fullmatch(r"/modules/([a-z0-9-]+\.js)", path)
+        if module_match:
+            self._serve_layer_asset("modules", module_match.group(1), "text/javascript; charset=utf-8")
             return
         if path == "/favicon.ico" or path == "/favicon.svg":
             self._send_bytes(_FAVICON_SVG.encode("utf-8"), "image/svg+xml; charset=utf-8", status=200)

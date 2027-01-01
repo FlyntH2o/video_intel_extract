@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""哈基米省流 HaTLDW 无头 MCP v2 协议层（stdio，0.1.3-alpha.4）。
+"""哈基米省流 HaTLDW 无头 MCP v2 协议层（stdio，0.1.3-alpha.5）。
 
 - 只暴露 4 个工具：extract_video / get_task_status / get_result_markdown / search_library
 - 所有返回值与错误消息统一脱敏（密钥、Cookie、邮箱、本机绝对路径）

@@ -88,11 +88,44 @@ class Preview(unittest.TestCase):
                 self.assertIn("manifest+json", headers["Content-Type"])
                 self.assertEqual(json.loads(data)["share_target"]["method"],"GET")
             if path == "/sw.js":
-                self.assertIn(b"vie-shell-0.1.3-alpha4-v1", data)
+                self.assertIn(b"vie-shell-0.1.3-alpha5-v1", data)
             if path.endswith("health"):
                 self.assertIn("ocr_device", json.loads(data))
-                self.assertEqual(json.loads(data)["version"], "0.1.3-alpha.4")
+                self.assertEqual(json.loads(data)["version"], "0.1.3-alpha.5")
         self.assertEqual(self.request("/server.py")[0], 404)
+
+    def test_frontend_layers_modules_and_traversal(self):
+        style_files = sorted((server.WEB_DIR / "styles").glob("*.css"))
+        module_files = sorted((server.WEB_DIR / "modules").glob("*.js"))
+        self.assertEqual({p.name for p in style_files}, {"tokens.css", "base.css", "layout.css", "components.css", "themes.css", "states.css"})
+        self.assertTrue(6 <= len(module_files) <= 10)
+        for folder, files, mime in (("styles", style_files, "text/css; charset=utf-8"),
+                                    ("modules", module_files, "text/javascript; charset=utf-8")):
+            for path in files:
+                code, headers, data = self.request(f"/{folder}/{path.name}")
+                self.assertEqual(code, 200, path.name)
+                self.assertEqual(headers["Content-Type"], mime, path.name)
+                self.assertEqual(headers["X-Content-Type-Options"], "nosniff", path.name)
+                self.assertEqual(data, path.read_bytes(), path.name)
+        code, headers, _ = self.request("/app.js")
+        self.assertEqual((code, headers["Content-Type"]), (200, "text/javascript; charset=utf-8"))
+        for bad in ("/styles/../server.py", "/styles/%2e%2e/server.py", "/styles/..%2fserver.py",
+                    "/styles/%2e%2e%2fapp.css", "/styles/nested/tokens.css", "/styles/tokens.txt",
+                    "/styles/Tokens.css", "/modules/../app.js", "/modules/%2e%2e/app.js",
+                    "/modules/nested/config.js", "/modules/config.txt", "/modules/config.js/extra"):
+            self.assertEqual(self.request(bad)[0], 404, bad)
+        for path in ("/styles/tokens.css", "/modules/config.js"):
+            self.assertEqual(self.request(path, remote=True)[0], 401, path)
+            self.assertEqual(self.request(path, remote=True, auth=True)[0], 200, path)
+        code, headers, _ = self.request("/?token=" + quote(self.access), remote=True)
+        self.assertEqual(code, 303)
+        jar = {"Cookie": headers["Set-Cookie"].split(";")[0]}
+        for path in ("/styles/base.css", "/modules/state.js"):
+            self.assertEqual(self.request(path, remote=True, headers=jar)[0], 200, path)
+        sw = self.request("/sw.js")[2]
+        self.assertIn(b"vie-shell-0.1.3-alpha5-v1", sw)
+        self.assertIn(b"styles\\/[a-z0-9-]+\\.css", sw)
+        self.assertIn(b"modules\\/[a-z0-9-]+\\.js", sw)
 
     def test_remote(self):
         for name in ("X-Forwarded-For", "Tailscale-User-Login", "Forwarded", "X-Real-IP"):

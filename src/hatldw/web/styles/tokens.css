@@ -1,0 +1,213 @@
+/* 设计令牌、主题变量与棱镜角度注册；层序首位。 */
+
+/* 玻璃承载面、统一凹槽、浮起交互胶囊与高强调主动作。 */
+:root {
+  --vie-control:36px;
+  --vie-glass-blur:20px;
+  --vie-glow-strength-light:.85;
+  --vie-glow-strength-dark:.5;
+  --vie-glow-strength:var(--vie-glow-strength-dark,.5);
+  --vie-surface-shadow-depth:1;
+  --vie-shadow-depth:.6;
+  --vie-well-bg:var(--vie-inset);
+  --vie-well-border:var(--vie-border);
+  --vie-well-shadow:var(--vie-inset-shadow);
+  --vie-raised-shadow:var(--vie-btn-shadow);
+  --vie-raised-border:var(--vie-step-7);
+  --vie-press-color:color-mix(in srgb,var(--vie-ink) 5%,var(--vie-surface-raised));
+  --vie-press-light:0;
+  --vie-press-inset:inset 0 1px 3px rgba(0,0,0,.30),inset 0 -1px 3px rgba(0,0,0,.30),inset 1px 0 3px rgba(0,0,0,.28),inset -1px 0 3px rgba(0,0,0,.28);
+  --vie-press-glow-1:calc(.08 + var(--vie-glow-strength) * .14);
+  --vie-press-glow-2:calc(.05 + var(--vie-glow-strength) * .10);
+  --vie-press-highlight:rgba(255,255,255,.14);
+  --vie-ring:0 0 0 2px rgba(var(--vie-glow-rgb),.44);
+  --vie-glow-rgb: 66, 133, 244;
+  --vie-glow-rim-rgb: 114, 173, 255;
+  --vie-glow-text: #0b57d0;
+  --vie-glow-tonal-ink: #dbeafe;
+  --vie-glow-alpha: 0.24;
+  --vie-glow-mid-alpha: 0.09;
+  --vie-sem-video:#2563EB; --vie-sem-speed:#D97706; --vie-sem-ocr:#7C3AED; --vie-sem-comment:#EA580C; --vie-sem-auth:#16A34A; --vie-sem-vlm:#0891B2;
+  --vie-primary:#1A73E8; --vie-primary-hover:#1867D2; --vie-primary-active:#1558B0;
+  --vie-font: "Google Sans Flex", "Google Sans", "Microsoft YaHei UI", "Segoe UI", system-ui, -apple-system, sans-serif;
+}
+
+html[data-glow-color="blue"] { --vie-glow-rgb: 66, 133, 244; --vie-glow-sec-rgb: 88, 198, 232; --vie-stage-rgb: 36, 78, 196; --vie-glow-rim-rgb: 114, 173, 255; --vie-glow-text: #0b57d0; --vie-glow-tonal-ink: #dbeafe; --vie-control-ink-ratio: 82%; --vie-primary:#1A73E8; --vie-primary-hover:#1867D2; --vie-primary-active:#1558B0; }
+
+html[data-glow-color="green"] { --vie-glow-rgb: 52, 168, 83; --vie-glow-sec-rgb: 86, 196, 150; --vie-stage-rgb: 28, 108, 58; --vie-glow-rim-rgb: 92, 204, 120; --vie-glow-text: #137333; --vie-glow-tonal-ink: #dcfce7; --vie-control-ink-ratio: 70%; --vie-primary:#188038; --vie-primary-hover:#157332; --vie-primary-active:#12632B; }
+
+html[data-glow-color="amber"] { --vie-glow-rgb: 245, 158, 11; --vie-glow-sec-rgb: 244, 114, 64; --vie-stage-rgb: 170, 99, 8; --vie-glow-rim-rgb: 251, 206, 74; --vie-glow-text: #9a3412; --vie-glow-tonal-ink: #fef3c7; --vie-control-ink-ratio: 60%; --vie-primary:#B45309; --vie-primary-hover:#9A4508; --vie-primary-active:#823906; }
+
+html[data-glow-color="red"] { --vie-glow-rgb: 234, 67, 53; --vie-glow-sec-rgb: 246, 133, 92; --vie-stage-rgb: 162, 36, 30; --vie-glow-rim-rgb: 242, 139, 130; --vie-glow-text: #b3261e; --vie-glow-tonal-ink: #fee2e2; --vie-control-ink-ratio: 82%; --vie-primary:#D93025; --vie-primary-hover:#C5221F; --vie-primary-active:#B31D1A; }
+
+html[data-page-scheme="dark"] {
+  color-scheme: dark;
+  --vie-glow-strength:var(--vie-glow-strength-dark,.5);
+  --vie-surface-shadow:
+    0 1px 2px rgba(0,0,0,calc(var(--vie-surface-shadow-depth) * .30)),
+    0 10px 26px rgba(0,0,0,calc(var(--vie-surface-shadow-depth) * .26)),
+    0 26px 60px rgba(0,0,0,calc(var(--vie-surface-shadow-depth) * .30)),
+    inset 0 1px 0 rgba(255,255,255,.10);
+  --vie-press-inset:inset 0 1px 3px rgba(0,0,0,.30),inset 0 -1px 3px rgba(0,0,0,.30),inset 1px 0 3px rgba(0,0,0,.28),inset -1px 0 3px rgba(0,0,0,.28);
+  --vie-press-glow-1:calc(.08 + var(--vie-glow-strength) * .14);
+  --vie-press-glow-2:calc(.05 + var(--vie-glow-strength) * .10);
+  --vie-press-highlight:rgba(255,255,255,.14);
+  --vie-sheet: #22262f;
+  --vie-group: var(--vie-step-2);
+  --vie-control-ink: var(--vie-glow-tonal-ink);
+  --vie-dialog-shadow:
+    inset 0 1px 0 rgba(255,255,255,.14),
+    0 0 0 1px rgba(255,255,255,.10),
+    0 0 28px rgba(var(--vie-glow-rgb), calc(var(--vie-glow-strength) * .16)),
+    0 24px 60px rgba(0,0,0,calc(var(--vie-shadow-depth) * .22));
+  --vie-rim: rgba(255,255,255,.14);
+  --vie-step-1: #16181d;
+  --vie-inset: #121418;
+  --vie-step-2: #1e2128;
+  --vie-step-3: #22262f;
+  --vie-step-4: #2a2f3a;
+  --vie-step-5: #343a48;
+  --vie-step-6: rgba(255, 255, 255, 0.07);
+  --vie-step-7: rgba(255, 255, 255, 0.12);
+  --vie-step-8: rgba(255, 255, 255, 0.20);
+  --vie-bg: var(--vie-step-1);
+  --vie-surface: var(--vie-step-2);
+  --vie-surface-raised: var(--vie-step-4);
+  --vie-ink: #e8eaed;
+  --vie-base-text: #f8fafc;
+  --vie-muted: #a3aab8;
+  --vie-border: var(--vie-step-7);
+  --vie-border-soft: rgba(255, 255, 255, 0.07);
+  --vie-hover: rgba(255, 255, 255, 0.08);
+  --vie-track: var(--vie-inset);
+  --vie-fill-1: rgba(255, 255, 255, 0.035);
+  --vie-fill-2: var(--vie-step-3);
+  --vie-fill-3: var(--vie-step-4);
+  --vie-fill-4: var(--vie-step-5);
+  --vie-panel-glass: rgba(34, 38, 47, 0.82);
+  --vie-capsule-bg: var(--vie-inset);
+  --vie-capsule-glow: none;
+  --vie-shadow: 0 12px 32px rgba(0, 0, 0, 0.36);
+  --vie-btn-shadow: 0 1px 2px rgba(0, 0, 0, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  --vie-inset-shadow: inset 0 2px 6px rgba(0,0,0,.45), inset 0 1px 0 rgba(0,0,0,.55), inset 0 -1px 0 rgba(255,255,255,.05);
+  --vie-tooltip-bg: rgba(22, 24, 30, 0.96);
+  --vie-tooltip-border: rgba(255, 255, 255, 0.16);
+  --vie-ok: #86efac;
+  --vie-err: #fca5a5;
+  --vie-warn: #fcd34d;
+  --vie-scroll-thumb: rgba(215,225,245,.19);
+  --vie-scroll-hover: rgba(255, 255, 255, 0.32);
+  --vie-sem-video:#60A5FA; --vie-sem-speed:#FBBF24; --vie-sem-ocr:#A78BFA; --vie-sem-comment:#FB923C; --vie-sem-auth:#4ADE80; --vie-sem-vlm:#22D3EE;
+}
+
+html[data-page-scheme="dark"][data-capsule-theme="native"] {
+  --vie-dialog-shadow:
+    inset 0 1px 0 rgba(255,255,255,.14),
+    0 0 0 1px rgba(255,255,255,.10),
+    0 24px 60px rgba(0,0,0,calc(var(--vie-shadow-depth) * .22));
+}
+
+html[data-page-scheme="light"] {
+  color-scheme: light;
+  --vie-glow-strength:var(--vie-glow-strength-light,.85);
+  --vie-surface-shadow:
+    0 1px 2px rgba(30,52,88,calc(var(--vie-surface-shadow-depth) * .12)),
+    0 8px 22px rgba(30,52,88,calc(var(--vie-surface-shadow-depth) * .10)),
+    0 24px 52px rgba(30,52,88,calc(var(--vie-surface-shadow-depth) * .09)),
+    inset 0 1px 0 rgba(255,255,255,.72);
+  --vie-press-inset:inset 0 1px 3px rgba(38,58,92,.10),inset 0 -1px 3px rgba(38,58,92,.10),inset 1px 0 3px rgba(38,58,92,.09),inset -1px 0 3px rgba(38,58,92,.09);
+  --vie-press-glow-1:calc(.05 + var(--vie-glow-strength) * .10);
+  --vie-press-glow-2:calc(.03 + var(--vie-glow-strength) * .06);
+  --vie-press-highlight:rgba(255,255,255,.24);
+  --vie-sheet: #f3f6fc;
+  --vie-group: #fff;
+  --vie-control-ink: #3971d0;
+  --vie-control-ink: color-mix(in srgb, rgb(var(--vie-glow-rgb)) var(--vie-control-ink-ratio, 82%), #0f172a);
+  --vie-dialog-shadow:
+    0 1px 2px rgba(15,23,42,calc(var(--vie-shadow-depth) * .23)),
+    0 8px 24px rgba(15,23,42,calc(var(--vie-shadow-depth) * .15)),
+    0 24px 60px rgba(15,23,42,calc(var(--vie-shadow-depth) * .18)),
+    inset 0 1px 0 rgba(255,255,255,.65),
+    0 0 0 1px rgba(15,23,42,calc(var(--vie-shadow-depth) * .11));
+  --vie-press-color:color-mix(in srgb,white 84%,var(--vie-inset));
+  --vie-rim: rgba(255,255,255,.92);
+  --vie-step-1: #e9eef6;
+  --vie-inset: #e2e9f4;
+  --vie-step-2: #ffffff;
+  --vie-step-3: #ffffff;
+  --vie-step-4: #f3f6fc;
+  --vie-step-5: #ffffff;
+  --vie-step-6: rgba(15, 23, 42, 0.09);
+  --vie-step-7: rgba(15, 23, 42, 0.18);
+  --vie-step-8: rgba(15, 23, 42, 0.32);
+  --vie-bg: var(--vie-step-1);
+  --vie-surface: var(--vie-step-2);
+  --vie-surface-raised: var(--vie-step-5);
+  --vie-ink: #1f2328;
+  --vie-base-text: #0f172a;
+  --vie-muted: #4b5563;
+  --vie-border: var(--vie-step-6);
+  --vie-border-soft: rgba(15, 23, 42, 0.07);
+  --vie-hover: rgba(15, 23, 42, 0.05);
+  --vie-track: var(--vie-inset);
+  --vie-fill-1: #f3f6fc;
+  --vie-fill-2: var(--vie-inset);
+  --vie-fill-3: #d8dee9;
+  --vie-fill-4: #cbd5e1;
+  --vie-panel-glass: rgba(249, 252, 255, 0.78);
+  --vie-capsule-bg: var(--vie-inset);
+  --vie-capsule-glow: none;
+  --vie-shadow: 0 6px 20px rgba(15, 23, 42, 0.07);
+  --vie-btn-shadow: 0 1px 2px rgba(15, 23, 42, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  --vie-inset-shadow: inset 0 2px 5px rgba(15,23,42,.14), inset 0 1px 2px rgba(15,23,42,.10), inset 0 -1px 0 rgba(255,255,255,.85);
+  --vie-tooltip-bg: rgba(255, 255, 255, 0.98);
+  --vie-tooltip-border: rgba(15, 23, 42, 0.14);
+  --vie-ok: #15803d;
+  --vie-err: #b91c1c;
+  --vie-warn: #b45309;
+  --vie-scroll-thumb: rgba(43,56,81,.24);
+  --vie-scroll-hover: rgba(15, 23, 42, 0.34);
+}
+
+/* 浅色高亮字色：四色按各自对比度上限向主题色靠拢；回退行在前，color-mix 在后。 */
+html[data-page-scheme="light"][data-glow-color="blue"] { --vie-control-ink: #3971d0; --vie-control-ink: color-mix(in srgb, rgb(var(--vie-glow-rgb)) 82%, #0f172a); }
+
+html[data-page-scheme="light"][data-glow-color="green"] { --vie-control-ink: #297c47; --vie-control-ink: color-mix(in srgb, rgb(var(--vie-glow-rgb)) 70%, #0f172a); }
+
+html[data-page-scheme="light"][data-glow-color="amber"] { --vie-control-ink: #996817; --vie-control-ink: color-mix(in srgb, rgb(var(--vie-glow-rgb)) 60%, #0f172a); }
+
+html[data-page-scheme="light"][data-glow-color="red"] { --vie-control-ink: #c33b33; --vie-control-ink: color-mix(in srgb, rgb(var(--vie-glow-rgb)) 82%, #0f172a); }
+
+html[data-capsule-theme="proglow"][data-page-scheme="dark"] {
+  --vie-surface: #1e2128;
+  --vie-surface-raised: var(--vie-step-4);
+  --vie-ink: #e8eaed;
+  --vie-muted: #a3aab8;
+  --vie-border: var(--vie-step-7);
+  --vie-pro-top: rgba(255, 255, 255, 0.12);
+  --vie-pro-edge: rgba(255, 255, 255, 0.10);
+  --vie-pro-contact: 0 2px 8px rgba(0, 0, 0, .38);
+}
+
+html[data-capsule-theme="proglow"][data-page-scheme="light"] {
+  --vie-pro-top: rgba(255, 255, 255, 0.96);
+  --vie-pro-edge: rgba(255, 255, 255, 0.72);
+  --vie-pro-contact: 0 2px 8px rgba(15, 23, 42, .10);
+}
+
+/* Pro 辉光：深烟熏玻璃、顶缘冷白镜面与纯主题色底部内晕；强度全程随 --vie-glow-strength 联动。 */
+html[data-capsule-theme="proglow"] {
+  --vie-pro-alpha: calc(var(--vie-glow-strength) * .56);
+  --vie-pro-mid-alpha: calc(var(--vie-glow-strength) * .18);
+  --vie-pro-rim-alpha: calc(var(--vie-glow-strength) * .32);
+  --vie-pro-glow-image:
+    radial-gradient(ellipse 86% 78% at 50% 112%, rgba(var(--vie-glow-rgb), var(--vie-pro-alpha)) 0%, rgba(var(--vie-glow-rgb), var(--vie-pro-mid-alpha)) 46%, transparent 82%),
+    linear-gradient(180deg, var(--vie-pro-top), transparent 36%);
+  --vie-capsule-glow:
+    inset 0 1px 0 var(--vie-pro-top),
+    inset 0 -1px 8px rgba(var(--vie-glow-rim-rgb), var(--vie-pro-rim-alpha)),
+    var(--vie-pro-contact);
+}
+
+/* ===== 0.1.2-alpha.8 方案一背景与光效精修 / 全站外凸壳彩虹边 / 外柔内锐槽 / 深浅分治按压 ===== */
+@property --vie-prism-angle { syntax:"<angle>"; inherits:true; initial-value:118deg; }

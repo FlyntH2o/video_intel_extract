@@ -354,7 +354,7 @@ class McpProtocolTests(unittest.TestCase):
                 "protocolVersion": "2025-06-18", "capabilities": {},
                 "clientInfo": {"name": "offline-test", "version": "1"}}})
             init_frame = wait_id(1)
-            self.assertEqual(init_frame["result"]["serverInfo"]["version"], "0.1.3-alpha.4")
+            self.assertEqual(init_frame["result"]["serverInfo"]["version"], "0.1.3-alpha.5")
             send({"jsonrpc": "2.0", "method": "notifications/initialized"})
             send({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
             list_frame = wait_id(2)

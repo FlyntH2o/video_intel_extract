@@ -19,6 +19,32 @@ BASE = "http://127.0.0.1:17171/"
 JOB = "a" * 12
 
 
+def read_css_bundle():
+    entry = (WEB / "app.css").read_text(encoding="utf-8")
+    names = re.findall(r'@import\s+"([^"]+)"\s+layer\([^)]+\);', entry)
+    files = [WEB / name.lstrip("/") for name in names]
+    return "\n".join([entry, *(path.read_text(encoding="utf-8") for path in files)])
+
+
+def read_js_bundle():
+    paths = [WEB / "app.js", *sorted((WEB / "modules").glob("*.js"))]
+    return "\n".join(path.read_text(encoding="utf-8") for path in paths)
+
+
+def wait_settled(page, timeout_ms=4000):
+    """Wait for finite animations only; infinite ambient loops must never block."""
+    page.evaluate("""async (timeout) => {
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const anims = document.getAnimations().filter(a =>
+        (a.effect?.getComputedTiming?.()?.iterations ?? a.effect?.getTiming?.()?.iterations) !== Infinity);
+      await Promise.race([
+        Promise.allSettled(anims.map(a => a.finished)),
+        new Promise(resolve => setTimeout(resolve, timeout)),
+      ]);
+      await new Promise(resolve => requestAnimationFrame(resolve));
+    }""", timeout_ms)
+
+
 def sample_image(i):
     image = Image.new("RGB", (640, 360), (16, 29 + i % 45, 54))
     draw = ImageDraw.Draw(image)
@@ -170,10 +196,18 @@ class BrowserReview(unittest.TestCase):
             route.abort()
             return
         path = url[len(BASE):].split("?")[0]
-        if path in ("", "app.js", "app.css"):
-            route.fulfill(path=WEB / (path or "index.html"))
+        if path in ("", "index.html"):
+            route.fulfill(path=WEB / "index.html", content_type="text/html; charset=utf-8")
+        elif path == "app.css":
+            route.fulfill(path=WEB / "app.css", content_type="text/css; charset=utf-8")
+        elif path == "app.js":
+            route.fulfill(path=WEB / "app.js", content_type="text/javascript; charset=utf-8")
+        elif re.fullmatch(r"styles/[a-z0-9-]+\.css", path):
+            route.fulfill(path=WEB / path, content_type="text/css; charset=utf-8")
+        elif re.fullmatch(r"modules/[a-z0-9-]+\.js", path):
+            route.fulfill(path=WEB / path, content_type="text/javascript; charset=utf-8")
         elif path == "api/health":
-            route.fulfill(json={"ok": True, "version": "0.1.3-alpha.4", "ytdlp_available": True, "ocr_backend": "rapidocr", "ocr_device": "DirectML GPU"})
+            route.fulfill(json={"ok": True, "version": "0.1.3-alpha.5", "ytdlp_available": True, "ocr_backend": "rapidocr", "ocr_device": "DirectML GPU"})
         elif path == "api/pool":
             route.fulfill(json={"ok": True, "nodes": [], "available_count": 1, "vision_available_count": 1})
         elif path == "api/extract":
@@ -274,7 +308,7 @@ class BrowserReview(unittest.TestCase):
         from threading import Thread
         import mimetypes
         old, down, count = True, False, 1
-        version = '0.1.3-alpha.4'
+        version = '0.1.3-alpha.5'
         old_worker = b"""self.oninstall=e=>e.waitUntil(caches.open('vie-shell-alpha10-v1')
           .then(c=>c.put('/',new Response('stale alpha.10'))));
           self.onactivate=e=>e.waitUntil(self.clients.claim());"""
@@ -300,12 +334,17 @@ class BrowserReview(unittest.TestCase):
                     mime,body = 'text/javascript',old_worker
                 elif path == '/' and old:
                     mime,body = 'text/html',b'<title>alpha.10</title>'
-                elif path in ('/','/index.html','/app.js','/app.css','/sw.js','/manifest.webmanifest','/icon-192.png','/icon-512.png'):
+                elif path in ('/','/index.html','/app.js','/app.css','/sw.js','/manifest.webmanifest','/icon-192.png','/icon-512.png') or re.fullmatch(r'/(?:styles/[a-z0-9-]+\.css|modules/[a-z0-9-]+\.js)', path):
                     if down and path == '/':
                         self.close_connection = True
                         return
                     name = path[1:] or 'index.html'
-                    mime = 'text/javascript' if name.endswith('.js') else mimetypes.guess_type(name)[0] or 'application/octet-stream'
+                    if name.startswith('styles/'):
+                        mime = 'text/css'
+                    elif name.endswith('.js'):
+                        mime = 'text/javascript'
+                    else:
+                        mime = mimetypes.guess_type(name)[0] or 'application/octet-stream'
                     body = (WEB/name).read_bytes()
                 else:
                     self.send_error(404)
@@ -342,7 +381,7 @@ class BrowserReview(unittest.TestCase):
                 for page in pages:
                     self.assertEqual(page.evaluate('window.checks')[2]['percent'],42)
                 self.assertFalse([k for k in a.evaluate('caches.keys()') if k.startswith('vie-shell-')])
-                self.assertIn("vie-shell-0.1.3-alpha4-v1", a.request.get(base + "sw.js").text())
+                self.assertIn("vie-shell-0.1.3-alpha5-v1", a.request.get(base + "sw.js").text())
                 a.fill('#videoUrlInput','保留输入')
                 b.reload()
                 b.click('#openLibrary')
@@ -1244,6 +1283,7 @@ class BrowserReview(unittest.TestCase):
                     p.locator(f"#themeControls [data-texture={texture}]").click()
                     p.locator(f"#themeControls [data-glow={glow}]").click()
                     p.wait_for_timeout(240)
+                    wait_settled(p)
                     info = self._alpha5_button_metrics(p)
                     self.assertEqual(info["bg"], list(normal), (scheme, texture, glow, info))
                     self.assertEqual(info["fg"], [255, 255, 255], (scheme, texture, glow, info))
@@ -1281,10 +1321,19 @@ class BrowserReview(unittest.TestCase):
                     self.assertEqual(pressed["outlineStyle"], "none")
                     p.mouse.move(0, 0)
                     p.wait_for_timeout(120)
-        self.assertFalse(p.evaluate("""() => [...document.styleSheets].some(sheet => {
-          try { return [...sheet.cssRules].some(r => r.selectorText && r.selectorText.includes('.vie-primary-btn') && /brightness/i.test(r.style.filter || '')); }
-          catch (_) { return false; }
-        })"""))
+        self.assertFalse(p.evaluate("""() => {
+          const rules = [];
+          const walk = list => {
+            if (!list) return;
+            for (const r of list) {
+              if (r.selectorText) rules.push(r);
+              if (r.styleSheet) { try { walk(r.styleSheet.cssRules); } catch (_) {} }
+              if (r.cssRules) walk(r.cssRules);
+            }
+          };
+          for (const sheet of document.styleSheets) { try { walk(sheet.cssRules); } catch (_) {} }
+          return rules.some(r => r.selectorText.includes('.vie-primary-btn') && /brightness/i.test(r.style?.filter || ''));
+        }"""))
         self.assertFalse(self.errors, self.errors)
 
     def test_alpha4_background_styles_and_first_paint(self):
@@ -1915,9 +1964,9 @@ class BrowserReview(unittest.TestCase):
 
     def test_alpha6_glow_wells_mist_ink_icons_copy(self):
         p = self.start(1440, 900)
-        self.assertEqual(p.inner_text("#versionBadge"), "0.1.3-alpha.4")
-        self.assertIn("0.1.3-alpha.4", p.title())
-        self.assertIn("vie-shell-0.1.3-alpha4-v1", (WEB / "sw.js").read_text(encoding="utf-8"))
+        self.assertEqual(p.inner_text("#versionBadge"), "0.1.3-alpha.5")
+        self.assertIn("0.1.3-alpha.5", p.title())
+        self.assertIn("vie-shell-0.1.3-alpha5-v1", (WEB / "sw.js").read_text(encoding="utf-8"))
 
         # 1) 14 枚步进器（28 个加减按钮）全部为 24x24 居中路径
         steppers = p.evaluate("""() => [...document.querySelectorAll('.vie-stepper')].map(w => ({
@@ -2360,7 +2409,7 @@ class BrowserReview(unittest.TestCase):
 
     def test_alpha7_backgrounds_prism_wells(self):
         p = self.start(1440, 900)
-        css = (WEB / "app.css").read_text(encoding="utf-8")
+        css = read_css_bundle()
         css_norm = re.sub(r"\s+", "", css)
         self.assertNotIn("54deg54deg", css_norm)
         for token in ("#38e8ff", "#5aa7ff", "#b48cff", "#ff7ec8", "#ffd875", "feTurbulence", "baseFrequency", "data:image/svg+xml"):
@@ -2595,7 +2644,7 @@ class BrowserReview(unittest.TestCase):
 
     def test_alpha7_motion_indicators_reduced_motion(self):
         p = self.start(1440, 900)
-        css = (WEB / "app.css").read_text(encoding="utf-8")
+        css = read_css_bundle()
         css_norm = re.sub(r"\s+", "", css)
         for token in ("@property--vie-prism-angle", "@starting-style", "@keyframesvie-prism-sweep",
                       "@keyframesvie-prism-breathe", "@keyframesvie-primary-sheen", "@keyframesvie-copy-pop",
@@ -2603,8 +2652,9 @@ class BrowserReview(unittest.TestCase):
                       "@media(prefers-reduced-motion:reduce)"):
             self.assertIn(token, css_norm)
         self.assertIsNone(re.search(r"transition(?:-property)?\s*:[^;{}]*backdrop-filter", css))
-        self.assertIn("vie-prism-sweep", (WEB / "app.js").read_text(encoding="utf-8"))
-        self.assertIn("vie-seg-indicator", (WEB / "app.js").read_text(encoding="utf-8"))
+        js = read_js_bundle()
+        self.assertIn("vie-prism-sweep", js)
+        self.assertIn("vie-seg-indicator", js)
 
         def check_rows(rows, tag):
             self.assertTrue(rows, tag)
@@ -2956,9 +3006,9 @@ class BrowserReview(unittest.TestCase):
 
     def test_alpha9_surgical_frontend_finish(self):
         p = self.start(1440, 900)
-        self.assertEqual(p.inner_text("#versionBadge"), "0.1.3-alpha.4")
-        self.assertIn("0.1.3-alpha.4", p.title())
-        self.assertIn("vie-shell-0.1.3-alpha4-v1", (WEB / "sw.js").read_text(encoding="utf-8"))
+        self.assertEqual(p.inner_text("#versionBadge"), "0.1.3-alpha.5")
+        self.assertIn("0.1.3-alpha.5", p.title())
+        self.assertIn("vie-shell-0.1.3-alpha5-v1", (WEB / "sw.js").read_text(encoding="utf-8"))
 
         def bare_checkboxes():
             return p.evaluate("""() => [...document.querySelectorAll('input[type=checkbox]')]
@@ -3169,6 +3219,7 @@ class BrowserReview(unittest.TestCase):
         panel.locator('[data-bg-choice="mesh"]').click()
         panel.locator('[data-glow="blue"]').click()
         p.wait_for_timeout(340)
+        wait_settled(p)
         check_switches()
         dark_mesh = p.evaluate("""() => { const a=document.querySelector('.vie-ambient'), c=getComputedStyle(a);
           return {color:c.backgroundColor,image:c.backgroundImage}; }""")
@@ -3222,6 +3273,7 @@ class BrowserReview(unittest.TestCase):
         p.click("#openSettingsBtn")
         p.click("[data-settings-tab=appearance]")
         p.wait_for_timeout(80)
+        wait_settled(p)
         indicator_sel = '[data-settings-pane="appearance"] .vie-seg-ctrl .vie-seg-indicator'
         glow_carriers = [indicator_sel, ".vie-settings-dialog"]
         flat_carriers = ["#openSettingsBtn", "#subMoreBtn"]
@@ -3258,6 +3310,7 @@ class BrowserReview(unittest.TestCase):
         panel.locator('[data-scheme="light"]').click()
         panel.locator('[data-glow="blue"]').click()
         p.wait_for_timeout(80)
+        wait_settled(p)
         check_switches()
         light_style = p.evaluate("""() => { const c=getComputedStyle(document.querySelector('#openSettingsBtn'));
           return {bg:c.backgroundColor,shadow:c.boxShadow,image:c.backgroundImage}; }""")
@@ -3267,6 +3320,7 @@ class BrowserReview(unittest.TestCase):
         self.assertFalse([e for e in css_rgba_entries(light_style["shadow"] + " | " + light_style["image"]) if e[:3] == sec])
         panel.locator('[data-bg-choice="mesh"]').click()
         p.wait_for_timeout(340)
+        wait_settled(p)
         light_mesh = p.evaluate("""() => { const c=getComputedStyle(document.querySelector('.vie-ambient'));
           return {color:c.backgroundColor,image:c.backgroundImage}; }""")
         self.assertEqual(light_mesh["color"], "rgb(242, 245, 251)")

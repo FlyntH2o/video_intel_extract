@@ -29,7 +29,7 @@ ROOT = Path(__file__).resolve().parent.parent
 PACKAGE_DIR = ROOT / "src" / "hatldw"
 FORWARDERS = ("server.py", "mcp_server.py", "video_intel_extract.py", "api_pool.py",
               "asr_router.py", "library_tools.py", "pack_portable.py")
-EXPECTED_VERSION = "0.1.3-alpha.4"
+EXPECTED_VERSION = "0.1.3-alpha.5"
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
@@ -103,6 +103,13 @@ class LayoutAndPathsTests(unittest.TestCase):
     def test_02_resources_three_state_data_dir_and_read_only_install(self):
         resource_root = resources.files("hatldw")
         for rel in (("web", "index.html"), ("web", "sw.js"), ("assets", "logo.svg")):
+            self.assertTrue(resource_root.joinpath(*rel).is_file(), rel)
+        style_files = sorted((PACKAGE_DIR / "web" / "styles").glob("*.css"))
+        module_files = sorted((PACKAGE_DIR / "web" / "modules").glob("*.js"))
+        self.assertEqual({p.name for p in style_files}, {"tokens.css", "base.css", "layout.css", "components.css", "themes.css", "states.css"})
+        self.assertTrue(6 <= len(module_files) <= 10, len(module_files))
+        for path in [*style_files, *module_files]:
+            rel = path.relative_to(PACKAGE_DIR).parts
             self.assertTrue(resource_root.joinpath(*rel).is_file(), rel)
         resolved = pkg_paths.resolve_resource_dir()
         self.assertEqual(resolved, PACKAGE_DIR.resolve())
@@ -221,8 +228,10 @@ class LayoutAndPathsTests(unittest.TestCase):
             stem = path.stem
             if stem not in ("__init__", "__main__"):
                 self.assertRegex(stem, snake, path.name)
-        web_files = [p for p in sorted((PACKAGE_DIR / "web").iterdir()) if p.is_file()]
+        web_files = [p for p in sorted((PACKAGE_DIR / "web").rglob("*")) if p.is_file()]
         self.assertTrue(web_files)
+        self.assertTrue(any("styles" in p.parts for p in web_files))
+        self.assertTrue(any("modules" in p.parts for p in web_files))
         for path in web_files:
             self.assertRegex(path.stem, kebab, path.name)
             self.assertRegex(path.suffix.lower().lstrip("."), r"^[a-z0-9]+$", path.name)
@@ -250,6 +259,8 @@ class LayoutAndPathsTests(unittest.TestCase):
             "pyproject.toml", "docs/naming_and_layout.md", "tests/test_layout_and_paths.py",
             *FORWARDERS,
         }
+        required.update(p.relative_to(ROOT).as_posix() for p in (PACKAGE_DIR / "web" / "styles").glob("*.css"))
+        required.update(p.relative_to(ROOT).as_posix() for p in (PACKAGE_DIR / "web" / "modules").glob("*.js"))
         missing = sorted(required - set(manifest))
         self.assertEqual(missing, [])
         for item in manifest:

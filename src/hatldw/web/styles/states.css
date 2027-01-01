@@ -1,0 +1,71 @@
+/* 交互状态、按压与键盘焦点反馈收归末层；唯一允许 !important 的层。 */
+
+html.vie-boot .vie-app *, html.vie-boot .vie-app *::before, html.vie-boot .vie-app *::after {
+  transition:none !important;animation:none !important;
+}
+
+[hidden] { display: none !important; }
+
+.vie-ambient-ghost.is-leaving { opacity:0 !important; }
+
+@media (prefers-reduced-motion:reduce) {
+  :is(#settingsModal,#settingsModal .vie-settings-dialog,#library,#quickPopover,.vie-dd-menu,#vieTooltip,body,.vie-ambient,.vie-ambient-ghost,.vie-surface,.vie-group,.vie-seg-indicator) { transition:none !important; }
+  #runBtn::before, #copyMdBtn.is-copied .vie-copy-label, #copyMdBtn.is-copied svg, #copySubBtn.is-copied::before, .vie-step-val.is-stepped, :is(#tabFrames,#tabComments,#tabMarkdown,.vie-settings-pane):not([hidden]), .vie-app:has(#stopBtn:not([hidden])) #healthPill.is-ok .vie-status-dot { animation:none !important; }
+  html[data-capsule-theme="proglow"].vie-prism-sweep :is(.vie-settings-dialog,#library,.vie-topbar.vie-surface,.vie-hero-bar.vie-surface,.vie-progress-strip.vie-surface,.vie-results-panel.vie-surface)::before,
+  html[data-capsule-theme="proglow"] :is(.vie-settings-dialog,#library,.vie-topbar.vie-surface,.vie-hero-bar.vie-surface,.vie-progress-strip.vie-surface,.vie-results-panel.vie-surface):hover::before,
+  html[data-capsule-theme="proglow"] .vie-app:has(#stopBtn:not([hidden])) .vie-progress-strip.vie-surface::before { animation:none !important; }
+}
+
+@media (prefers-reduced-motion:reduce) {
+  :is(button,a.vie-soft-btn,[role="button"],summary,.vie-switch,.vie-dropzone,.vie-frame-note-content,.vie-disclosure-pull,
+      .vie-progress-fill,.vie-log-body,.vie-log-box,.vie-step-wheel,.vie-switch-track), .vie-switch-track::after {
+    transition-duration:0s !important;transition-delay:0s !important;scale:none !important;translate:none !important;
+  }
+  .vie-log-status.is-typing::after {animation:none;opacity:0;}
+}
+
+/* 三档按压：严格位于 alpha.9 Pro 辉光之后，以根属性选择器自然覆盖。 */
+html[data-press-style="glow-inset"] :is(.vie-primary-btn,.vie-soft-btn,.vie-accent-btn,.vie-icon-control,#pasteVideo,#copyVideo,#clearVideo,.vie-seg-ctrl button,.vie-chip-pill,.vie-step-btn,.vie-dd-btn,.vie-cue-star):not(:disabled,.is-disabled,[aria-disabled="true"]):is(:active,.is-pressed) {
+  translate: 0 1px;
+  scale: .97;
+  --vie-control-shadow:
+    var(--vie-press-inset),
+    0 0 10px rgba(var(--vie-glow-rgb), var(--vie-press-glow-1)),
+    0 0 20px rgba(var(--vie-glow-rgb), var(--vie-press-glow-2));
+  box-shadow: var(--vie-control-shadow);
+  filter: none;
+  transition: none;
+}
+
+html[data-press-style="inset"] :is(.vie-primary-btn,.vie-soft-btn,.vie-accent-btn,.vie-icon-control,#pasteVideo,#copyVideo,#clearVideo,.vie-seg-ctrl button,.vie-chip-pill,.vie-step-btn,.vie-dd-btn,.vie-cue-star):not(:disabled,.is-disabled,[aria-disabled="true"]):is(:active,.is-pressed) {
+  translate: 0 1px;
+  scale: .97;
+  background-image: none;
+  --vie-control-shadow: var(--vie-press-inset);
+  box-shadow: var(--vie-control-shadow);
+  filter: none;
+  transition: none;
+}
+
+html[data-press-style="glow"] :is(.vie-primary-btn,.vie-soft-btn,.vie-accent-btn,.vie-icon-control,#pasteVideo,#copyVideo,#clearVideo,.vie-seg-ctrl button,.vie-chip-pill,.vie-step-btn,.vie-dd-btn,.vie-cue-star):not(:disabled,.is-disabled,[aria-disabled="true"]):is(:active,.is-pressed) {
+  translate: none;
+  scale: .98;
+  --vie-control-shadow:
+    0 0 10px rgba(var(--vie-glow-rgb), calc(.20 + var(--vie-glow-strength) * .22)),
+    0 0 22px rgba(var(--vie-glow-rgb), calc(.10 + var(--vie-glow-strength) * .14)),
+    inset 0 1px 0 var(--vie-press-highlight);
+  box-shadow: var(--vie-control-shadow);
+  filter: none;
+  transition: none;
+}
+
+/* 键盘焦点环放在全文件最末位，避免 Pro 辉光与按压覆盖焦点提示。 */
+html[data-kbd-nav="1"] :is(button,input,textarea,summary,[role="button"],a[href],#frameRail,.vie-log-box):focus-visible {
+  outline:none;box-shadow:var(--vie-ring),var(--vie-control-shadow,0 0 transparent);
+}
+
+html[data-kbd-nav="1"] .vie-switch input:focus-visible + .vie-switch-track {
+  box-shadow:var(--vie-ring),var(--vie-inset-shadow);
+}
+
+
