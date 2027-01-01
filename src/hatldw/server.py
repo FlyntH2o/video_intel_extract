@@ -1,0 +1,1747 @@
+#!/usr/bin/env python3
+"""
+视频内容多模态提取工具本地 Web 服务（0.1.3-alpha.4）
+- 仅使用 Python 标准库（ThreadingHTTPServer），严格绑定 127.0.0.1
+- 支持链接直扒（yt-dlp＋B 站多 CDN＋多级树状热评）与本地视频/字幕上传双模式
+- 预留 POST /api/ingest/bilibili 接收队列，并支持 POST /api/ingest/bilibili/run 一键触发提取
+"""
+
+from __future__ import annotations
+
+import argparse
+import ipaddress
+import errno
+import socket
+import os
+import secrets
+from http.cookies import CookieError, SimpleCookie
+from urllib.parse import urlencode
+import json
+import logging
+import mimetypes
+import re
+import shutil
+import threading
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from hatldw import library_tools as library
+import time
+import sys
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, unquote, urlparse
+
+from hatldw.api_pool import (
+    ApiPoolClient,
+    load_pool_config,
+    sanitize_pool_for_api,
+    save_pool_config,
+)
+from hatldw.runtime import get_shared_runtime
+from hatldw.video_intel_extract import (
+    APP_VERSION,
+    HARD_SUB_BAND,
+    MAX_COOKIE_FILE_BYTES,
+    OCR_BACKEND,
+    YTDLP_AVAILABLE,
+    CommentItem,
+    JobCancelledError,
+    KeyframeItem,
+    SubtitleItem,
+    chrome_cookies_to_netscape,
+    default_ocr_device,
+    download_video_with_ytdlp,
+    fetch_bilibili_hot_comments,
+    fetch_soft_subtitles_only,
+    filter_comments_with_ai,
+    format_subtitles_srt,
+    format_subtitles_txt,
+    inspect_netscape_cookie_file,
+    is_bilibili_url,
+    merge_timeline_markdown,
+    merge_authoritative_subtitles,
+    normalize_video_url,
+    polish_subtitles_with_ai,
+    run_pipeline,
+    scan_local_cookie_files,
+    scan_local_models,
+    split_ocr_subtitle_and_screen,
+)
+
+_RUNTIME = get_shared_runtime()
+BASE_DIR = _RUNTIME.data_dir
+WEB_DIR = _RUNTIME.web_dir
+RUNS_DIR = _RUNTIME.runs_dir
+UPLOADS_DIR = RUNS_DIR / "_uploads"
+INGEST_DIR = _RUNTIME.ingest_dir
+POOL_CONFIG_PATH = _RUNTIME.pool_config_path
+_POOL_CLIENT = _RUNTIME.pool_client
+log = logging.getLogger("video_intel_extract.server")
+
+_FAVICON_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
+    '<rect width="32" height="32" rx="8" fill="#1d4ed8"/>'
+    '<rect x="6" y="9" width="20" height="14" rx="3" fill="none" stroke="#ffffff" stroke-width="2"/>'
+    '<path d="M13.5 13l6 3-6 3z" fill="#ffffff"/>'
+    '</svg>'
+)
+
+ALLOWED_VIDEO_EXTS = {".mp4", ".mkv", ".webm", ".mov", ".avi"}
+ALLOWED_SUB_EXTS = {".srt", ".vtt", ".json"}
+ALLOWED_DOWNLOADS = {"timeline_report.md", "timeline.json", "subtitles.txt", "subtitles.srt"}
+ALLOWED_QUALITIES = {"480p", "720p", "1080p", "best"}
+ALLOWED_COOKIES = {"none", "chrome", "edge", "firefox", "opera", "brave"}
+ALLOWED_BILI_CDNS = {"overseas", "cn", "native"}
+ALLOWED_VLM_MODES = {"standard", "accessible_ad"}
+ALLOWED_VLM_SOURCES = {"pool", "manual", "off"}
+ALLOWED_COMMENT_SORTS = {"hot", "replies", "likes"}
+ALLOWED_SUB_PRIORITIES = {"hard_first", "soft_first"}
+ALLOWED_EXPORT_MODES = {"compact", "full"}
+BLOCKED_PATH_PARTS = {".secrets", "token.json", "00_运行手册", "enti-ub", "05_数据备份"}
+MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB
+MAX_JSON_BYTES = 16 * 1024 * 1024  # 16 MiB
+
+_JOBS: dict[str, dict[str, Any]] = {}
+_JOBS_LOCK = threading.Lock()
+_SERIAL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="extraction")
+
+
+def _dispatch(uid, params):
+    with _JOBS_LOCK:
+        job = _JOBS[uid]
+        if job["cancel_event"].is_set():
+            return
+        job["status"] = "running"
+    _run_job(uid, params)
+
+_UPLOADS: dict[str, dict[str, Any]] = {}
+_UPLOADS_LOCK = threading.Lock()
+
+
+def _safe_filename(name: str, fallback: str = "file.bin") -> str:
+    base = Path(name or fallback).name
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", base).strip(" .")
+    return cleaned or fallback
+
+
+def _is_blocked_path(raw: str) -> bool:
+    low = raw.lower()
+    return any(part.lower() in low for part in BLOCKED_PATH_PARTS)
+
+
+def _clamp_float(val: Any, default: float, lo: float, hi: float) -> float:
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, num))
+
+
+def _clamp_int(val: Any, default: int, lo: int, hi: int) -> int:
+    try:
+        num = int(round(float(val)))
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, num))
+
+
+def _append_log(job_id: str, stage: int, percent: int, message: str) -> None:
+    with _JOBS_LOCK:
+        job = _JOBS.get(job_id)
+        if not job:
+            return
+        job["stage"] = stage
+        job["percent"] = max(0, min(100, int(percent)))
+        job["logs"].append(
+            {
+                "ts": time.strftime("%H:%M:%S"),
+                "stage": stage,
+                "message": message,
+            }
+        )
+        if len(job["logs"]) > 240:
+            job["logs"] = job["logs"][-240:]
+
+
+def _run_job(job_id: str, params: dict[str, Any]) -> None:
+    out_dir = RUNS_DIR / job_id
+    dl_dir: Path | None = None
+    temp_sub_path: Path | None = params.get("temp_sub_path")
+    video_url: str = params.get("video_url") or ""
+    with _JOBS_LOCK:
+        cancel_event: threading.Event | None = _JOBS.get(job_id, {}).get("cancel_event")
+        vlm_skip_event: threading.Event | None = _JOBS.get(job_id, {}).get("vlm_skip_event")
+
+    def progress_cb_stage0(event: dict[str, Any]) -> None:
+        _append_log(job_id, event["stage"], event["percent"], event["message"])
+
+    def progress_cb_pipeline(event: dict[str, Any]) -> None:
+        if "ocr_device" in event:
+            with _JOBS_LOCK:
+                _JOBS[job_id]["ocr_device"] = event["ocr_device"]
+        with _JOBS_LOCK:
+            job_ref = _JOBS.get(job_id)
+            if job_ref is not None:
+                for key in ("vlm_cooling_down", "can_skip_vlm", "vlm_skipped"):
+                    if key in event:
+                        job_ref[key] = bool(event[key])
+        pct = event["percent"]
+        if video_url:
+            pct = 20 + int(round((pct / 100.0) * 80))
+        _append_log(job_id, event["stage"], pct, event["message"])
+
+    try:
+        video_path: Path | None = params.get("video_path")
+        sub_path: Path | None = params.get("sub_path")
+        source_meta: dict[str, Any] | None = None
+
+        comments_list = []
+        comment_sec = 0.0
+        if video_url:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            dl_dir = out_dir / "_dl_tmp"
+            dl = download_video_with_ytdlp(
+                url=video_url,
+                out_dir=out_dir,
+                quality=params["quality"],
+                browser_cookies=params["browser_cookies"],
+                cookies_file=params.get("cookies_file", ""),
+                bili_cdn=params.get("bili_cdn", "overseas"),
+                bili_threads=params.get("bili_threads", 8),
+                cancel_event=cancel_event,
+                progress_cb=progress_cb_stage0,
+            )
+            dl_dir = dl["dl_dir"]
+            video_path = dl["video_path"]
+            stage0_sec = float(dl.get("stage0_sec") or 0.0)
+            if dl.get("sub_path") is not None:
+                sub_path = dl["sub_path"]
+            source_meta = dl.get("source_meta")
+            if params.get("fallback_title") and source_meta and not source_meta.get("title"):
+                source_meta["title"] = params["fallback_title"]
+            if params.get("fetch_comments", True) and is_bilibili_url(video_url):
+                comments_list, comment_sec, comment_note = fetch_bilibili_hot_comments(
+                    url=video_url,
+                    aid=dl.get("aid"),
+                    max_comments=params.get("comment_limit", 25),
+                    max_sub_replies=params.get("sub_reply_limit", 20),
+                    comment_sort=params.get("comment_sort", "hot"),
+                    cookies_file=params.get("cookies_file", ""),
+                    browser_cookies=params.get("browser_cookies", "none"),
+                    cancel_event=cancel_event,
+                    progress_cb=progress_cb_stage0,
+                )
+            else:
+                comment_note = ""
+        else:
+            stage0_sec = 0.0
+
+        if video_path is None:
+            raise RuntimeError("未获取到有效视频输入")
+
+        res = run_pipeline(
+            video_path=video_path,
+            out_dir=out_dir,
+            sub_path=sub_path,
+            sample_fps=params["fps"],
+            diff_threshold=params["diff"],
+            min_blur=params["blur"],
+            batch_size=params["batch_size"],
+            ocr_enabled=params.get("ocr_enabled", True),
+            ocr_threads=params.get("ocr_threads", 4),
+            ocr_device=params["ocr_device"],
+            use_cls=params["use_cls"],
+            ocr_max_width=params.get("ocr_max_width", 1280),
+            vlm_url=params["vlm_url"],
+            vlm_key=params["vlm_key"],
+            vlm_model=params["vlm_model"],
+            vlm_prompt_mode=params.get("vlm_prompt_mode", "standard"),
+            vlm_no_think=params.get("vlm_no_think", True),
+            vlm_source=params.get("vlm_source", "off"),
+            pool_client=_POOL_CLIENT,
+            source_meta=source_meta,
+            comments=comments_list,
+            stage0_sec=stage0_sec,
+            comment_sec=comment_sec,
+            subtitle_priority=params.get("subtitle_priority", "hard_first"),
+            dedup_rolling_subs=params.get("dedup_rolling_subs", True),
+            remove_watermarks=params.get("remove_watermarks", True),
+            corner_pixel_mask=params.get("corner_pixel_mask", True),
+            export_mode=params.get("export_mode", "compact"),
+            max_vlm_batches=params.get("max_vlm_batches", 16),
+            cache_dir=RUNS_DIR / "_stage_cache",
+            asr_language=params.get("asr_language", "auto"),
+            vlm_skip_event=vlm_skip_event,
+            cancel_event=cancel_event,
+            progress_cb=progress_cb_pipeline,
+        )
+        keyframes_ui = []
+        for kf in res["keyframes"]:
+            fname = Path(kf["frame_path"]).name
+            keyframes_ui.append(
+                {
+                    **kf,
+                    "filename": fname,
+                    "frame_url": f"/api/jobs/{job_id}/frames/{fname}",
+                }
+            )
+        with _JOBS_LOCK:
+            job = _JOBS[job_id]
+            if cancel_event is not None and cancel_event.is_set():
+                raise JobCancelledError
+            job["status"] = "done"
+            job["stage"] = 4
+            job["percent"] = 100
+            job["finished_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+            job["vlm_cooling_down"] = False
+            job["can_skip_vlm"] = False
+            if (res.get("vision") or {}).get("vlm_skipped"):
+                job["vlm_skipped"] = True
+            job["result"] = {
+                "version": res["version"],
+                "ocr_backend": res["ocr_backend"],
+                "source_meta": source_meta,
+                "video_name": (source_meta or {}).get("title") or video_path.name,
+                "keyframes": keyframes_ui,
+                "vision": res["vision"],
+                "subtitles_count": res["subtitles_count"],
+                "soft_subtitles": res.get("soft_subtitles") or [],
+                "hard_subtitles": res.get("hard_subtitles") or [],
+                "asr_subtitles": res.get("asr_subtitles") or [],
+                "asr": res.get("asr") or {},
+                "raw_subtitles": res.get("raw_subtitles") or [],
+                "polished_subtitles": res.get("polished_subtitles") or [],
+                "primary_subtitle_source": res.get("primary_subtitle_source") or "暂无字幕",
+                "sub_band": res.get("sub_band") or list(HARD_SUB_BAND),
+                "comments": res.get("comments") or [],
+                "comments_count": res.get("comments_count", 0),
+                "comment_note": comment_note if video_url else "",
+                "timings": res.get("timings") or {},
+                "markdown": res["markdown"],
+                "markdown_compact": res.get("markdown_compact") or res["markdown"],
+                "markdown_full": res.get("markdown_full") or res["markdown"],
+                "watermark_stats": res.get("watermark_stats") or {"removed_count": 0, "samples": []},
+                "md_url": f"/api/jobs/{job_id}/download/timeline_report.md",
+                "json_url": f"/api/jobs/{job_id}/download/timeline.json",
+                "sub_txt_url": f"/api/jobs/{job_id}/download/subtitles.txt",
+                "sub_srt_url": f"/api/jobs/{job_id}/download/subtitles.srt",
+            }
+    except JobCancelledError:
+        with _JOBS_LOCK:
+            job = _JOBS.get(job_id)
+            if job:
+                job["status"] = "cancelled"
+                job["finished_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                job["error"] = ""
+                job["vlm_cooling_down"] = False
+                job["can_skip_vlm"] = False
+                job["logs"].append(
+                    {
+                        "ts": time.strftime("%H:%M:%S"),
+                        "stage": job.get("stage", 0),
+                        "message": "任务已被用户中止，已清理临时视频文件。",
+                    }
+                )
+    except Exception as exc:
+        with _JOBS_LOCK:
+            job = _JOBS.get(job_id)
+            if job:
+                cancelled = bool(cancel_event and cancel_event.is_set())
+                job["status"] = "cancelled" if cancelled else "error"
+                job["finished_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                job["vlm_cooling_down"] = False
+                job["can_skip_vlm"] = False
+                # 不将上游异常中的签名地址、请求头或私有路径回显到浏览器。
+                job["error"] = "" if cancelled else f"任务未完成（{type(exc).__name__}），请检查来源与网络连接"
+                job["logs"].append({
+                    "ts": job["finished_at"], "stage": job.get("stage", 0),
+                    "message": job["error"] or "已中止任务",
+                })
+    finally:
+        if dl_dir is not None and (params.get("auto_cleanup_video", True)
+                                   or _JOBS.get(job_id, {}).get("status") != "done"):
+            try:
+                if dl_dir.exists():
+                    shutil.rmtree(dl_dir, ignore_errors=True)
+                    _append_log(job_id, 4, 100 if _JOBS.get(job_id, {}).get("status") == "done" else _JOBS.get(job_id, {}).get("percent", 0), "已自动清理临时下载原视频，仅保留关键帧与报告。")
+            except OSError:
+                pass
+        if temp_sub_path is not None and temp_sub_path.exists():
+            try:
+                temp_sub_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _active_jobs():
+    with _JOBS_LOCK:
+        return sum(bool(job.get("busy")) or job["status"] in ("queued", "running", "cancelling") for job in _JOBS.values())
+
+
+def _enqueue_job(params: dict[str, Any], has_stage0: bool) -> str:
+    job_id = uuid.uuid4().hex[:12]
+    init_stage = 0 if has_stage0 else 1
+    with _JOBS_LOCK:
+        _JOBS[job_id] = {
+            "job_id": job_id,
+            "remote": params.get("remote", False),
+            "status": "queued",
+            "label": params.get("video_url", "").split("?")[0][:140] or "本地视频",
+            "has_stage0": has_stage0,
+            "stage": init_stage,
+            "percent": 1,
+            "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "finished_at": None,
+            "error": "",
+            "logs": [
+                {
+                    "ts": time.strftime("%H:%M:%S"),
+                    "stage": init_stage,
+                    "message": "任务已创建，准备抓取链接与字幕..." if has_stage0 else "任务已创建，跳过 [0/4] 并启动本地抽帧管线...",
+                }
+            ],
+            "result": None,
+            "cancel_event": threading.Event(),
+            "vlm_skip_event": threading.Event(),
+            "vlm_cooling_down": False,
+            "can_skip_vlm": False,
+            "vlm_skipped": False,
+        }
+        _SERIAL.submit(_dispatch, job_id, params)
+    return job_id
+
+
+def _load_ingest_entry(filename: str) -> dict[str, Any]:
+    safe = _safe_filename(filename, "")
+    target = (INGEST_DIR / safe).resolve()
+    if not safe or not target.is_relative_to(INGEST_DIR.resolve()) or not target.is_file():
+        raise FileNotFoundError("找不到指定的 B 站待处理队列条目")
+    return json.loads(target.read_text(encoding="utf-8"))
+
+
+_ALLOWED_ORIGIN_RE = re.compile(
+    r"^(?:https?://(?:127\.0\.0\.1|localhost)(?::\d{1,5})?|chrome-extension://[a-p]{32}|chrome-extension://[A-Za-z0-9_-]{8,64})$",
+    re.I,
+)
+
+
+def _allowed_cors_origin(origin: str) -> bool:
+    raw = str(origin or "").strip()
+    if not raw:
+        return True
+    return bool(_ALLOWED_ORIGIN_RE.fullmatch(raw))
+
+
+def _import_cookie_bytes_to_local(payload_bytes: bytes) -> dict[str, Any]:
+    """校验 Netscape cookies.txt 字节并原子写入本地忽略文件 cookies.txt（严禁回显原文）。"""
+    if not payload_bytes or len(payload_bytes) > MAX_COOKIE_FILE_BYTES:
+        return {"ok": False, "status": 400, "error": "cookies.txt 为空或超过 5 MB 限制"}
+    tmp_path = BASE_DIR / ".cookies_import_tmp.txt"
+    dst_path = BASE_DIR / "cookies.txt"
+    try:
+        tmp_path.write_bytes(payload_bytes)
+        check = inspect_netscape_cookie_file(tmp_path)
+        if not check["valid_netscape"]:
+            tmp_path.unlink(missing_ok=True)
+            return {"ok": False, "status": 400, "error": check["error"] or "文件内容不是有效的 Netscape cookies.txt 格式"}
+        tmp_path.replace(dst_path)
+    except OSError as exc:
+        tmp_path.unlink(missing_ok=True)
+        return {"ok": False, "status": 500, "error": f"保存 cookies.txt 失败: {exc}"}
+    return {
+        "ok": True,
+        "status": 200,
+        "path": str(dst_path.resolve()),
+        "filename": "cookies.txt",
+        "has_bilibili": bool(check["has_bilibili"]),
+        "has_sessdata": bool(check["has_sessdata"]),
+        "sessdata_valid": bool(check["sessdata_valid"]),
+    }
+
+
+_LOCAL_HOST = re.compile(r"(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?", re.I)
+_TS_ORIGIN = re.compile(r"https://(?:[a-z0-9-]+\.)+ts\.net(?::\d{1,5})?", re.I)
+_PROXY_FIELDS = {"forwarded", "x-real-ip", "via", "x-original-host"}
+_STATIC = {
+    "/manifest.webmanifest": "application/manifest+json",
+    "/sw.js": "text/javascript; charset=utf-8",
+    "/icon-192.png": "image/png",
+    "/icon-512.png": "image/png",
+}
+_SESSION_NAME = "__Host-vie"
+_SESSION_SECONDS = 12 * 3600
+
+
+class AccessGate:
+    """每个服务进程独立的会话，只在内存中保存，重启立即失效。"""
+    def __init__(self, token="", origins=()):
+        self.token = token.encode()
+        self.origins = frozenset(origins)
+        self.sessions = {}
+        self.lock = threading.Lock()
+
+    def valid(self, candidate):
+        return bool(self.token) and secrets.compare_digest(candidate.encode(), self.token)
+
+    def issue(self):
+        now = time.monotonic()
+        session = secrets.token_urlsafe(32)
+        with self.lock:
+            self.sessions = {key: expiry for key, expiry in self.sessions.items() if expiry > now}
+            if len(self.sessions) >= 128:
+                self.sessions.pop(next(iter(self.sessions)))
+            self.sessions[session] = now + _SESSION_SECONDS
+        return (f"{_SESSION_NAME}={session}; Path=/; Max-Age={_SESSION_SECONDS}; "
+                "HttpOnly; SameSite=Lax; Secure")
+
+    def signed_in(self, header):
+        jar = SimpleCookie()
+        try:
+            jar.load(header)
+        except CookieError:
+            return False
+        session = jar.get(_SESSION_NAME)
+        with self.lock:
+            return bool(session and self.sessions.get(session.value, 0) > time.monotonic())
+
+
+def _remote_result(value):
+    """远端只需要文件名和同源资源地址，不应带出本机目录。"""
+    if isinstance(value, dict):
+        return {k: Path(v).name if k in ("video", "frame_path") and isinstance(v, str)
+                else _remote_result(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_remote_result(item) for item in value]
+    return value
+
+
+def parse_common_params(body: dict[str, Any], remote: bool = False) -> dict[str, Any]:
+    """把请求体规整为任务参数；Web 与无头 MCP 入口共用。"""
+    vlm_enabled = bool(body.get("vlm_enabled", False))
+    raw_vlm_source = str(body.get("vlm_source") or "").strip().lower()
+    if raw_vlm_source in ALLOWED_VLM_SOURCES:
+        vlm_source = raw_vlm_source
+    elif _POOL_CLIENT.available_nodes(capability="vision"):
+        vlm_source = "pool"
+    elif vlm_enabled:
+        vlm_source = "manual"
+    else:
+        vlm_source = "off"
+    quality = str(body.get("quality") or "720p").strip().lower()
+    if quality not in ALLOWED_QUALITIES:
+        quality = "720p"
+    browser_cookies = str(body.get("browser_cookies") or "none").strip().lower()
+    if browser_cookies not in ALLOWED_COOKIES:
+        browser_cookies = "none"
+    bili_cdn = str(body.get("bili_cdn") or "overseas").strip().lower()
+    if bili_cdn not in ALLOWED_BILI_CDNS:
+        bili_cdn = "overseas"
+    cookies_file = str(body.get("cookies_file") or "").strip()
+    vlm_prompt_mode = str(body.get("vlm_prompt_mode") or "standard").strip().lower()
+    if vlm_prompt_mode not in ALLOWED_VLM_MODES:
+        vlm_prompt_mode = "standard"
+    comment_sort = str(body.get("comment_sort") or "hot").strip().lower()
+    if comment_sort not in ALLOWED_COMMENT_SORTS:
+        comment_sort = "hot"
+    subtitle_priority = str(body.get("subtitle_priority") or "hard_first").strip().lower()
+    if subtitle_priority not in ALLOWED_SUB_PRIORITIES:
+        subtitle_priority = "hard_first"
+    export_mode = str(body.get("export_mode") or "compact").strip().lower()
+    if export_mode not in ALLOWED_EXPORT_MODES:
+        export_mode = "compact"
+    return {
+        "remote": remote,
+        "fps": _clamp_float(body.get("fps"), 1.0, 0.2, 6.0),
+        "diff": _clamp_float(body.get("diff"), 0.12, 0.01, 0.8),
+        "blur": _clamp_float(body.get("blur"), 35.0, 0.0, 500.0),
+        "batch_size": _clamp_int(body.get("batch_size"), 4, 1, 9),
+        "max_vlm_batches": _clamp_int(body.get("max_vlm_batches"), 16, 4, 40),
+        "ocr_enabled": bool(body.get("ocr_enabled", True)),
+        "ocr_device": body.get("ocr_device") if body.get("ocr_device") in ("cpu", "gpu") else "auto",
+        "use_cls": body.get("use_cls") is True,
+        "ocr_threads": _clamp_int(body.get("ocr_threads"), 4, 0, 12),
+        "ocr_max_width": _clamp_int(body.get("ocr_max_width"), 1280, 640, 2560),
+        "fetch_comments": bool(body.get("fetch_comments", True)),
+        "comment_limit": _clamp_int(body.get("comment_limit"), 25, 1, 50),
+        "sub_reply_limit": _clamp_int(body.get("sub_reply_limit"), 20, 0, 100),
+        "comment_sort": comment_sort,
+        "quality": quality,
+        "bili_cdn": bili_cdn,
+        "bili_threads": _clamp_int(body.get("bili_threads"), 8, 1, 16),
+        "auto_cleanup_video": bool(body.get("auto_cleanup_video", True)),
+        "browser_cookies": browser_cookies,
+        "cookies_file": cookies_file,
+        "vlm_url": str(body.get("vlm_url") or "http://127.0.0.1:1234/v1").strip() if (vlm_source == "manual" or vlm_enabled) else "",
+        "vlm_key": str(body.get("vlm_key") or "lm-studio").strip(),
+        "vlm_model": str(body.get("vlm_model") or "qwen3.5-9b").strip(),
+        "vlm_prompt_mode": vlm_prompt_mode,
+        "vlm_no_think": bool(body.get("vlm_no_think", True)),
+        "vlm_source": vlm_source,
+        "subtitle_priority": subtitle_priority,
+        "dedup_rolling_subs": bool(body.get("dedup_rolling_subs", True)),
+        "remove_watermarks": bool(body.get("remove_watermarks", True)),
+        "corner_pixel_mask": bool(body.get("corner_pixel_mask", True)),
+        "export_mode": export_mode,
+    }
+
+
+class HaTldwHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+    request_queue_size = 128
+
+    def server_bind(self):
+        if not hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):
+            return super().server_bind()
+        # Windows 的 SO_REUSEADDR 可能抢占已有监听，独占绑定优先。
+        self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        self.allow_reuse_address = False
+        try:
+            super().server_bind()
+        finally:
+            self.allow_reuse_address = True
+
+    def handle_error(self, request, client_address):
+        if not isinstance(sys.exc_info()[1], (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+            super().handle_error(request, client_address)
+
+
+def _assert_listener_queue(listener: HaTldwHTTPServer) -> None:
+    if listener.request_queue_size < 128:
+        raise RuntimeError("HTTP 监听队列小于 128，拒绝启动")
+
+
+# 旧名保留给已有调用方；实现与队列配置均以 HaTldwHTTPServer 为准。
+LocalHTTPServer = HaTldwHTTPServer
+
+
+class VideoIntelHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    timeout = 60
+
+    def handle_one_request(self):
+        # 限制空闲 keep-alive，读取上传正文前恢复原超时。
+        self.connection.settimeout(12)
+        super().handle_one_request()
+
+    def parse_request(self):
+        self.connection.settimeout(self.timeout)
+        return super().parse_request()
+
+    def log_message(self, format: str, *args: Any) -> None:
+        return
+
+    def _origin_allowed(self, origin):
+        return _allowed_cors_origin(origin) or origin in self.server.gate.origins
+
+    def _cors_headers_if_allowed(self):
+        origin = self.headers.get("Origin", "")
+        if origin and self._origin_allowed(origin):
+            return {"Access-Control-Allow-Origin": origin, "Vary": "Origin"}
+        return {}
+
+    def _deny(self, status, message):
+        self.close_connection = True
+        self._send_json({"ok": False, "error": message}, status)
+        return False
+
+    def _check_origin_guard(self, path: str) -> bool:
+        gate = self.server.gate
+        host = self.headers.get("Host", "").lower()
+        origin = self.headers.get("Origin", "")
+        if len(self.headers.get_all("Host", [])) != 1 or len(self.headers.get_all("Origin", [])) > 1:
+            return self._deny(400, "请求来源不明确")
+        if self.command == "POST" and self.headers.get("Sec-Fetch-Site") == "cross-site" and not origin:
+            return self._deny(403, "缺少可信来源")
+        if not self._origin_allowed(origin):
+            return self._deny(403, "来源未授权")
+        local_host = bool(_LOCAL_HOST.fullmatch(host))
+        if not local_host and "https://" + host not in gate.origins:
+            return self._deny(403, "主机未授权")
+        forwarded = any(name.lower().startswith(("x-forwarded-", "tailscale-"))
+                        or name.lower() in _PROXY_FIELDS for name in self.headers)
+        self.remote = (forwarded or not local_host or origin in gate.origins
+                       or not ipaddress.ip_address(self.client_address[0]).is_loopback)
+        if (self.headers.get("Transfer-Encoding") or len(self.headers.get_all("Content-Length", [])) > 1
+                or not re.fullmatch(r"[0-9]{1,10}", self.headers.get("Content-Length", "0"))):
+            return self._deny(400, "请求体格式不支持")
+        if not self.remote:
+            return True
+        if not gate.token:
+            return self._deny(403, "服务未启用远程访问")
+        if self.command == "OPTIONS":
+            return True
+        query = parse_qs(urlparse(self.path).query)
+        auth = self.headers.get("Authorization", "")
+        bearer = auth.startswith("Bearer ") and gate.valid(auth[7:])
+        if self.command == "GET" and path in ("/", "/index.html") and "token" in query:
+            if not gate.valid(query["token"][0]):
+                return self._deny(401, "解锁失败")
+            safe = urlencode({k: query[k][0] for k in ("url", "text", "title") if k in query})
+            self._send_bytes(b"", "text/plain", 303, {
+                "Location": "/" + ("?" + safe if safe else ""), "Set-Cookie": gate.issue()})
+            return False
+        if self.command == "POST" and path == "/unlock":
+            self.close_connection = True
+            if not bearer:
+                return self._deny(401, "解锁失败")
+            self._send_bytes(b"", "text/plain", 204, {"Set-Cookie": gate.issue()})
+            return False
+        if not bearer and not gate.signed_in(self.headers.get("Cookie", "")):
+            if self.command == "GET" and path in ("/", "/index.html"):
+                self._send_bytes((WEB_DIR / "unlock.html").read_bytes(), "text/html; charset=utf-8", 401)
+                return False
+            return self._deny(401, "请重新解锁")
+        if self.command == "POST" and not bearer and origin not in gate.origins:
+            return self._deny(403, "请从已授权的 HTTPS 地址提交")
+        resource = re.match(r"/api/(?:tasks|jobs)/([a-f0-9]{12})(?:/|$)", path)
+        if resource:
+            with _JOBS_LOCK:
+                allowed = _JOBS.get(resource[1], {}).get("remote", False)
+            if not allowed:
+                return self._deny(404, "任务不存在")
+        if path.startswith(("/api/cookies/", "/api/ingest/")) or (
+                self.command == "POST" and path.startswith("/api/pool")):
+            return self._deny(403, "仅限本机管理")
+        return True
+
+    def do_OPTIONS(self) -> None:
+        origin = self.headers.get("Origin", "")
+        if not origin:
+            self._deny(403, "缺少来源")
+            return
+        if not self._check_origin_guard(urlparse(self.path).path):
+            return
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", origin)
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+        self.send_header("Access-Control-Max-Age", "600")
+        self.send_header("Vary", "Origin")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def _send_bytes(
+        self,
+        body: bytes,
+        content_type: str,
+        status: int = 200,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        if status >= 400 and self.command == "POST":
+            self.close_connection = True
+        self.send_response(status)
+        if self.close_connection:
+            self.send_header("Connection", "close")
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        for k, v in self._cors_headers_if_allowed().items():
+            self.send_header(k, v)
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
+    def _send_json(self, payload: dict[str, Any], status: int = 200) -> None:
+        if getattr(self, "remote", False):
+            payload = _remote_result(payload)
+        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self._send_bytes(raw, "application/json; charset=utf-8", status=status)
+
+    def _read_json_body(self) -> dict[str, Any]:
+        length = int(self.headers.get("Content-Length") or "0")
+        if length < 0 or length > MAX_JSON_BYTES:
+            self.close_connection = True
+            raise ValueError("请求体体积超出限制")
+        raw = self.rfile.read(length) if length > 0 else b"{}"
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("JSON 顶层必须是对象")
+        if self.remote:
+            forbidden = ("video_path", "subtitle_path", "cookies_file", "cookies", "ingest_file",
+                         "vlm_url", "vlm_key", "api_key", "vlm_enabled")
+            if (any(data.get(k) for k in forbidden) or str(data.get("vlm_source", "")).strip().lower() == "manual"
+                    or data.get("browser_cookies") not in (None, "", "none")):
+                raise PermissionError
+            if data.get("video_url"):
+                url = urlparse(normalize_video_url(data["video_url"]))
+                if (url.hostname not in {"b23.tv", "bilibili.com", "www.bilibili.com",
+                        "m.bilibili.com", "youtu.be", "youtube.com", "www.youtube.com",
+                        "m.youtube.com"} or url.username is not None or url.port is not None
+                        or "\\" in url.netloc or not url.path.strip("/")):
+                    raise PermissionError
+            data["auto_cleanup_video"] = True
+        return data
+
+    def _serve_static(self, rel_name: str, mime: str) -> None:
+        target = (WEB_DIR / rel_name).resolve()
+        if not target.is_relative_to(WEB_DIR.resolve()) or not target.is_file():
+            self._send_json({"ok": False, "error": "资源不存在"}, status=404)
+            return
+        self._send_bytes(target.read_bytes(), mime, status=200)
+
+    def _parse_common_params(self, body: dict[str, Any]) -> dict[str, Any]:
+        return parse_common_params(body, self.remote)
+
+    def _ocr_device(self):
+        with _JOBS_LOCK:
+            for job in reversed(_JOBS.values()):
+                if job.get("ocr_device") and job["stage"] == 2 and job["status"] == "running":
+                    return job["ocr_device"]
+        return getattr(self.server, "ocr_device", "CPU")
+
+    def do_GET(self) -> None:
+        parsed = urlparse(self.path)
+        path = unquote(parsed.path)
+        if not self._check_origin_guard(path):
+            return
+
+        if path in _STATIC:
+            self._serve_static(path[1:], _STATIC[path])
+            return
+        if path == "/" or path == "/index.html":
+            self._serve_static("index.html", "text/html; charset=utf-8")
+            return
+        if path == "/app.css":
+            self._serve_static("app.css", "text/css; charset=utf-8")
+            return
+        if path == "/app.js":
+            self._serve_static("app.js", "application/javascript; charset=utf-8")
+            return
+        if path == "/favicon.ico" or path == "/favicon.svg":
+            self._send_bytes(_FAVICON_SVG.encode("utf-8"), "image/svg+xml; charset=utf-8", status=200)
+            return
+
+        if path == "/api/queue":
+            with _JOBS_LOCK:
+                rows = [{k: job.get(k) for k in ("job_id","label","status","percent","created_at")}
+                        for job in _JOBS.values() if not self.remote or job.get("remote")]
+            self._send_json({"ok": True, "rows": rows})
+            return
+
+        if path == "/api/health":
+            self._send_json(
+                {
+                    "ok": True,
+                    "version": APP_VERSION,
+                    "remote": self.remote,
+                    "active_jobs": _active_jobs(),
+                    "ocr_backend": OCR_BACKEND,
+                    "ocr_device": self._ocr_device(),
+                    "ytdlp_available": YTDLP_AVAILABLE,
+                    "ffmpeg_available": bool(shutil.which("ffmpeg")),
+                    "default_vlm_url": "http://127.0.0.1:1234/v1",
+                    "default_vlm_model": "qwen3.5-9b",
+                }
+            )
+            return
+
+        if path == "/api/pool":
+            cfg = load_pool_config(POOL_CONFIG_PATH)
+            safe = sanitize_pool_for_api(cfg, _POOL_CLIENT.get_cooldowns_snapshot())
+            if self.remote:
+                safe = {k: safe[k] for k in ("enabled_count", "vision_enabled_count", "available_count", "vision_available_count", "asr_enabled_count", "asr_available_count", "retry_after_sec") if k in safe}
+            self._send_json({"ok": True, **safe})
+            return
+
+        if path == "/api/models/status":
+            self._send_json({"ok": True, **scan_local_models()})
+            return
+
+        if path == "/api/cookies/scan":
+            items = scan_local_cookie_files(BASE_DIR)
+            self._send_json({"ok": True, "count": len(items), "items": items})
+            return
+
+        if path == "/api/ingest/bilibili":
+            INGEST_DIR.mkdir(parents=True, exist_ok=True)
+            files = sorted(INGEST_DIR.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+            items = []
+            for fp in files[:30]:
+                try:
+                    data = json.loads(fp.read_text(encoding="utf-8"))
+                    items.append(
+                        {
+                            "file": fp.name,
+                            "bvid": data.get("bvid", ""),
+                            "title": data.get("title", ""),
+                            "url": data.get("url", ""),
+                            "received_at": data.get("received_at", ""),
+                        }
+                    )
+                except (OSError, json.JSONDecodeError):
+                    continue
+            self._send_json({"ok": True, "queued_count": len(files), "items": items})
+            return
+
+        m_job = re.fullmatch(r"/api/(?:jobs|tasks)/([a-f0-9]{12})", path)
+        if m_job:
+            job_id = m_job.group(1)
+            with _JOBS_LOCK:
+                job = _JOBS.get(job_id)
+                if job:
+                    clean_job = {k: v for k, v in job.items() if k not in ("cancel_event", "vlm_skip_event")}
+                    clean_job.setdefault("vlm_cooling_down", False)
+                    clean_job.setdefault("can_skip_vlm", False)
+                    clean_job.setdefault("vlm_skipped", False)
+                    current_status = str(job.get("status") or "")
+                    clean_job["vlm_cooling_down"] = bool(clean_job.get("vlm_cooling_down")) and current_status == "running"
+                    clean_job["can_skip_vlm"] = bool(current_status == "running" and job.get("stage") == 3 and not clean_job.get("vlm_skipped"))
+                    snapshot = json.loads(json.dumps(clean_job, ensure_ascii=False))
+                else:
+                    snapshot = None
+            if not snapshot:
+                self._send_json({"ok": False, "error": "任务不存在"}, status=404)
+                return
+            self._send_json({"ok": True, **snapshot})
+            return
+
+        m_frame = re.fullmatch(r"/api/jobs/([a-f0-9]{12})/frames/([A-Za-z0-9._-]+)", path)
+        if m_frame:
+            job_id, fname = m_frame.group(1), m_frame.group(2)
+            base_frames = (RUNS_DIR / job_id / "frames").resolve()
+            target = (base_frames / fname).resolve()
+            if not target.is_relative_to(base_frames) or not target.is_file():
+                self._send_json({"ok": False, "error": "图片不存在"}, status=404)
+                return
+            mime = mimetypes.guess_type(target.name)[0] or "image/jpeg"
+            self._send_bytes(target.read_bytes(), mime, status=200)
+            return
+
+        m_dl = re.fullmatch(r"/api/jobs/([a-f0-9]{12})/download/([A-Za-z0-9._-]+)", path)
+        if m_dl:
+            job_id, fname = m_dl.group(1), m_dl.group(2)
+            if fname not in ALLOWED_DOWNLOADS:
+                self._send_json({"ok": False, "error": "不允许下载该文件"}, status=403)
+                return
+            base_job = (RUNS_DIR / job_id).resolve()
+            if fname == "timeline_report.md":
+                qs = parse_qs(parsed.query)
+                req_mode = str((qs.get("mode") or [""])[0]).strip().lower()
+                if req_mode == "compact" and (base_job / "timeline_report_compact.md").is_file():
+                    target_md = base_job / "timeline_report_compact.md"
+                    self._send_bytes(
+                        target_md.read_bytes(),
+                        "text/markdown; charset=utf-8",
+                        status=200,
+                        extra_headers={"Content-Disposition": 'attachment; filename="timeline_report_compact.md"'},
+                    )
+                    return
+                if req_mode == "full" and (base_job / "timeline_report_full.md").is_file():
+                    target_md = base_job / "timeline_report_full.md"
+                    self._send_bytes(
+                        target_md.read_bytes(),
+                        "text/markdown; charset=utf-8",
+                        status=200,
+                        extra_headers={"Content-Disposition": 'attachment; filename="timeline_report_full.md"'},
+                    )
+                    return
+            if fname in ("subtitles.txt", "subtitles.srt"):
+                tj = base_job / "timeline.json"
+                if not tj.is_file():
+                    self._send_json({"ok": False, "error": "字幕数据不存在"}, status=404)
+                    return
+                tdata = json.loads(tj.read_text(encoding="utf-8"))
+                subs_src = tdata.get("polished_subtitles") or tdata.get("raw_subtitles") or tdata.get("soft_subtitles") or tdata.get("hard_subtitles") or []
+                content = format_subtitles_txt(subs_src) if fname.endswith(".txt") else format_subtitles_srt(subs_src)
+                mime = "text/plain; charset=utf-8"
+                self._send_bytes(
+                    content.encode("utf-8"),
+                    mime,
+                    status=200,
+                    extra_headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+                )
+                return
+            target = (base_job / fname).resolve()
+            if not target.is_relative_to(base_job) or not target.is_file():
+                self._send_json({"ok": False, "error": "文件不存在"}, status=404)
+                return
+            mime = "text/markdown; charset=utf-8" if fname.endswith(".md") else "application/json; charset=utf-8"
+            body = target.read_bytes()
+            if self.remote and fname == "timeline.json":
+                body = json.dumps(_remote_result(json.loads(body)), ensure_ascii=False).encode("utf-8")
+            self._send_bytes(
+                body,
+                mime,
+                status=200,
+                extra_headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+            )
+            return
+
+        self._send_json({"ok": False, "error": "接口不存在"}, status=404)
+
+    def do_POST(self) -> None:
+        try:
+            self._handle_post()
+        except PermissionError:
+            self._deny(403, "远程访问不能提交本机路径或修改凭据")
+        except (ValueError, TypeError):
+            self._deny(400, "请求参数无效")
+
+    def _handle_post(self) -> None:
+        parsed = urlparse(self.path)
+        path = unquote(parsed.path)
+        if not self._check_origin_guard(path):
+            return
+
+        if path == "/api/tasks":
+            path = "/api/extract"
+
+        if path.startswith("/api/library/"):
+            if self.remote:
+                return self._deny(403, "历史与助手仅限本机")
+            try:
+                body = self._read_json_body()
+                if path == "/api/library/search":
+                    rows = library.search(RUNS_DIR, str(body.get("q","")), body.get("deep") is True)
+                    return self._send_json({"ok": True, "rows": rows})
+                if path == "/api/library/open":
+                    return self._send_json({"ok": True, "result": library.read_job(RUNS_DIR, body["id"])})
+                if path == "/api/library/export":
+                    fmt = body["format"]
+                    content = library.render(RUNS_DIR, body["ids"], body["fields"], fmt)
+                    if fmt == "epub":
+                        return self._send_bytes(content, "application/epub+zip")
+                    return self._send_json({"ok": True, "text": content})
+                if path == "/api/library/assistant":
+                    rows = library.assistant(RUNS_DIR, body["id"], body["mode"], body.get("question",""), _POOL_CLIENT)
+                    return self._send_json({"ok": True, "rows": rows})
+            except ValueError as exc:
+                return self._deny(400, str(exc)[:100])
+            except (OSError, sqlite3.Error, KeyError, AttributeError, TypeError):
+                return self._deny(400, "本地资料不可用，请检查任务")
+            return self._deny(404, "接口不存在")
+
+        m_skip_vlm = re.fullmatch(r"/api/(?:tasks|jobs)/([a-f0-9]{12})/skip-vlm", path)
+        if m_skip_vlm:
+            job_id = m_skip_vlm.group(1)
+            with _JOBS_LOCK:
+                job = _JOBS.get(job_id)
+                if not job:
+                    self._send_json({"ok": False, "error": "任务不存在"}, status=404)
+                    return
+                st = str(job.get("status") or "")
+                if st in ("done", "error", "cancelled"):
+                    self._send_json({"ok": True, "job_id": job_id, "status": st,
+                                     "vlm_skipped": bool(job.get("vlm_skipped")), "message": "任务已结束"})
+                    return
+                skip_event = job.get("vlm_skip_event")
+                if not isinstance(skip_event, threading.Event):
+                    skip_event = threading.Event()
+                    job["vlm_skip_event"] = skip_event
+                skip_event.set()
+                job["vlm_skipped"] = True
+                job["vlm_cooling_down"] = False
+                job["can_skip_vlm"] = False
+                job["logs"].append({
+                    "ts": time.strftime("%H:%M:%S"),
+                    "stage": job.get("stage", 0),
+                    "message": "已请求跳过后续视觉批次，保留已完成批次与全部 OCR、字幕、热评。",
+                })
+            self._send_json({"ok": True, "job_id": job_id, "status": st, "vlm_skipped": True, "can_skip_vlm": False})
+            return
+
+        m_cancel = re.fullmatch(r"/api/jobs/([a-f0-9]{12})/cancel", path)
+        if m_cancel:
+            job_id = m_cancel.group(1)
+            with _JOBS_LOCK:
+                job = _JOBS.get(job_id)
+                if not job:
+                    self._send_json({"ok": False, "error": "任务不存在"}, status=404)
+                    return
+                st = str(job.get("status") or "")
+                ev = job.get("cancel_event")
+                if st in ("done", "error", "cancelled"):
+                    self._send_json({"ok": True, "job_id": job_id, "status": st})
+                    return
+                if isinstance(ev, threading.Event):
+                    ev.set()
+                if st == "queued":
+                    job["status"] = "cancelled"
+                    job["finished_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                    return self._send_json({"ok": True, "job_id": job_id, "status": "cancelled"})
+                job["logs"].append(
+                    {
+                        "ts": time.strftime("%H:%M:%S"),
+                        "stage": job.get("stage", 0),
+                        "message": "已收到停止请求，正在安全中止并清理临时文件...",
+                    }
+                )
+            self._send_json({"ok": True, "job_id": job_id, "status": "cancelling"})
+            return
+
+        if path == "/api/pool":
+            try:
+                body = self._read_json_body()
+            except (ValueError, json.JSONDecodeError) as exc:
+                self._send_json({"ok": False, "error": f"无效请求体: {exc}"}, status=400)
+                return
+            try:
+                saved = save_pool_config(POOL_CONFIG_PATH, body)
+                self._send_json({"ok": True, **sanitize_pool_for_api(saved, _POOL_CLIENT.get_cooldowns_snapshot())})
+            except OSError as exc:
+                self._send_json({"ok": False, "error": f"保存轮换池配置失败: {exc}"}, status=500)
+            return
+
+        if path == "/api/pool/test":
+            try:
+                body = self._read_json_body()
+            except (ValueError, json.JSONDecodeError) as exc:
+                self._send_json({"ok": False, "error": f"无效请求体: {exc}"}, status=400)
+                return
+            node_cfg = body.get("node") if isinstance(body.get("node"), dict) else body
+            thinking_override = str(body.get("thinking_mode") or "").strip().lower() or None
+            res = _POOL_CLIENT.test_node(node_cfg, thinking_override=thinking_override)
+            self._send_json(res, status=200)
+            return
+
+        m_resub = re.fullmatch(r"/api/(?:tasks|jobs)/([a-f0-9]{12})/reextract-subtitles", path)
+        if m_resub:
+            job_id = m_resub.group(1)
+            try:
+                body = self._read_json_body()
+            except (ValueError, json.JSONDecodeError) as exc:
+                self._send_json({"ok": False, "error": f"无效请求体: {exc}"}, status=400)
+                return
+            mode = str(body.get("mode") or "soft").strip().lower()
+            if mode not in ("soft", "hard_resplit", "polish"):
+                self._send_json({"ok": False, "error": f"不支持的字幕操作模式: {mode}"}, status=400)
+                return
+            out_dir = RUNS_DIR / job_id
+            tj_path = out_dir / "timeline.json"
+            with _JOBS_LOCK:
+                job = _JOBS.get(job_id)
+                if job and job.get("busy"):
+                    self._send_json({"ok": False, "error": "当前任务正在执行字幕或评论重处理，请稍候重试"}, status=409)
+                    return
+                if job:
+                    job["busy"] = True
+            try:
+                if not tj_path.is_file():
+                    self._send_json({"ok": False, "error": "找不到该任务的 timeline.json"}, status=404)
+                    return
+                tdata = json.loads(tj_path.read_text(encoding="utf-8"))
+                kfs_objs = [
+                    KeyframeItem(**{k: v for k, v in kf.items() if k in KeyframeItem.__dataclass_fields__})
+                    for kf in (tdata.get("keyframes") or [])
+                ]
+                soft_list = list(tdata.get("soft_subtitles") or [])
+                if not soft_list and tdata.get("subtitles"):
+                    soft_list = [
+                        {
+                            "start_sec": float(s.get("start_sec", 0.0)),
+                            "end_sec": float(s.get("end_sec", 0.0)),
+                            "start_str": "",
+                            "end_str": "",
+                            "text": str(s.get("text") or ""),
+                            "source": "soft_official",
+                        }
+                        for s in tdata["subtitles"]
+                    ]
+                hard_list = list(tdata.get("hard_subtitles") or [])
+                asr_list = list(tdata.get("asr_subtitles") or [])
+                polished_list = list(tdata.get("polished_subtitles") or [])
+                sb_raw = tdata.get("sub_band") or list(HARD_SUB_BAND)
+                sub_band = (float(sb_raw[0]), float(sb_raw[1]))
+                primary_source = str(tdata.get("primary_subtitle_source") or "")
+                note = ""
+
+                if mode == "soft":
+                    src_url = str(((tdata.get("source_meta") or {}).get("url")) or "").strip()
+                    if not src_url:
+                        self._send_json({"ok": False, "error": "该任务无来源视频链接，无法重拉官方软字幕"}, status=400)
+                        return
+                    cookies_file = str(body.get("cookies_file") or "").strip()
+                    browser_cookies = str(body.get("browser_cookies") or "none").strip().lower()
+                    new_soft, note = fetch_soft_subtitles_only(
+                        src_url,
+                        out_dir,
+                        browser_cookies=browser_cookies,
+                        cookies_file=cookies_file,
+                    )
+                    if not new_soft:
+                        # 失败保留既有字幕不销毁
+                        self._send_json({"ok": False, "error": note, "preserved": True}, status=200)
+                        return
+                    soft_list = new_soft
+                    primary_source = "官方/外挂软字幕"
+                    polished_list = []
+
+                elif mode == "hard_resplit":
+                    y_min = _clamp_float(body.get("sub_y_min"), sub_band[0], 0.0, 0.95)
+                    y_max = _clamp_float(body.get("sub_y_max"), sub_band[1], y_min + 0.02, 1.0)
+                    sub_band = (y_min, y_max)
+                    hard_list = split_ocr_subtitle_and_screen(kfs_objs, sub_band=sub_band)
+                    if not soft_list:
+                        primary_source = "画面硬字幕 OCR 拆分"
+                    polished_list = []
+                    note = f"已按底部区域 {int(round(y_min * 100))}%–{int(round(y_max * 100))}% 重拆硬字幕（共 {len(hard_list)} 条，零重跑 OCR）"
+
+                elif mode == "polish":
+                    target_src = str(body.get("source") or "").strip().lower()
+                    if target_src == "hard":
+                        base_subs = hard_list
+                    elif target_src == "soft":
+                        base_subs = soft_list
+                    elif target_src == "asr":
+                        base_subs = asr_list
+                    else:
+                        official_soft = [s for s in soft_list if str(s.get("source") or "") != "soft_ai"]
+                        base_subs = official_soft or asr_list or hard_list or soft_list
+                    if not base_subs:
+                        self._send_json({"ok": False, "error": "当前暂无可供整理的字幕"}, status=400)
+                        return
+                    use_ai = bool(body.get("use_ai_polish", False))
+                    tmode = str(body.get("thinking_mode") or "off").strip().lower()
+                    polished_list, note = polish_subtitles_with_ai(
+                        base_subs,
+                        pool_client=_POOL_CLIENT if use_ai else None,
+                        thinking_mode=tmode,
+                        log_fn=lambda m: _append_log(job_id, 4, 100, m),
+                    )
+
+                soft_is_ai_flag = bool(soft_list) and all(str(s.get("source") or "") == "soft_ai" for s in soft_list)
+                raw_primary, primary_source = merge_authoritative_subtitles(
+                    soft_list, hard_list, soft_is_ai=soft_is_ai_flag, subtitle_priority="hard_first", asr_subs=asr_list
+                )
+                sub_items = [
+                    SubtitleItem(float(s.get("start_sec", 0.0)), float(s.get("end_sec", 0.0)), str(s.get("text") or ""))
+                    for s in soft_list
+                ]
+                comments_objs = [
+                    CommentItem(**{k: v for k, v in c.items() if k in CommentItem.__dataclass_fields__})
+                    for c in (tdata.get("comments") or [])
+                ]
+                _md_p, _js_p, md_text = merge_timeline_markdown(
+                    Path(str(tdata.get("video") or "video.mp4")),
+                    kfs_objs,
+                    sub_items,
+                    out_dir,
+                    source_meta=tdata.get("source_meta"),
+                    comments=comments_objs,
+                    hard_subtitles=hard_list,
+                    asr_subtitles=asr_list,
+                    polished_subtitles=polished_list or None,
+                    subtitle_source_label=primary_source,
+                    sub_band=sub_band,
+                )
+                kfs_ui = []
+                for kf in kfs_objs:
+                    d = json.loads(json.dumps(kf.__dict__, ensure_ascii=False))
+                    fname = Path(kf.frame_path).name
+                    d["filename"] = fname
+                    d["frame_url"] = f"/api/jobs/{job_id}/frames/{fname}"
+                    kfs_ui.append(d)
+
+                with _JOBS_LOCK:
+                    if job and job.get("result") is not None:
+                        job["result"]["keyframes"] = kfs_ui
+                        job["result"]["soft_subtitles"] = soft_list
+                        job["result"]["hard_subtitles"] = hard_list
+                        job["result"]["asr_subtitles"] = asr_list
+                        job["result"]["raw_subtitles"] = raw_primary
+                        job["result"]["polished_subtitles"] = polished_list
+                        job["result"]["subtitles_count"] = len(polished_list or raw_primary)
+                        job["result"]["primary_subtitle_source"] = primary_source
+                        job["result"]["sub_band"] = [round(sub_band[0], 3), round(sub_band[1], 3)]
+                        job["result"]["markdown"] = md_text
+                _append_log(job_id, 4, 100, note)
+                self._send_json(
+                    {
+                        "ok": True,
+                        "mode": mode,
+                        "note": note,
+                        "soft_subtitles": soft_list,
+                        "hard_subtitles": hard_list,
+                        "asr_subtitles": asr_list,
+                        "raw_subtitles": raw_primary,
+                        "polished_subtitles": polished_list,
+                        "primary_subtitle_source": primary_source,
+                        "sub_band": [round(sub_band[0], 3), round(sub_band[1], 3)],
+                        "keyframes": kfs_ui,
+                        "markdown": md_text,
+                    }
+                )
+                return
+            finally:
+                with _JOBS_LOCK:
+                    if job:
+                        job["busy"] = False
+
+        m_recmt = re.fullmatch(r"/api/(?:tasks|jobs)/([a-f0-9]{12})/refetch-comments", path)
+        if m_recmt:
+            job_id = m_recmt.group(1)
+            try:
+                body = self._read_json_body()
+            except (ValueError, json.JSONDecodeError) as exc:
+                self._send_json({"ok": False, "error": f"无效请求体: {exc}"}, status=400)
+                return
+            mode = str(body.get("mode") or "refetch").strip().lower()
+            if mode not in ("refetch", "refilter"):
+                self._send_json({"ok": False, "error": f"不支持的评论操作模式: {mode}"}, status=400)
+                return
+            out_dir = RUNS_DIR / job_id
+            tj_path = out_dir / "timeline.json"
+            with _JOBS_LOCK:
+                job = _JOBS.get(job_id)
+                if job and job.get("busy"):
+                    self._send_json({"ok": False, "error": "当前任务正在执行字幕或评论重处理，请稍候重试"}, status=409)
+                    return
+                if job:
+                    job["busy"] = True
+            try:
+                if not tj_path.is_file():
+                    self._send_json({"ok": False, "error": "找不到该任务的 timeline.json"}, status=404)
+                    return
+                tdata = json.loads(tj_path.read_text(encoding="utf-8"))
+                comments_objs = [
+                    CommentItem(**{k: v for k, v in c.items() if k in CommentItem.__dataclass_fields__})
+                    for c in (tdata.get("comments") or [])
+                ]
+                note = ""
+                if mode == "refetch":
+                    src_url = str(((tdata.get("source_meta") or {}).get("url")) or "").strip()
+                    if not src_url or not is_bilibili_url(src_url):
+                        self._send_json({"ok": False, "error": "仅支持对 B 站视频重新爬取评论"}, status=400)
+                        return
+                    new_comments, _sec, fetch_note = fetch_bilibili_hot_comments(
+                        url=src_url,
+                        max_comments=_clamp_int(body.get("comment_limit"), 25, 1, 50),
+                        max_sub_replies=_clamp_int(body.get("sub_reply_limit"), 20, 0, 100),
+                        comment_sort=str(body.get("comment_sort") or "hot").strip().lower(),
+                        cookies_file=str(body.get("cookies_file") or "").strip(),
+                        browser_cookies=str(body.get("browser_cookies") or "none").strip().lower(),
+                    )
+                    if not new_comments:
+                        self._send_json({"ok": False, "error": f"重爬未获取到新评论，已保留原有评论（{fetch_note}）", "preserved": True}, status=200)
+                        return
+                    comments_objs = new_comments
+                    note = fetch_note
+                    if bool(body.get("use_ai_filter", False)):
+                        comments_objs, fnote = filter_comments_with_ai(
+                            comments_objs,
+                            pool_client=_POOL_CLIENT,
+                            thinking_mode=str(body.get("thinking_mode") or "off").strip().lower(),
+                            log_fn=lambda m: _append_log(job_id, 4, 100, m),
+                        )
+                        note = f"{note}｜{fnote}"
+                else:
+                    if not comments_objs:
+                        self._send_json({"ok": False, "error": "当前无历史评论可筛选"}, status=400)
+                        return
+                    comments_objs, note = filter_comments_with_ai(
+                        comments_objs,
+                        pool_client=_POOL_CLIENT,
+                        thinking_mode=str(body.get("thinking_mode") or "off").strip().lower(),
+                        log_fn=lambda m: _append_log(job_id, 4, 100, m),
+                    )
+
+                kfs_objs = [
+                    KeyframeItem(**{k: v for k, v in kf.items() if k in KeyframeItem.__dataclass_fields__})
+                    for kf in (tdata.get("keyframes") or [])
+                ]
+                soft_list = list(tdata.get("soft_subtitles") or [])
+                sub_items = [
+                    SubtitleItem(float(s.get("start_sec", 0.0)), float(s.get("end_sec", 0.0)), str(s.get("text") or ""))
+                    for s in soft_list
+                ]
+                sb_raw = tdata.get("sub_band") or list(HARD_SUB_BAND)
+                _md_p, _js_p, md_text = merge_timeline_markdown(
+                    Path(str(tdata.get("video") or "video.mp4")),
+                    kfs_objs,
+                    sub_items,
+                    out_dir,
+                    source_meta=tdata.get("source_meta"),
+                    comments=comments_objs,
+                    hard_subtitles=tdata.get("hard_subtitles"),
+                    asr_subtitles=tdata.get("asr_subtitles") or [],
+                    polished_subtitles=tdata.get("polished_subtitles") or None,
+                    subtitle_source_label=str(tdata.get("primary_subtitle_source") or ""),
+                    sub_band=(float(sb_raw[0]), float(sb_raw[1])),
+                )
+                comments_dicts = [json.loads(json.dumps(c.__dict__, ensure_ascii=False)) for c in comments_objs]
+                with _JOBS_LOCK:
+                    if job and job.get("result") is not None:
+                        job["result"]["comments"] = comments_dicts
+                        job["result"]["comments_count"] = len(comments_dicts)
+                        job["result"]["markdown"] = md_text
+                _append_log(job_id, 4, 100, note)
+                self._send_json(
+                    {
+                        "ok": True,
+                        "mode": mode,
+                        "note": note,
+                        "comments": comments_dicts,
+                        "comments_count": len(comments_dicts),
+                        "markdown": md_text,
+                    }
+                )
+                return
+            finally:
+                with _JOBS_LOCK:
+                    if job:
+                        job["busy"] = False
+
+        if path == "/api/cookies/import":
+            length = int(self.headers.get("Content-Length") or "0")
+            if length <= 0 or length > MAX_COOKIE_FILE_BYTES:
+                self._send_json({"ok": False, "error": "cookies.txt 为空或超过 5 MB 限制"}, status=400)
+                return
+            content_type = (self.headers.get("Content-Type") or "").lower()
+            raw_body = self.rfile.read(length)
+            if "application/json" in content_type:
+                try:
+                    data = json.loads(raw_body.decode("utf-8"))
+                    if not isinstance(data, dict):
+                        raise ValueError("JSON 顶层必须是对象")
+                    if isinstance(data.get("cookies"), list):
+                        netscape_text = chrome_cookies_to_netscape(data["cookies"])
+                        payload_bytes = netscape_text.encode("utf-8")
+                    else:
+                        content_str = data.get("content")
+                        if not isinstance(content_str, str) or not content_str.strip():
+                            raise ValueError("缺少有效 content 或 cookies 字段")
+                        payload_bytes = content_str.encode("utf-8")
+                except (ValueError, json.JSONDecodeError) as exc:
+                    self._send_json({"ok": False, "error": f"无效 Cookie 数据: {exc}"}, status=400)
+                    return
+            else:
+                payload_bytes = raw_body
+
+            res = _import_cookie_bytes_to_local(payload_bytes)
+            status = int(res.pop("status", 200))
+            self._send_json(res, status=status)
+            return
+
+        if path == "/api/upload":
+            qs = parse_qs(parsed.query)
+            kind = (qs.get("kind") or [""])[0]
+            raw_name = (qs.get("filename") or ["upload.bin"])[0]
+            safe_name = _safe_filename(raw_name, "upload.bin")
+            ext = Path(safe_name).suffix.lower()
+
+            if kind == "video":
+                if ext not in ALLOWED_VIDEO_EXTS:
+                    self._send_json({"ok": False, "error": f"不支持的视频格式: {ext or '未知'}"}, status=400)
+                    return
+            elif kind == "subtitle":
+                if ext not in ALLOWED_SUB_EXTS:
+                    self._send_json({"ok": False, "error": f"不支持的字幕格式: {ext or '未知'}"}, status=400)
+                    return
+            else:
+                self._send_json({"ok": False, "error": "kind 参数必须为 video 或 subtitle"}, status=400)
+                return
+
+            length = int(self.headers.get("Content-Length") or "0")
+            if length <= 0 or length > MAX_UPLOAD_BYTES:
+                self._send_json({"ok": False, "error": "文件为空或超过 2 GiB 限制"}, status=400)
+                return
+
+            UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+            upload_id = uuid.uuid4().hex[:12]
+            dst = UPLOADS_DIR / f"{upload_id}_{safe_name}"
+            remaining = length
+            written = 0
+            try:
+                with dst.open("wb") as fh:
+                    while remaining > 0:
+                        chunk = self.rfile.read(min(1024 * 1024, remaining))
+                        if not chunk:
+                            raise ConnectionError("上传中断")
+                        fh.write(chunk)
+                        remaining -= len(chunk)
+                        written += len(chunk)
+            except OSError:
+                dst.unlink(missing_ok=True)
+                self._send_json({"ok": False, "error": "上传中断或写入失败"}, status=500)
+                return
+
+            with _UPLOADS_LOCK:
+                _UPLOADS[upload_id] = {
+                    "remote": self.remote,
+                    "kind": kind,
+                    "filename": safe_name,
+                    "path": dst,
+                    "size": written,
+                }
+            self._send_json({"ok": True, "upload_id": upload_id, "filename": safe_name, "size": written})
+            return
+
+        if path == "/api/extract":
+            try:
+                body = self._read_json_body()
+            except (ValueError, json.JSONDecodeError) as exc:
+                self._send_json({"ok": False, "error": f"无效请求体: {exc}"}, status=400)
+                return
+
+            params = self._parse_common_params(body)
+            ingest_file = str(body.get("ingest_file") or "").strip()
+            video_url_raw = str(body.get("video_url") or "").strip()
+            temp_sub_path: Path | None = None
+
+            if ingest_file:
+                try:
+                    entry = _load_ingest_entry(ingest_file)
+                except (FileNotFoundError, json.JSONDecodeError) as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, status=400)
+                    return
+                video_url_raw = str(entry.get("url") or entry.get("bvid") or "").strip()
+                params["fallback_title"] = str(entry.get("title") or "").strip()
+                subs_raw = entry.get("subtitles")
+                if isinstance(subs_raw, list) and subs_raw:
+                    UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+                    temp_sub_path = UPLOADS_DIR / f"ingest_{uuid.uuid4().hex[:10]}.json"
+                    temp_sub_path.write_text(json.dumps({"body": subs_raw}, ensure_ascii=False), encoding="utf-8")
+                    params["sub_path"] = temp_sub_path
+                    params["temp_sub_path"] = temp_sub_path
+
+            if video_url_raw:
+                if not YTDLP_AVAILABLE:
+                    self._send_json({"ok": False, "error": "服务端未安装 yt-dlp，无法直扒视频链接"}, status=500)
+                    return
+                try:
+                    params["video_url"] = normalize_video_url(video_url_raw)
+                except ValueError as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, status=400)
+                    return
+                c_file = params.get("cookies_file") or ""
+                if c_file:
+                    if _is_blocked_path(c_file):
+                        self._send_json({"ok": False, "error": "cookies.txt 路径命中受保护目录红线"}, status=403)
+                        return
+                    if not Path(c_file).expanduser().is_file():
+                        self._send_json({"ok": False, "error": "指定的本地 cookies.txt 文件不存在"}, status=400)
+                        return
+                urls = [params["video_url"]]
+                if body.get("video_urls"):
+                    if self.remote or ingest_file or not isinstance(body["video_urls"], list):
+                        return self._deny(400, "仅支持本机链接列表")
+                    try:
+                        urls = list(dict.fromkeys(normalize_video_url(url) for url in body["video_urls"]))
+                    except ValueError:
+                        return self._deny(400, "列表含无效链接，请检查后重新提交")
+                ids = [_enqueue_job(dict(params,video_url=url), has_stage0=True) for url in urls]
+                self._send_json({"ok": True, "job_id": ids[0], "job_ids": ids, "has_stage0": True})
+                return
+
+            # 本地文件模式
+            video_path: Path | None = None
+            video_upload_id = str(body.get("video_upload_id") or "").strip()
+            video_raw_path = str(body.get("video_path") or "").strip()
+            if video_upload_id:
+                with _UPLOADS_LOCK:
+                    info = _UPLOADS.get(video_upload_id)
+                if not info or info["kind"] != "video" or (self.remote and not info.get("remote")):
+                    self._send_json({"ok": False, "error": "找不到已上传的视频"}, status=400)
+                    return
+                video_path = Path(info["path"])
+            elif video_raw_path:
+                if _is_blocked_path(video_raw_path):
+                    self._send_json({"ok": False, "error": "目标路径命中受保护目录红线"}, status=403)
+                    return
+                cand = Path(video_raw_path).expanduser()
+                if not cand.is_file() or cand.suffix.lower() not in ALLOWED_VIDEO_EXTS:
+                    self._send_json({"ok": False, "error": "本地视频路径不存在或格式不支持"}, status=400)
+                    return
+                video_path = cand
+            else:
+                self._send_json({"ok": False, "error": "请粘贴视频链接，或选择本地视频文件"}, status=400)
+                return
+
+            sub_path: Path | None = None
+            sub_upload_id = str(body.get("subtitle_upload_id") or "").strip()
+            sub_raw_path = str(body.get("subtitle_path") or "").strip()
+            if sub_upload_id:
+                with _UPLOADS_LOCK:
+                    s_info = _UPLOADS.get(sub_upload_id)
+                if not s_info or s_info["kind"] != "subtitle" or (self.remote and not s_info.get("remote")):
+                    self._send_json({"ok": False, "error": "找不到已上传的字幕"}, status=400)
+                    return
+                sub_path = Path(s_info["path"])
+            elif sub_raw_path:
+                if _is_blocked_path(sub_raw_path):
+                    self._send_json({"ok": False, "error": "字幕路径命中受保护目录红线"}, status=403)
+                    return
+                cand_s = Path(sub_raw_path).expanduser()
+                if not cand_s.is_file() or cand_s.suffix.lower() not in ALLOWED_SUB_EXTS:
+                    self._send_json({"ok": False, "error": "本地字幕路径不存在或格式不支持"}, status=400)
+                    return
+                sub_path = cand_s
+
+            params["video_path"] = video_path
+            params["sub_path"] = sub_path
+            job_id = _enqueue_job(params, has_stage0=False)
+            self._send_json({"ok": True, "job_id": job_id, "has_stage0": False})
+            return
+
+        if path == "/api/ingest/bilibili/run":
+            try:
+                body = self._read_json_body()
+            except (ValueError, json.JSONDecodeError) as exc:
+                self._send_json({"ok": False, "error": f"无效 JSON: {exc}"}, status=400)
+                return
+            filename = str(body.get("file") or "").strip()
+            if not filename:
+                self._send_json({"ok": False, "error": "缺少 file 参数"}, status=400)
+                return
+            try:
+                entry = _load_ingest_entry(filename)
+            except (FileNotFoundError, json.JSONDecodeError) as exc:
+                self._send_json({"ok": False, "error": str(exc)}, status=404)
+                return
+            if not YTDLP_AVAILABLE:
+                self._send_json({"ok": False, "error": "服务端未安装 yt-dlp"}, status=500)
+                return
+            raw_target = str(entry.get("url") or entry.get("bvid") or "").strip()
+            try:
+                norm_url = normalize_video_url(raw_target)
+            except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, status=400)
+                return
+            params = self._parse_common_params(body)
+            params["video_url"] = norm_url
+            params["fallback_title"] = str(entry.get("title") or "").strip()
+            cookie_import_info: dict[str, Any] | None = None
+            if isinstance(body.get("cookies"), list) and body["cookies"]:
+                try:
+                    netscape_text = chrome_cookies_to_netscape(body["cookies"])
+                    cookie_import_info = _import_cookie_bytes_to_local(netscape_text.encode("utf-8"))
+                    if cookie_import_info.get("ok"):
+                        params["cookies_file"] = str(cookie_import_info["path"])
+                except ValueError:
+                    cookie_import_info = {"ok": False, "error": "cookies 数组格式无效"}
+            subs_raw = entry.get("subtitles")
+            if isinstance(subs_raw, list) and subs_raw:
+                UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+                temp_sub_path = UPLOADS_DIR / f"ingest_{uuid.uuid4().hex[:10]}.json"
+                temp_sub_path.write_text(json.dumps({"body": subs_raw}, ensure_ascii=False), encoding="utf-8")
+                params["sub_path"] = temp_sub_path
+                params["temp_sub_path"] = temp_sub_path
+            job_id = _enqueue_job(params, has_stage0=True)
+            resp_payload: dict[str, Any] = {"ok": True, "job_id": job_id, "has_stage0": True, "url": norm_url}
+            if cookie_import_info is not None:
+                resp_payload["cookies_imported"] = bool(cookie_import_info.get("ok"))
+                resp_payload["sessdata_valid"] = bool(cookie_import_info.get("sessdata_valid"))
+            self._send_json(resp_payload)
+            return
+
+        if path == "/api/ingest/bilibili":
+            try:
+                body = self._read_json_body()
+            except (ValueError, json.JSONDecodeError) as exc:
+                self._send_json({"ok": False, "error": f"无效 JSON: {exc}"}, status=400)
+                return
+
+            bvid = str(body.get("bvid") or "").strip()
+            title = str(body.get("title") or "").strip()
+            if not bvid and not title:
+                self._send_json({"ok": False, "error": "至少需提供 bvid 或 title"}, status=400)
+                return
+
+            cookies_imported = False
+            sessdata_valid = False
+            if isinstance(body.get("cookies"), list) and body["cookies"]:
+                try:
+                    netscape_text = chrome_cookies_to_netscape(body["cookies"])
+                    c_res = _import_cookie_bytes_to_local(netscape_text.encode("utf-8"))
+                    cookies_imported = bool(c_res.get("ok"))
+                    sessdata_valid = bool(c_res.get("sessdata_valid"))
+                except ValueError:
+                    cookies_imported = False
+
+            INGEST_DIR.mkdir(parents=True, exist_ok=True)
+            safe_id = re.sub(r"[^A-Za-z0-9_-]+", "_", bvid or "item")[:32]
+            queue_id = f"{time.strftime('%Y%m%d_%H%M%S')}_{safe_id}_{uuid.uuid4().hex[:6]}"
+            out_file = INGEST_DIR / f"{queue_id}.json"
+            # 严禁将 Cookie 原文写入队列文件，仅保留脱敏布尔标记
+            record = {
+                "queue_id": queue_id,
+                "source": "bilibili",
+                "received_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "bvid": bvid,
+                "title": title,
+                "url": str(body.get("url") or "").strip(),
+                "author": str(body.get("author") or "").strip(),
+                "duration_sec": body.get("duration_sec"),
+                "subtitles": body.get("subtitles") or [],
+                "comments": body.get("comments") or [],
+                "cookies_imported": cookies_imported,
+                "sessdata_valid": sessdata_valid,
+                "meta": body.get("meta") or {},
+            }
+            out_file.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+            total = len(list(INGEST_DIR.glob("*.json")))
+            self._send_json(
+                {
+                    "ok": True,
+                    "queue_id": queue_id,
+                    "file": out_file.name,
+                    "queued_count": total,
+                    "cookies_imported": cookies_imported,
+                    "sessdata_valid": sessdata_valid,
+                }
+            )
+            return
+
+        self._send_json({"ok": False, "error": "接口不存在"}, status=404)
+
+
+def main() -> None:
+    logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(message)s")
+    parser = argparse.ArgumentParser(description="视频内容多模态提取工具本地 Web 服务")
+    parser.add_argument("--host", default="127.0.0.1", help="仅允许本机回环地址 127.0.0.1")
+    parser.add_argument("--port", type=int, default=51620, help="监听端口，默认 51620（0 为自动分配）")
+    parser.add_argument("--remote-auth", action="store_true", help="允许经加密代理访问并强制认证")
+    parser.add_argument("--allow-origin", action="append", default=[], help="明确授权的 HTTPS ts.net 来源")
+    args = parser.parse_args()
+    if any(not _TS_ORIGIN.fullmatch(o) for o in args.allow_origin):
+        parser.error("远程来源须为完整的 HTTPS ts.net 来源")
+    token = ""
+    if args.remote_auth:
+        token = os.environ.get("VIE_AUTH_TOKEN", "").strip()
+        if not token:
+            token = secrets.token_urlsafe(32)
+            if not sys.stdout.isatty():
+                parser.error("后台远程模式请使用 VIE_AUTH_TOKEN")
+            log.warning("本次远程解锁令牌（仅显示一次） %s", token)
+        if len(token) < 24 or not token.isascii() or not token.isprintable():
+            parser.error("请使用至少 24 位随机 ASCII 令牌")
+        os.environ.pop("VIE_AUTH_TOKEN", None)
+
+    if args.host not in ("127.0.0.1", "localhost", "::1"):
+        raise SystemExit("安全限制：仅允许绑定本机回环地址 127.0.0.1")
+
+    RUNS_DIR.mkdir(parents=True, exist_ok=True)
+    INGEST_DIR.mkdir(parents=True, exist_ok=True)
+
+    try:
+        server = HaTldwHTTPServer((args.host, args.port), VideoIntelHandler)
+    except OSError as exc:
+        if exc.errno not in (errno.EADDRINUSE, errno.EACCES) and getattr(exc,'winerror',0) not in (10048,10013):
+            raise
+        parser.error(f"端口 {args.port} 已占用或不可绑定。请先访问 http://{args.host}:{args.port}/api/health 核实已有服务，或指定其他端口。")
+    _assert_listener_queue(server)
+    server.gate = AccessGate(token, args.allow_origin)
+    server.ocr_device = default_ocr_device()
+    bound_host, bound_port = server.server_address[:2]
+    log.info("video_intel_extract %s listening on http://%s:%s", APP_VERSION, bound_host, bound_port)
+    log.info("ocr_backend=%s ytdlp_available=%s", OCR_BACKEND, YTDLP_AVAILABLE)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

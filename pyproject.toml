@@ -1,0 +1,71 @@
+[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hatldw"
+version = "0.1.3-alpha.4"
+description = "哈基米省流 HaTLDW：本地优先、极度省词元的视频多模态省流工作台"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "opencv-python>=4.10",
+    "numpy>=2.0",
+    "pillow>=10.0",
+    "rapidocr>=3.0",
+    "onnxruntime>=1.20",
+    "openai>=1.40",
+    "yt-dlp>=2025.1",
+    "mcp>=2,<3",
+    "av==19.1.0",
+    "scenedetect>=0.6.7",
+]
+
+[project.optional-dependencies]
+dev = [
+    "ruff",
+    "import-linter>=2.9,<3",
+]
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+include-package-data = true
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["hatldw*"]
+
+[tool.setuptools.package-data]
+hatldw = [
+    "web/*",
+    "web/**/*",
+    "assets/*",
+    "assets/**/*",
+    "api_pool.example.json",
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "UP", "B"]
+# 历史文件含少量超长行，先守住其余 PEP 8 与错误类规则，行宽后续渐进整理。
+ignore = ["E501"]
+
+[tool.importlinter]
+root_packages = ["hatldw"]
+include_external_packages = false
+
+[[tool.importlinter.contracts]]
+name = "底层路径与 API 池不得反向依赖服务入口"
+type = "forbidden"
+source_modules = ["hatldw.paths", "hatldw.api_pool"]
+forbidden_modules = ["hatldw.server", "hatldw.mcp_server"]
+
+[[tool.importlinter.contracts]]
+name = "运行时上下文不得依赖服务入口"
+type = "forbidden"
+source_modules = ["hatldw.runtime"]
+forbidden_modules = ["hatldw.server", "hatldw.mcp_server"]

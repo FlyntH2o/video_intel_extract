@@ -2,7 +2,7 @@
 import io
 import tempfile
 from pathlib import Path
-import api_pool as pool
+from hatldw import api_pool as pool
 import http.client
 import json
 import secrets
@@ -11,9 +11,9 @@ import unittest
 from unittest.mock import patch
 from urllib.parse import quote
 
-import server
-import video_intel_extract as video
-from api_pool import _normalize_node
+from hatldw import server
+from hatldw import video_intel_extract as video
+from hatldw.api_pool import _normalize_node
 
 
 class Preview(unittest.TestCase):
@@ -88,10 +88,10 @@ class Preview(unittest.TestCase):
                 self.assertIn("manifest+json", headers["Content-Type"])
                 self.assertEqual(json.loads(data)["share_target"]["method"],"GET")
             if path == "/sw.js":
-                self.assertIn(b"vie-shell-0.1.3-alpha3-v1", data)
+                self.assertIn(b"vie-shell-0.1.3-alpha4-v1", data)
             if path.endswith("health"):
                 self.assertIn("ocr_device", json.loads(data))
-                self.assertEqual(json.loads(data)["version"], "0.1.3-alpha.3")
+                self.assertEqual(json.loads(data)["version"], "0.1.3-alpha.4")
         self.assertEqual(self.request("/server.py")[0], 404)
 
     def test_remote(self):
@@ -522,7 +522,7 @@ class Preview(unittest.TestCase):
         import zipfile
         import xml.etree.ElementTree as ET
         from unittest.mock import Mock
-        import library_tools as lib
+        from hatldw import library_tools as lib
         with tempfile.TemporaryDirectory() as tmp, patch.object(server,'RUNS_DIR',Path(tmp)):
             root=Path(tmp)
             ids=['a'*12,'b'*12]

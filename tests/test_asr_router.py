@@ -20,9 +20,9 @@ from urllib.parse import urlparse
 
 import numpy as np
 
-import api_pool as pool
-import asr_router as asr
-import video_intel_extract as video
+from hatldw import api_pool as pool
+from hatldw import asr_router as asr
+from hatldw import video_intel_extract as video
 
 def _fake_key(label: str, number: int) -> str:
     return "-".join(("unit", "test", "key", label, f"{number:04d}"))
@@ -867,6 +867,47 @@ class AsrRouterTests(unittest.TestCase):
             self.assertGreaterEqual(len(kfs3), 2, stamps)
             self.assertTrue(any(1.4 <= t <= 2.2 for t in stamps), stamps)
 
+    def test_single_top_level_chunk_dynamic_split_runs_workers_in_parallel(self):
+        src = self._wav("single_top_split.wav", 150.0)
+        overrides = {"target_sec": 400.0, "min_chunk_sec": 300.0, "max_chunk_sec": 480.0, "overlap_sec": 2.0}
+        # 有时戳节点存在时顶层长块计划只切出唯一 150s 块；它处于冷却中，不参与认领。
+        timed = make_node("timed-cooling", KEY_NONE, self.server.url + "/openai", "whisper-timed",
+                          ts="segment", conc=1, priority=10, provider="groq")
+        timed["max_chunk_seconds"] = 30
+        # 无时戳节点把唯一顶层块动态细分为多个 30s 子块，自身允许 3 路并发。
+        untimed = make_node("untimed-split", KEY_MED, self.server.url + "/openai", "sense-untimed",
+                            ts="none", conc=3, priority=20, provider="siliconflow")
+        untimed["max_chunk_seconds"] = 30
+        client = self._client([timed, untimed])
+        client.mark_cooldown("timed-cooling", 30.0)
+        old_delay = self.server.delays["med"]
+        self.server.delays["med"] = 0.3
+        try:
+            res = asr.transcribe_with_pool(src, client,
+                                           cache_dir=self.root / "cache_single_top_split",
+                                           max_global_concurrency=3, cooldown_sec=30.0,
+                                           chunk_overrides=overrides)
+        finally:
+            self.server.delays["med"] = old_delay
+        self.assertTrue(res["ok"], res)
+        stats = res["stats"]
+        self.assertEqual(stats["plans"], {"timed": 1})
+        self.assertEqual(stats["dynamic_splits"], 1)
+        self.assertGreaterEqual(stats["total_chunks"], 4)
+        self.assertEqual(stats["total_chunks"], stats["completed"])
+        self.assertEqual(stats["network_calls"], stats["total_chunks"])
+        self.assertEqual(stats["node_requests"]["timed-cooling"], 0)
+        self.assertEqual(stats["node_requests"]["untimed-split"], stats["total_chunks"])
+        self.assertGreaterEqual(stats["node_peak_concurrency"]["untimed-split"], 2)
+        self.assertLessEqual(stats["node_peak_concurrency"]["untimed-split"], 3)
+        self.assertLessEqual(stats["global_peak_concurrency"], 3)
+        # 单倍覆盖：叶子总时长 = 全片 150s + 子块间 2s 重叠，没有第二套全片计划。
+        expected_audio = 150.0 + 2.0 * (stats["total_chunks"] - 1)
+        self.assertAlmostEqual(stats["node_audio_sec"]["untimed-split"], expected_audio, delta=0.2)
+        with self.server.lock:
+            self.assertEqual(self.server.counts[KEY_MED], stats["total_chunks"])
+            self.assertEqual(self.server.peaks[KEY_MED], stats["node_peak_concurrency"]["untimed-split"])
+            self.assertGreaterEqual(self.server.peaks[KEY_MED], 2)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -14,10 +14,10 @@ from unittest.mock import patch
 import anyio
 from mcp import Client
 
-import mcp_server
-import server
+from hatldw import mcp_server
+from hatldw import server
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parent.parent
 BS = chr(92)
 EXPECTED_TOOLS = ["extract_video", "get_result_markdown", "get_task_status", "search_library"]
 
@@ -354,7 +354,7 @@ class McpProtocolTests(unittest.TestCase):
                 "protocolVersion": "2025-06-18", "capabilities": {},
                 "clientInfo": {"name": "offline-test", "version": "1"}}})
             init_frame = wait_id(1)
-            self.assertEqual(init_frame["result"]["serverInfo"]["version"], "0.1.3-alpha.3")
+            self.assertEqual(init_frame["result"]["serverInfo"]["version"], "0.1.3-alpha.4")
             send({"jsonrpc": "2.0", "method": "notifications/initialized"})
             send({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
             list_frame = wait_id(2)

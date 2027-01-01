@@ -28,8 +28,13 @@ api_pool.local.json
 .DS_Store
 Thumbs.db
 
-# Portable build outputs & local offline model weights
+# Packaging / build caches & local portable marker
 dist/
+build/
+*.egg-info/
+.pytest_cache/
+.portable
+data/
 models/*.gguf
 models/*.safetensors
 models/*.bin

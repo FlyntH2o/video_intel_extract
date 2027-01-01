@@ -1,12 +1,12 @@
 <div align="center">
 
-<img src="./assets/logo.svg" alt="哈基米省流 HaTLDW Logo" width="96" height="96" />
+<img src="./src/hatldw/assets/logo.svg" alt="哈基米省流 HaTLDW Logo" width="96" height="96" />
 
 # 哈基米省流 HaTLDW
 
 **本地优先、极度省词元的视频多模态省流工作台 —— 把长视频压成图文时间轴与精华热评**
 
-[![Version](https://img.shields.io/badge/Version-0.1.3--alpha.2-6366f1?style=flat-square)](#快速开始)
+[![Version](https://img.shields.io/badge/Version-0.1.3--alpha.4-6366f1?style=flat-square)](#快速开始)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-38bdf8?style=flat-square)](#快速开始)
 [![Mode](https://img.shields.io/badge/Local--First-Zero%20Telemetry-10b981?style=flat-square)](#隐私与安全)
 [![Suite](https://img.shields.io/badge/HaGemini%20Suite-HaTLDW-818cf8?style=flat-square)](#致谢与免责声明)
@@ -26,12 +26,19 @@
 > 下方全部截图均来自脱敏演示环境（合成占位帧与模拟节点，不含任何真实密钥、Cookie 或私人信息）。
 
 <div align="center">
-  <img src="./assets/hero-workbench.png" alt="哈基米省流 HaTLDW 主入口与状态胶囊" width="100%" />
+  <img src="./src/hatldw/assets/hero-workbench.png" alt="哈基米省流 HaTLDW 主入口与状态胶囊" width="100%" />
   <br/>
   <sub>一屏极简主入口：粘贴 B 站 / BV 号 / YouTube 链接或上传本地视频，状态胶囊实时一览清晰度、抽帧档位、OCR 与视觉池状态</sub>
 </div>
 
 ---
+
+## 0.1.3-alpha.4 目录重整与路径加固
+
+- 后端迁入标准 PyPA `src/hatldw/` 包，`web/` 与 `assets/` 随包分发；根目录保留零状态单向兼容转发入口，`packaging/pack_portable.py` 为唯一打包实现。
+- 新增 `paths.py` 三态数据目录解析（`HATLDW_DATA_DIR` → `.portable` 同级 `data/` → 冻结态 `%AppData%\HaTLDW`，源码开发态仍为仓库根目录）与 `runtime.py` 进程级共享 API 池/冷却表；安装目录只读时不写入资源目录。
+- `HaTldwHTTPServer` 类属性 `request_queue_size = 128`，启动时断言队列配置生效；修复 ASR 单顶层长块动态细分后工作线程被初始块数截断为 1 的并发边界。
+- 前端 `app.css` 与 `app.js` 保持不变；仅同步 `index.html` 版本号与 `sw.js` 缓存名 `vie-shell-0.1.3-alpha4-v1`。
 
 ## 0.1.3-alpha.3 纯后端热修
 
@@ -58,21 +65,21 @@
 把视频提取、字幕与导出、评论采集、视觉与模型池、登录态与 Cookies 五大模块清晰分开；预设档位（极速 / 均衡 / 精细）一键切换，核心参数全部平铺可调。
 
 <div align="center">
-  <img src="./assets/settings-center.png" alt="五板块宽屏设置中心" width="88%" />
+  <img src="./src/hatldw/assets/settings-center.png" alt="五板块宽屏设置中心" width="88%" />
 </div>
 
 ### 2. 硬字幕与画面文字联动视图
 自动按帧差与清晰度筛出高信息量关键帧，支持本地离线文字识别与画面描述双显；按水平倾角与居中字幕带自动识别真实硬字幕，避免把画面里的铭牌、斜拍文字误切进字幕轨，切帧与字幕双向定位。
 
 <div align="center">
-  <img src="./assets/frames-subtitles.png" alt="硬字幕与画面文字联动视图" width="88%" />
+  <img src="./src/hatldw/assets/frames-subtitles.png" alt="硬字幕与画面文字联动视图" width="88%" />
 </div>
 
 ### 3. 热门评论树与 AI 精选
 抓取 B 站热门主评与高赞楼中楼，支持一键用免费文本模型筛出高信息密度讨论；结果区一键复制「喂 AI 精简版」或导出完整 Markdown、JSON、TXT 与 SRT。
 
 <div align="center">
-  <img src="./assets/comments-tree.png" alt="热门评论树与 AI 精选视图" width="88%" />
+  <img src="./src/hatldw/assets/comments-tree.png" alt="热门评论树与 AI 精选视图" width="88%" />
 </div>
 
 ---
@@ -99,13 +106,30 @@ python -m venv .venv
 # 2. 安装轻量依赖
 pip install -r requirements.txt
 
-# 3. 启动本地工作台（仅监听本机回环地址）
-python server.py --host 127.0.0.1 --port 51621
+# 3. 以可编辑方式安装本包（构建后端为 setuptools）
+pip install setuptools
+pip install -e . --no-build-isolation --no-deps
+
+# 4. 启动本地工作台（仅监听本机回环地址）
+python -m hatldw --host 127.0.0.1 --port 51621
 ```
 
 打开浏览器访问 `http://127.0.0.1:51621` 即可使用。
 
-> 命令行也可直接运行 `video_intel_extract.py` 批量处理本地视频与外挂字幕。
+> 根目录 `server.py` 保留为零状态兼容入口，`python server.py` 等价；命令行也可直接运行 `video_intel_extract.py` 批量处理本地视频与外挂字幕。
+
+### 目录结构
+
+```text
+src/hatldw/             Python 包（核心模块、paths.py、runtime.py）
+src/hatldw/web/         前端静态资源（随包分发，本阶段视觉零改动）
+src/hatldw/assets/      README 截图与 Logo（随包分发）
+tests/                  离线测试（test_layout_and_paths.py 等）
+packaging/              便携 ZIP 打包脚本（无 __init__.py）
+docs/                   项目规范手册（naming_and_layout.md）
+pyproject.toml          setuptools 构建、包数据、ruff 与 import-linter 配置
+根目录薄转发 *.py       仅导出 hatldw.*，不保存任何状态
+```
 
 ---
 
@@ -127,7 +151,7 @@ python server.py --host 127.0.0.1 --port 51621
 }
 ```
 
-> 依赖见 `requirements.txt` 中的 `mcp>=2,<3`；离线单测运行 `.venv\Scripts\python.exe test_mcp.py`。
+> 依赖见 `requirements.txt` 中的 `mcp>=2,<3`；离线单测运行 `.venv\Scripts\python.exe tests\test_mcp.py`，目录/路径契约测试运行 `.venv\Scripts\python.exe tests\test_layout_and_paths.py`。
 
 ---
 
@@ -151,7 +175,7 @@ python -m pip check
 
 ## 配置与模型池
 
-- **多节点免费视觉 / 文本轮换池**：复制 `api_pool.example.json` 为本机私有 `api_pool.local.json`（已被 `.gitignore` 严格忽略），即可在设置中心管理智谱、Google AI Studio、OpenRouter、Groq 或本地 LM Studio / Ollama 节点。
+- **多节点免费视觉 / 文本轮换池**：复制包内示例 `src/hatldw/api_pool.example.json` 为数据目录（源码开发态为仓库根目录）的本机私有 `api_pool.local.json`（已被 `.gitignore` 严格忽略），即可在设置中心管理智谱、Google AI Studio、OpenRouter、Groq 或本地 LM Studio / Ollama 节点。
 - **自动节流与防限频**：内置请求间隔控制、遇 `429` 短退避重试、冷却切换及大帧数均匀抽样拼图策略，降低单条长视频触发平台限流中断的概率。
 - **本地偏好记忆**：界面主题、清晰度、抽帧参数与导出档位自动记忆在浏览器本地（绝不保存任何 API Key 或 Cookie 原文）。
 
