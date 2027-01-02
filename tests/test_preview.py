@@ -822,6 +822,134 @@ class Preview(unittest.TestCase):
                 self.assertFalse(snap["can_skip_vlm"])
         self.assertEqual(self.request("/api/jobs/ffffffffffff/skip-vlm", {})[0], 404)
 
+    def test_vlm_error_code_cooldown_priority_and_clear(self):
+        nodes = [{"id": nid, "name": nid, "provider": "remote", "api_key": "k",
+                  "base_url": "https://example.invalid/v1", "model": "m",
+                  "capabilities": ["vision"], "enabled": True, "priority": 1}
+                 for nid in ("nc", "n429", "n402", "n403", "n401")]
+        client = pool.ApiPoolClient(config_data={"nodes": nodes})
+        now = [1000.0]
+        with patch.object(pool.time, "time", lambda: now[0]):
+            client.mark_cooldown("nc", 60, "cooldown")
+            self.assertEqual(client.active_cooldown_error_code(), "cooldown")
+            for nid, code in (("n429", "429"), ("n402", "402"), ("n403", "403"), ("n401", "401")):
+                client.mark_cooldown(nid, 60, code)
+                self.assertEqual(client.active_cooldown_error_code(), code)
+            self.assertEqual(client.active_cooldown_error_code(capability="text"), "")
+            client._clear_cooldown("n401")
+            self.assertEqual(client.active_cooldown_error_code(), "403")
+            now[0] += 61
+            self.assertEqual(client.active_cooldown_error_code(), "")
+            self.assertEqual(client.get_cooldowns_snapshot(), {})
+        with patch.object(pool.time, "time", lambda: now[0]):
+            client.mark_cooldown("nc", 60, "429")
+            now[0] += 61
+            with patch.object(client, "_call_single_node", return_value="ok"):
+                raw, _ = client.chat_completion([{"role": "user", "content": "x"}], capability="vision")
+            self.assertEqual(raw, "ok")
+            self.assertEqual(client.active_cooldown_error_code(), "")
+
+    def test_vlm_error_code_describe_fake_objects_cooling_success_and_skip(self):
+        class FakePool:
+            def __init__(self, waits, code, raw):
+                self.waits = list(waits)
+                self.code = code
+                self.raw = raw
+            def available_nodes(self, *args, **kwargs):
+                return [{"id": "v", "name": "v", "provider": "remote",
+                         "base_url": "https://example.invalid/v1", "model": "m",
+                         "capabilities": ["vision"], "enabled": True, "priority": 1}]
+            def next_available_wait_sec(self, *args, **kwargs):
+                return self.waits.pop(0) if self.waits else 0
+            def chat_completion(self, **kwargs):
+                return self.raw, ("" if self.raw else "HTTP 429")
+            def active_cooldown_error_code(self, *args, **kwargs):
+                return self.code
+        frames = [video.KeyframeItem(1, 0.0, "0:00", "x.jpg", 1, 1)]
+        with patch.object(video, "build_contact_sheet", return_value=b"jpg"), \
+             patch.object(video.time, "sleep", lambda _s: None):
+            events = []
+            video.describe_with_vlm(frames, pool_client=FakePool([2], "429", json.dumps({"1": "ok"})),
+                                    progress_cb=events.append, batch_size=1)
+            self.assertTrue(any(e.get("vlm_cooling_down") and e.get("vlm_error_code") == "429" for e in events))
+            self.assertEqual(events[-1].get("vlm_error_code"), "")
+            frames[0].visual_desc = ""
+            skip_ev = threading.Event()
+            skip_ev.set()
+            skip_events = []
+            self.assertTrue(video.describe_with_vlm(frames, pool_client=FakePool([0], "429", ""),
+                                                    vlm_skip_event=skip_ev, progress_cb=skip_events.append))
+            self.assertEqual(skip_events[-1].get("vlm_error_code"), "")
+            frames[0].visual_desc = ""
+            bad_events = []
+            video.describe_with_vlm(frames, pool_client=FakePool([1000], object(), None),
+                                    progress_cb=bad_events.append, max_vlm_batches=4)
+            json.dumps(bad_events)
+            self.assertEqual(bad_events[-1].get("vlm_error_code"), "")
+        with tempfile.TemporaryDirectory() as td, \
+             patch.object(video, "extract_keyframes", return_value=[video.KeyframeItem(1, 0.0, "0:00", "x.jpg", 1, 1)]), \
+             patch.object(video, "build_contact_sheet", return_value=b"jpg"), \
+             patch.object(video, "OpenAI", side_effect=AssertionError("must not start local model")):
+            pipe_events = []
+            video.run_pipeline(Path("missing.mp4"), Path(td) / "out", ocr_enabled=False, vlm_source="pool",
+                               pool_client=FakePool([1000], "429", None), min_blur=0.0, asr_enabled=False,
+                               progress_cb=pipe_events.append)
+        ends = [e for e in pipe_events if str(e.get("message", "")).startswith("[3/4] 识图")]
+        self.assertTrue(ends)
+        self.assertEqual(ends[-1].get("vlm_error_code"), "429")
+
+    def test_vlm_error_code_progress_cb_pipeline_and_snapshot(self):
+        def run_case(payloads):
+            job_id = secrets.token_hex(6)
+            job = self._alpha7_min_job(job_id, preserve_media=False)
+            def fake_download(url, out_dir, **kw):
+                out = Path(out_dir)
+                dl = out / "dl"
+                dl.mkdir(parents=True, exist_ok=True)
+                video_path = dl / "source.mp4"
+                video_path.write_bytes(b"x")
+                return {"dl_dir": dl, "video_path": video_path, "sub_path": None, "aid": 1,
+                        "stage0_sec": 0.0, "source_meta": {"title": "t"}}
+            def fake_pipeline(**kw):
+                for payload in payloads:
+                    kw["progress_cb"]({"stage": 3, "percent": 90, "message": "vlm",
+                                       "vlm_cooling_down": True, "can_skip_vlm": True, **payload})
+                return {"version": video.APP_VERSION, "ocr_backend": "cpu", "keyframes": [],
+                        "vision": {"status": "failed", "reason": "x", "vlm_skipped": False},
+                        "subtitles_count": 0, "markdown": "", "out_dir": str(kw["out_dir"])}
+            params = {"video_url": "https://www.bilibili.com/video/BV1JE411F741", "fetch_comments": False,
+                      "quality": "720p", "browser_cookies": "none", "fps": 1.0, "diff": 0.12,
+                      "blur": 35.0, "batch_size": 2, "ocr_device": "cpu", "use_cls": False,
+                      "vlm_url": "", "vlm_key": "x", "vlm_model": "m", "vlm_source": "pool"}
+            gate = {"allow_local_vlm": True, "local_vlm_block_reason": "", "game_coexist": False}
+            with tempfile.TemporaryDirectory() as td, patch.object(server, "RUNS_DIR", Path(td)), \
+                 patch.object(server, "local_vision_gate", return_value=gate), \
+                 patch.object(server, "download_video_with_ytdlp", side_effect=fake_download), \
+                 patch.object(server, "run_pipeline", side_effect=fake_pipeline), \
+                 patch.object(server, "_cleanup_stale_preserved", return_value=0), \
+                 patch.dict(server._JOBS, {job_id: job}, clear=True):
+                server._run_job(job_id, params)
+                code, _, raw = self.request(f"/api/tasks/{job_id}")
+                self.assertEqual(code, 200)
+                return json.loads(raw)
+        kept = run_case([{"vlm_error_code": "429"}])
+        self.assertEqual(kept["vlm_error_code"], "429")
+        self.assertFalse(kept["vlm_cooling_down"])
+        self.assertEqual(run_case([{"vlm_error_code": "429"}, {"vlm_error_code": ""}])["vlm_error_code"], "")
+        self.assertEqual(run_case([{"vlm_error_code": "429"}, {"vlm_error_code": True}])["vlm_error_code"], "")
+
+    def test_vlm_error_code_skip_and_cancel_clear(self):
+        for action in ("skip-vlm", "cancel"):
+            uid = secrets.token_hex(6)
+            job = self._alpha7_min_job(uid, vlm_error_code="429", vlm_cooling_down=True,
+                                       can_skip_vlm=True, stage=3, percent=70)
+            with patch.dict(server._JOBS, {uid: job}, clear=False):
+                code, _, _ = self.request(f"/api/jobs/{uid}/{action}", {})
+                self.assertEqual(code, 200, action)
+                self.assertEqual(job["vlm_error_code"], "", action)
+                _, _, raw = self.request(f"/api/jobs/{uid}")
+                self.assertEqual(json.loads(raw)["vlm_error_code"], "", action)
+
     def test_ocr_screen_noise_dedup(self):
         frames = []
         for i in range(80):

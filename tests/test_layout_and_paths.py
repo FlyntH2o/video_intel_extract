@@ -4,6 +4,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -11,6 +12,7 @@ import tempfile
 import time
 import types
 import unittest
+import zipfile
 from importlib import resources
 from pathlib import Path
 from unittest.mock import patch
@@ -291,11 +293,11 @@ class LayoutAndPathsTests(unittest.TestCase):
                 target = root / rel
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text("fixture", encoding="utf-8")
-            keep = root / "src" / "keep.py"
+            keep = root / "src" / "hatldw" / "keep.py"
             keep.parent.mkdir(parents=True)
             keep.write_text("fixture", encoding="utf-8")
             found = {p.relative_to(root).as_posix() for p in root_pack.collect_portable_files(root)}
-            self.assertEqual(found, {"src/keep.py"})
+            self.assertEqual(found, {"src/hatldw/keep.py"})
 
 
     def test_07_verify_anchor_env_and_marker_fail_closed(self):
@@ -338,6 +340,84 @@ class LayoutAndPathsTests(unittest.TestCase):
             self.assertFalse(marker_absent.exists())
             self.assertEqual(mod.anchor_requirement(env, False, marker)[1], False)
             self.assertEqual(mod.check_anchor(None, False, "x"), (0, "ANCHOR=UNSET_SKIPPED"))
+
+    def test_09_portable_dry_run_matches_git_tracked_files(self):
+        script = ROOT / "packaging" / "pack_portable.py"
+        proc = subprocess.run([sys.executable, str(script), "--dry-run"], cwd=ROOT,
+                              capture_output=True, text=True, encoding="utf-8", check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        manifest = {line.strip() for line in proc.stdout.splitlines()[1:] if line.strip()}
+        tracked_proc = subprocess.run(["git", "ls-files"], cwd=ROOT, capture_output=True,
+                                      text=True, encoding="utf-8", check=False)
+        self.assertEqual(tracked_proc.returncode, 0, tracked_proc.stderr)
+        tracked = {line.strip() for line in tracked_proc.stdout.splitlines() if line.strip()}
+        self.assertTrue(tracked)
+        self.assertEqual(sorted(tracked - manifest), [])
+        extras = manifest - tracked
+        allowed_extras = {"models/README.txt"}
+        allowed_extras.update(item for item in extras if re.fullmatch(r"models/ocr/[^/]+\.onnx", item, re.I))
+        self.assertEqual(sorted(extras - allowed_extras), [])
+
+    def test_10_portable_whitelist_blocks_15_risky_files_and_keeps_legal(self):
+        import pack_portable as root_pack
+        risky = [
+            ".cookies_import_tmp.txt", "temp/f.jpg", "asr_cache/s.json", "cookies_backup.json",
+            "x_cookies (1).txt", "my_video.mp4", "my-notes.txt", "tmpab12cd",
+            "docs/cookies_dump.json", ".COOKIES_IMPORT_TMP.TXT.bak",
+            "src/hatldw/.cookies_import_tmp.txt", "src/hatldw/temp/a.jpg",
+            "src/hatldw/web/Cookies_Dump.JSON", "tests/clip.MP4", "scripts/.anchor-required",
+        ]
+        legal = [
+            ".editorconfig", "README.md", "packaging/pack_portable.py", "docs/notes.md",
+            "scripts/helper.py", "tests/test_sample.py", "src/hatldw/module.py",
+            "src/hatldw/api_pool.example.json", "src/hatldw/web/index.html",
+            "src/hatldw/web/icon.png", "src/hatldw/web/styles/base.css",
+            "src/hatldw/web/modules/app.js", "src/hatldw/web/manifest.webmanifest",
+            "src/hatldw/assets/logo.svg", "src/hatldw/assets/demo.png", "models/ocr/small.onnx",
+        ]
+        self.assertEqual(len(risky), 15)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for rel in risky + legal:
+                target = root / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("fixture", encoding="utf-8")
+            found = {p.relative_to(root).as_posix() for p in root_pack.collect_portable_files(root)}
+            self.assertEqual(sorted(set(risky) & found), [])
+            self.assertEqual(sorted(set(legal) - found), [])
+            dry = root_pack.build_portable_zip(root / "out.zip", root=root, dry_run=True)
+            manifest = set(dry["files"])
+            self.assertEqual(sorted(set(risky) & manifest), [])
+            self.assertEqual(sorted(set(legal) - manifest), [])
+            out = root / "portable.zip"
+            built = root_pack.build_portable_zip(out, root=root)
+            self.assertTrue(built["ok"])
+            with zipfile.ZipFile(out) as zf:
+                names = set(zf.namelist())
+            self.assertEqual(sorted(set(risky) & names), [])
+            self.assertTrue(set(legal) <= names)
+            self.assertIn("models/README.txt", names)
+            for item in (risky[3], risky[4], risky[9], risky[12]):
+                self.assertIsNotNone(root_pack.PRIVATE_RE.search(item), item)
+
+    def test_11_portable_skips_symlink_file_and_parent_directory(self):
+        import pack_portable as root_pack
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for rel in ("packaging/linked.py", "packaging/parent/child.py", "packaging/kept.py"):
+                target = root / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("fixture", encoding="utf-8")
+            linked_file = root / "packaging" / "linked.py"
+            linked_parent = root / "packaging" / "parent"
+            original = Path.is_symlink
+            def fake_is_symlink(self):
+                if self == linked_file or self == linked_parent:
+                    return True
+                return original(self)
+            with patch.object(Path, "is_symlink", fake_is_symlink):
+                found = {p.relative_to(root).as_posix() for p in root_pack.collect_portable_files(root)}
+            self.assertEqual(found, {"packaging/kept.py"})
 
 
 if __name__ == "__main__":

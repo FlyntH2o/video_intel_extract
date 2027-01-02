@@ -8,6 +8,8 @@ __pycache__/
 runs/
 ingest_queue/
 video_extract_out/
+/temp/
+/asr_cache/
 
 # Downloaded media & sensitive cookies / API keys
 *.mp4

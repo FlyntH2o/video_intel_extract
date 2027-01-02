@@ -31,6 +31,12 @@ _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 _LOCAL_SERVICE_CACHE: dict[tuple[str, str], tuple[str, float]] = {}
 _LOCAL_SERVICE_CACHE_LOCK = threading.Lock()
 _LOCAL_SERVICE_CACHE_TTL = 10.0
+VLM_ERROR_CODES = ("401", "403", "402", "429", "cooldown")
+_VLM_ERROR_CODE_SET = frozenset(VLM_ERROR_CODES)
+
+
+def _normalize_cooldown_error_code(value: Any) -> str:
+    return value if isinstance(value, str) and value in _VLM_ERROR_CODE_SET else "cooldown"
 
 FREE_API_PRESETS: list[dict[str, Any]] = [
     {
@@ -832,6 +838,7 @@ class ApiPoolClient:
         self._config_data = config_data
         self._lock = threading.Lock()
         self._cooldowns: dict[str, float] = {}
+        self._cooldown_codes: dict[str, str] = {}
         self._last_call_ts: dict[str, float] = {}
         self._asr_request_times: dict[str, list[float]] = {}
         self._asr_audio_times: dict[str, list[tuple[float, float]]] = {}
@@ -849,15 +856,58 @@ class ApiPoolClient:
         with self._lock:
             return dict(self._cooldowns)
 
-    def mark_cooldown(self, node_id: str, seconds: float) -> None:
-        """线程安全地写入冷却截止时刻（epoch 秒），供文本/视觉/ASR 节点共用。"""
+    def mark_cooldown(self, node_id: str, seconds: float, error_code: str = "cooldown") -> None:
+        """线程安全地写入冷却截止时刻（epoch 秒），并记录最近一次触发冷却的错误码。"""
+        code = _normalize_cooldown_error_code(error_code)
         with self._lock:
-            until = time.time() + max(0.0, float(seconds))
-            self._cooldowns[node_id] = max(self._cooldowns.get(node_id, 0.0), until)
+            now = time.time()
+            until = now + max(0.0, float(seconds))
+            previous = self._cooldowns.get(node_id, 0.0)
+            if previous <= now:
+                previous = 0.0
+            new_until = max(previous, until)
+            if new_until > now:
+                self._cooldowns[node_id] = new_until
+                if new_until > previous or not self._cooldown_codes.get(node_id):
+                    self._cooldown_codes[node_id] = code
+            else:
+                self._cooldowns.pop(node_id, None)
+                self._cooldown_codes.pop(node_id, None)
 
     def is_cooling(self, node_id: str) -> bool:
         with self._lock:
-            return self._cooldowns.get(node_id, 0.0) > time.time()
+            if self._cooldowns.get(node_id, 0.0) <= time.time():
+                self._cooldowns.pop(node_id, None)
+                self._cooldown_codes.pop(node_id, None)
+                return False
+            return True
+
+    def _clear_cooldown(self, node_id: str) -> None:
+        with self._lock:
+            self._cooldowns.pop(node_id, None)
+            self._cooldown_codes.pop(node_id, None)
+
+    def active_cooldown_error_code(self, capability: str = "vision", allow_local: bool = True) -> str:
+        """按 401/403 > 402 > 429 > cooldown 返回当前活跃冷却的错误码；无冷却返回空串。"""
+        nodes = self.available_nodes(capability, allow_local=allow_local)
+        if not nodes:
+            return ""
+        active: set[str] = set()
+        now = time.time()
+        with self._lock:
+            for node in nodes:
+                nid = str(node.get("id") or "")
+                if self._cooldowns.get(nid, 0.0) <= now:
+                    if nid in self._cooldowns or nid in self._cooldown_codes:
+                        self._cooldowns.pop(nid, None)
+                        self._cooldown_codes.pop(nid, None)
+                    continue
+                code = self._cooldown_codes.get(nid, "cooldown")
+                active.add(code if isinstance(code, str) and code in _VLM_ERROR_CODE_SET else "cooldown")
+        for code in VLM_ERROR_CODES:
+            if code in active:
+                return code
+        return ""
 
     def asr_budget_blocked(self, node: dict[str, Any], audio_sec: float) -> bool:
         """ASR 滚动预算（RPM/RPD/ASH/ASD），状态挂在客户端上跨任务保留。"""
@@ -897,8 +947,8 @@ class ApiPoolClient:
         nmode = str(node.get("thinking_mode") or "off").lower()
         return nmode if nmode in _VALID_THINKING_MODES else "off"
 
-    def _mark_cooldown(self, node_id: str, seconds: int) -> None:
-        self.mark_cooldown(node_id, max(1.0, float(seconds)))
+    def _mark_cooldown(self, node_id: str, seconds: int, error_code: str = "cooldown") -> None:
+        self.mark_cooldown(node_id, max(1.0, float(seconds)), error_code)
 
     def _is_cooling(self, node_id: str) -> bool:
         return self.is_cooling(node_id)
@@ -1177,10 +1227,12 @@ class ApiPoolClient:
                         max_tokens=max_tokens,
                         timeout=timeout,
                     )
+                    self._clear_cooldown(nid)
                     return content, f"命中节点：{node['name']}（思考：{tmode}）"
                 except HTTPError as exc:
                     retry_after_hdr = (exc.headers or {}).get("Retry-After", "")
                     err_info = _read_http_error(exc, (str(node.get("api_key") or ""),))
+                    http_code = str(exc.code)
                     exc.close()
                     if exc.code == 429 and retries_left > 0:
                         attempt += 1
@@ -1198,7 +1250,7 @@ class ApiPoolClient:
                     cd = _cooldown_duration_for_status(exc.code, retry_after_hdr)
                     if exc.code == 429 and max_429_retries > 0 and not has_alt:
                         cd = min(cd, 30)
-                    self._mark_cooldown(nid, cd)
+                    self._mark_cooldown(nid, cd, http_code)
                     detail = str(err_info.get("detail") or "")[:300]
                     note = f"{node['name']}: HTTP {exc.code}" + (f"（{detail}）" if detail else "") + f"，已冷却 {cd}s"
                     errors.append(note)

@@ -42,6 +42,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from hatldw.api_pool import (
+    VLM_ERROR_CODES,
     is_loopback_url as _is_loopback_url,
     local_http_json,
     local_service_kind,
@@ -2628,6 +2629,29 @@ def _vision_pool_nodes(pool_client: Any, allow_local: bool) -> list[dict[str, An
     return nodes
 
 
+def _clean_vlm_error_code(value: Any) -> str:
+    return value if isinstance(value, str) and value in VLM_ERROR_CODES else ""
+
+
+def _active_vlm_error_code(pool_client: Any, allow_local: bool) -> str:
+    if pool_client is None:
+        return ""
+    fn = getattr(pool_client, "active_cooldown_error_code", None)
+    if not callable(fn):
+        return ""
+    try:
+        try:
+            value = fn("vision", allow_local=allow_local)
+        except TypeError:
+            try:
+                value = fn("vision")
+            except TypeError:
+                value = fn()
+    except Exception:
+        return ""
+    return _clean_vlm_error_code(value)
+
+
 def _pool_wait_seconds(pool_client: Any, allow_local: bool) -> int | None:
     if allow_local:
         return pool_client.next_available_wait_sec("vision")
@@ -2716,14 +2740,14 @@ def _describe_with_vlm_impl(
 ) -> bool:
     """批量识图；云端池默认最多 16 批，超容量时按全片时间轴均匀抽样首尾分镜。"""
     if pool_client is None and OpenAI is None:
-        _emit(progress_cb, 3, 82, "未安装 openai SDK，跳过视觉模型描述。")
+        _emit(progress_cb, 3, 82, "未安装 openai SDK，跳过视觉模型描述。", vlm_error_code="")
         return False
     if not items:
         return False
     if not allow_local_vlm and pool_client is None and _is_loopback_url(base_url):
         reason = local_vlm_block_reason or "当前硬件档位禁止启用本地视觉模型。"
         _emit(progress_cb, 3, 84, f"已安全跳过本地视觉模型：{reason}",
-              vlm_cooling_down=False, can_skip_vlm=False, vlm_skipped=True)
+              vlm_cooling_down=False, can_skip_vlm=False, vlm_skipped=True, vlm_error_code="")
         return False
     if tracker is None:
         tracker = _LocalVlmTracker()
@@ -2765,7 +2789,7 @@ def _describe_with_vlm_impl(
         if not nodes:
             reason = local_vlm_block_reason if not allow_local_vlm else "没有可用视觉节点"
             _emit(progress_cb, 3, 62, f"视觉池跳过：{reason}",
-                  vlm_cooling_down=False, can_skip_vlm=False, vlm_skipped=False)
+                  vlm_cooling_down=False, can_skip_vlm=False, vlm_skipped=False, vlm_error_code="")
             return False
         for node in nodes:
             if (str(node.get("provider") or "").strip().lower() == "local"
@@ -2787,7 +2811,7 @@ def _describe_with_vlm_impl(
 
     def finish_skipped() -> bool:
         _emit(progress_cb, 3, 84, "已跳过后续视觉批次，保留已完成结果",
-              vlm_cooling_down=False, can_skip_vlm=False, vlm_skipped=True)
+              vlm_cooling_down=False, can_skip_vlm=False, vlm_skipped=True, vlm_error_code="")
         return True
 
     def wait_for_retry(seconds: float) -> bool:
@@ -2816,9 +2840,11 @@ def _describe_with_vlm_impl(
         batch = selected_items[start : start + batch_size]
         progress = 62 + int((b_idx - 1) / total_batches * 20)
 
-        def report(message: str, cooling: bool = False) -> None:
-            _emit(progress_cb, 3, progress, f"视觉批次 {b_idx}/{total_batches} · {message}",
-                  vlm_cooling_down=bool(cooling), can_skip_vlm=True)
+        def report(message: str, cooling: bool = False, error_code: str | None = None) -> None:
+            details: dict[str, Any] = {"vlm_cooling_down": bool(cooling), "can_skip_vlm": True}
+            if error_code is not None:
+                details["vlm_error_code"] = _clean_vlm_error_code(error_code)
+            _emit(progress_cb, 3, progress, f"视觉批次 {b_idx}/{total_batches} · {message}", **details)
 
         report(f"{mode_tag}，{len(batch)} 帧")
         pending = batch
@@ -2831,12 +2857,14 @@ def _describe_with_vlm_impl(
                 wait = _pool_wait_seconds(pool_client, allow_local_vlm)
                 if wait is None or (wait and wait + 1 > budget):
                     reason = "无可用节点" if wait is None else f"剩余冷却 {wait}s 超出本批等待预算"
-                    report(f"{reason}，停止识图，保留已有结果")
+                    code = _active_vlm_error_code(pool_client, allow_local_vlm) if wait is not None else ""
+                    report(f"{reason}，停止识图，保留已有结果", error_code=code)
                     return False
                 if wait:
                     delay = wait + 1
                     budget -= delay
-                    report(f"全池冷却，可取消等待 {delay}s 后继续本批", cooling=True)
+                    report(f"全池冷却，可取消等待 {delay}s 后继续本批", cooling=True,
+                           error_code=_active_vlm_error_code(pool_client, allow_local_vlm))
                     if wait_for_retry(delay):
                         return finish_skipped()
                     report("冷却结束，继续本批")
@@ -2869,21 +2897,24 @@ def _describe_with_vlm_impl(
                 _apply_vlm_parsed_batch(pending, raw)
                 pending = [f for f in pending if not f.visual_desc.strip()]
                 if not pending:
-                    report(f"成功 {len(batch)}/{len(batch)} 帧")
+                    report(f"成功 {len(batch)}/{len(batch)} 帧", error_code="")
                     break
                 report(f"缺少有效描述 {len(pending)} 帧，检查 JSON 与帧编号")
             else:
                 errors = re.findall(r"HTTP [0-9]{3}|冷却中|(?:连接超时/异常|调用异常)（[A-Za-z]+）", note or "")
-                report("、".join(errors) or "返回空内容")
+                report("、".join(errors) or "返回空内容",
+                       error_code=_active_vlm_error_code(pool_client, allow_local_vlm))
             if is_skipped():
                 return finish_skipped()
         if pool_client is not None:
             if is_skipped():
                 return finish_skipped()
             if pending:
-                report(f"重试上限，本批成功 {len(batch) - len(pending)}/{len(batch)} 帧")
+                report(f"重试上限，本批成功 {len(batch) - len(pending)}/{len(batch)} 帧",
+                       error_code=_active_vlm_error_code(pool_client, allow_local_vlm))
                 if _pool_wait_seconds(pool_client, allow_local_vlm) != 0:
-                    report("节点持续不可用，停止识图，保留已完成批次")
+                    report("节点持续不可用，停止识图，保留已完成批次",
+                           error_code=_active_vlm_error_code(pool_client, allow_local_vlm))
                     return False
             continue
 
@@ -4652,6 +4683,13 @@ def run_pipeline(
         _emit(progress_cb, 2, 60, "[2/4] 已关闭离线 OCR，极速跳过（耗时 0.0s）。")
 
     t3 = time.perf_counter()
+    stage3_error_code = ""
+    def _progress_cb_stage3(event: dict[str, Any]) -> None:
+        nonlocal stage3_error_code
+        if "vlm_error_code" in event:
+            stage3_error_code = _clean_vlm_error_code(event.get("vlm_error_code"))
+        if progress_cb is not None:
+            progress_cb(event)
     try:
         max_batches = int(max_vlm_batches)
     except (TypeError, ValueError):
@@ -4706,7 +4744,7 @@ def run_pipeline(
                 pool_client=pool_client if use_pool else None,
                 extract_text_and_subs=extract_text_and_subs,
                 cancel_event=cancel_event,
-                progress_cb=progress_cb,
+                progress_cb=_progress_cb_stage3,
                 max_vlm_batches=max_batches,
                 vlm_skip_event=vlm_skip_event,
                 allow_local_vlm=allow_local_vlm,
@@ -4731,7 +4769,8 @@ def run_pipeline(
     label = {"skipped": "跳过", "failed": "失败", "partial": "部分完成", "done": "完成"}[status]
     detail = f" · {reason}" if reason else ""
     _emit(progress_cb, 3, 84, f"[3/4] 识图{label} · {described}/{len(kfs)} 帧{detail}（{stage3_sec:.1f}s）",
-          vlm_cooling_down=False, can_skip_vlm=False, vlm_skipped=skipped_effective)
+          vlm_cooling_down=False, can_skip_vlm=False, vlm_skipped=skipped_effective,
+          vlm_error_code=stage3_error_code)
 
     _check_cancel(cancel_event)
     t4 = time.perf_counter()

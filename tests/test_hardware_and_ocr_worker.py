@@ -346,6 +346,59 @@ class BlockedPathSecurityTests(unittest.TestCase):
                 self.assertEqual(status, 403, "subtitle_path")
 
 
+    def test_blocked_path_entrypoints_use_natural_language_403_message(self):
+        expected = "这个位置是受保护文件夹，不能读写"
+        fake_root = Path(tempfile.gettempdir()) / FAKE_PROTECTED
+        def check(raw):
+            text = raw.decode("utf-8")
+            self.assertEqual(json.loads(text)["error"], expected)
+            self.assertNotIn("受保护目录红线", text)
+            self.assertNotIn("红线", text)
+        with patch.object(server, "BLOCKED_PATH_PARTS", set(server.BLOCKED_PATH_PARTS) | {FAKE_PROTECTED}), \
+             patch.object(server, "YTDLP_AVAILABLE", True), \
+             patch.object(server, "_enqueue_job", side_effect=AssertionError("blocked path must not enqueue")):
+            status, raw = self._post({"video_url": "https://www.bilibili.com/video/BV1JE411F741",
+                                      "cookies_file": str(fake_root / "cookies.txt")})
+            self.assertEqual(status, 403, "cookies_file")
+            check(raw)
+            status, raw = self._post({"video_path": str(fake_root / "clip.mp4")})
+            self.assertEqual(status, 403, "video_path")
+            check(raw)
+            with tempfile.TemporaryDirectory() as td:
+                valid_video = Path(td) / "allowed.mp4"
+                valid_video.write_bytes(b"0")
+                status, raw = self._post({"video_path": str(valid_video),
+                                          "subtitle_path": str(fake_root / "subs.srt")})
+                self.assertEqual(status, 403, "subtitle_path")
+                check(raw)
+
+    def test_main_logs_gentle_missing_blocked_paths_notice(self):
+        expected = "未设置本机自定义受保护文件夹，内置保护照常生效。需要时可创建 blocked_paths.local.json。"
+        class FakeServer:
+            request_queue_size = 128
+            allow_reuse_address = True
+            daemon_threads = True
+            def __init__(self, addr, handler):
+                self.server_address = ("127.0.0.1", 0)
+                self.closed = False
+            def serve_forever(self):
+                pass
+            def server_close(self):
+                self.closed = True
+        with tempfile.TemporaryDirectory() as td:
+            with patch.object(server, "BLOCKED_PATHS_FILE", Path(td) / "missing.json"), \
+                 patch.object(server, "RUNS_DIR", Path(td) / "runs"), \
+                 patch.object(server, "INGEST_DIR", Path(td) / "ingest"), \
+                 patch.object(server, "HaTldwHTTPServer", FakeServer), \
+                 patch.object(server, "default_ocr_device", return_value="cpu"), \
+                 patch.object(server, "_cleanup_stale_preserved", return_value=0), \
+                 patch.object(sys, "argv", ["server.py", "--host", "127.0.0.1", "--port", "0"]):
+                with self.assertLogs("video_intel_extract.server", level="INFO") as captured:
+                    server.main()
+        record = next(r for r in captured.records if r.getMessage() == expected)
+        self.assertEqual(record.levelname, "INFO")
+
+
 class VerifyHardeningTests(unittest.TestCase):
     def test_dom_counterexamples_are_detected_and_verifier_does_not_hit_itself(self):
         verify = _load_verify()

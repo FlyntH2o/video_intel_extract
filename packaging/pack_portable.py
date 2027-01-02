@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import sys
 import zipfile
@@ -11,17 +12,33 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 EXCLUDE_DIRS = {".git", ".venv", "__pycache__", "runs", "ingest_queue", "dist", "build", "node_modules",
                 ".secrets", ".pytest_cache", "data", "video_extract_out", "scratch", "playwright-report",
-                "test-results"}
-EXCLUDE_NAMES = {"api_pool.local.json", "cookies.txt", ".env", ".env.local", ".DS_Store", "Thumbs.db", "desktop.ini",
-                 ".anchor-required", ".portable", "auth.json", "token.json"}
+                "test-results", "temp", "asr_cache"}
+EXCLUDE_NAMES = {"api_pool.local.json", "cookies.txt", ".cookies_import_tmp.txt", ".env", ".env.local",
+                 ".DS_Store", "Thumbs.db", "desktop.ini", ".anchor-required", ".portable", "auth.json", "token.json"}
 EXCLUDE_EXTS = {".pyc", ".pyo", ".log", ".gguf", ".safetensors", ".bin", ".pt", ".pth", ".ckpt"}
 PRIVATE_RE = re.compile(
     r"(?:^|/)(?:api_pool\.local\.json|.*\.local\.json|.*\.local(?:\..*)?|"
-    r".*cookies?\.txt|.*_cookies\.txt|\.env(?:\..*)?|"
+    r".*cookies?[^/]*\.(?:txt|json|bak)|\.env(?:\..*)?|"
     r"credentials.*\.json|client_secret.*\.json|"
     r".*\.(?:tmp(?:\..*)?|part|pem|key))$",
     re.I,
 )
+ALLOW_TOP_FILES = {
+    ".editorconfig", ".gitignore", "README.md", "pyproject.toml", "requirements.txt",
+    "requirements-gpu.txt", "server.py", "mcp_server.py", "video_intel_extract.py",
+    "api_pool.py", "asr_router.py", "library_tools.py", "pack_portable.py",
+}
+ALLOW_SUBDIRS = (
+    ("packaging/", {".py"}),
+    ("docs/", {".md"}),
+    ("scripts/", {".py"}),
+    ("tests/", {".py"}),
+    ("src/hatldw/web/", {".html", ".css", ".js", ".png", ".svg", ".webmanifest"}),
+    ("src/hatldw/assets/", {".png", ".svg"}),
+    ("src/hatldw/", {".py"}),
+    ("models/ocr/", {".onnx"}),
+)
+ALLOW_EXACT_SUB_FILES = {"src/hatldw/api_pool.example.json"}
 MAX_ONNX_BYTES = 50 * 1024 * 1024
 
 MODELS_GUIDE_TXT = """哈基米省流 HaTLDW · 本地 models/ 离线模型包目录说明
@@ -50,21 +67,63 @@ def read_app_version() -> str:
     return m.group(1) if m else "dev"
 
 
+def _is_link(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    is_junction = getattr(path, "is_junction", None)
+    return bool(is_junction and is_junction())
+
+
+def _has_link_component(path: Path, root: Path) -> bool:
+    try:
+        rel = path.relative_to(root)
+    except ValueError:
+        return True
+    current = root
+    for part in rel.parts:
+        current = current / part
+        if _is_link(current):
+            return True
+    return False
+
+
+def _allowed(rel: str) -> bool:
+    parts = rel.split("/")
+    if len(parts) == 1:
+        return rel in ALLOW_TOP_FILES
+    if any(part.startswith(".") for part in parts):
+        return False
+    if any(part.lower() in EXCLUDE_DIRS or part.lower().endswith(".egg-info") for part in parts[:-1]):
+        return False
+    if rel in ALLOW_EXACT_SUB_FILES:
+        return True
+    suffix = Path(rel).suffix.lower()
+    return any(rel.startswith(prefix) and suffix in suffixes for prefix, suffixes in ALLOW_SUBDIRS)
+
+
 def collect_portable_files(root: Path = ROOT) -> list[Path]:
     files: list[Path] = []
-    for p in sorted(root.rglob("*")):
-        if not p.is_file():
-            continue
-        rel = p.relative_to(root)
-        if any(part in EXCLUDE_DIRS or part.endswith(".egg-info") for part in rel.parts):
-            continue
-        if p.name in EXCLUDE_NAMES or PRIVATE_RE.search(rel.as_posix()):
-            continue
-        if p.suffix.lower() in EXCLUDE_EXTS:
-            continue
-        if p.suffix.lower() == ".onnx" and p.stat().st_size > MAX_ONNX_BYTES:
-            continue
-        files.append(p)
+    root = Path(root)
+    for current, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+        cur = Path(current)
+        dirnames[:] = [name for name in sorted(dirnames)
+                       if not name.startswith(".") and name.lower() not in EXCLUDE_DIRS
+                       and not name.lower().endswith(".egg-info") and not _is_link(cur / name)]
+        for name in sorted(filenames):
+            p = cur / name
+            try:
+                rel = p.relative_to(root).as_posix()
+            except ValueError:
+                continue
+            if not _allowed(rel) or _has_link_component(p, root):
+                continue
+            if p.name in EXCLUDE_NAMES or PRIVATE_RE.search(rel):
+                continue
+            if p.suffix.lower() in EXCLUDE_EXTS:
+                continue
+            if p.suffix.lower() == ".onnx" and p.stat().st_size > MAX_ONNX_BYTES:
+                continue
+            files.append(p)
     return files
 
 

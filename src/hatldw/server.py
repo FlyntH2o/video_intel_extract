@@ -44,6 +44,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from hatldw.api_pool import (
     ApiPoolClient,
+    VLM_ERROR_CODES,
     load_pool_config,
     sanitize_pool_for_api,
     save_pool_config,
@@ -119,6 +120,10 @@ ALLOWED_SUB_PRIORITIES = {"hard_first", "soft_first"}
 ALLOWED_EXPORT_MODES = {"compact", "full"}
 GENERIC_BLOCKED_PATH_PARTS = {".secrets", "token.json", "auth.json", ".env", "credentials.json", "client_secret.json"}
 BLOCKED_PATHS_FILE = BASE_DIR / "blocked_paths.local.json"
+
+
+def _clean_vlm_error_code(value: Any) -> str:
+    return value if isinstance(value, str) and value in VLM_ERROR_CODES else ""
 
 
 def load_blocked_paths(path: Path) -> set[str]:
@@ -409,6 +414,8 @@ def _run_job(job_id: str, params: dict[str, Any]) -> None:
                 for key in ("vlm_cooling_down", "can_skip_vlm", "vlm_skipped", "slow_warning"):
                     if key in event:
                         job_ref[key] = bool(event[key])
+                if "vlm_error_code" in event:
+                    job_ref["vlm_error_code"] = _clean_vlm_error_code(event["vlm_error_code"])
                 if "eta_sec" in event:
                     job_ref["eta_sec"] = event["eta_sec"]
         pct = event["percent"]
@@ -550,6 +557,7 @@ def _run_job(job_id: str, params: dict[str, Any]) -> None:
             job["eta_sec"] = None
             if (res.get("vision") or {}).get("vlm_skipped"):
                 job["vlm_skipped"] = True
+                job["vlm_error_code"] = ""
             job["result"] = {
                 "version": res["version"],
                 "ocr_backend": res["ocr_backend"],
@@ -587,6 +595,7 @@ def _run_job(job_id: str, params: dict[str, Any]) -> None:
                 job["finished_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
                 job["error"] = ""
                 job["vlm_cooling_down"] = False
+                job["vlm_error_code"] = ""
                 job["can_skip_vlm"] = False
                 job["slow_warning"] = False
                 _append_log_locked(job, job.get("stage", 0), job.get("percent", 0), "任务已被用户中止。")
@@ -596,6 +605,8 @@ def _run_job(job_id: str, params: dict[str, Any]) -> None:
             if job:
                 cancelled = bool(cancel_event and cancel_event.is_set())
                 job["status"] = "cancelled" if cancelled else "error"
+                if cancelled:
+                    job["vlm_error_code"] = ""
                 job["finished_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
                 job["vlm_cooling_down"] = False
                 job["can_skip_vlm"] = False
@@ -701,6 +712,7 @@ def _enqueue_job_locked(params: dict[str, Any], has_stage0: bool, *, init_stage:
         "cancel_event": threading.Event(),
         "vlm_skip_event": threading.Event(),
         "vlm_cooling_down": False,
+        "vlm_error_code": "",
         "can_skip_vlm": False,
         "vlm_skipped": False,
         "slow_warning": False,
@@ -1312,6 +1324,7 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
                     clean_job.setdefault("slow_warning", False)
                     clean_job.setdefault("eta_sec", None)
                     clean_job.setdefault("has_stage0", False)
+                    clean_job["vlm_error_code"] = _clean_vlm_error_code(clean_job.get("vlm_error_code"))
                     current_status = str(job.get("status") or "")
                     clean_job["vlm_cooling_down"] = bool(clean_job.get("vlm_cooling_down")) and current_status == "running"
                     clean_job["can_skip_vlm"] = bool(current_status == "running" and job.get("stage") == 3 and not clean_job.get("vlm_skipped"))
@@ -1461,6 +1474,7 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
                 job["vlm_skipped"] = True
                 job["vlm_cooling_down"] = False
                 job["can_skip_vlm"] = False
+                job["vlm_error_code"] = ""
                 _append_log_locked(job, job.get("stage", 0), job.get("percent", 0),
                                    "已请求跳过后续视觉批次，保留已完成批次与全部 OCR、字幕、热评。")
             self._send_json({"ok": True, "job_id": job_id, "status": st, "vlm_skipped": True, "can_skip_vlm": False})
@@ -1496,6 +1510,7 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
                         job["status"] = "cancelled"
                         job["finished_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
                         job["slow_warning"] = False
+                        job["vlm_error_code"] = ""
                         _release_reuse_ref_locked(job)
                         _append_log_locked(job, job.get("stage", 0), job.get("percent", 0),
                                            "下载尚未开始，无法保留临时素材，任务已取消。")
@@ -1505,6 +1520,7 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
                         job["preserve_media"] = True
                         if isinstance(ev, threading.Event):
                             ev.set()
+                        job["vlm_error_code"] = ""
                         _append_log_locked(job, job.get("stage", 0), job.get("percent", 0),
                                            "已收到停止并改参请求，正在安全中止并保留已下载素材...")
                         response_status = "cancelling"
@@ -1514,6 +1530,7 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
                             ev.set()
                         job["status"] = "cancelled"
                         job["finished_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                        job["vlm_error_code"] = ""
                         _release_reuse_ref_locked(job)
                         _append_log_locked(job, job.get("stage", 0), job.get("percent", 0), "任务已取消。")
                         response_status = "cancelled"
@@ -1521,6 +1538,7 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
                     else:
                         if isinstance(ev, threading.Event):
                             ev.set()
+                        job["vlm_error_code"] = ""
                         _append_log_locked(job, job.get("stage", 0), job.get("percent", 0),
                                            "已收到停止请求，正在安全中止并清理临时文件...")
                         response_status = "cancelling"
@@ -2066,7 +2084,7 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
                 c_file = params.get("cookies_file") or ""
                 if c_file:
                     if _is_blocked_path(c_file):
-                        self._send_json({"ok": False, "error": "cookies.txt 路径命中受保护目录红线"}, status=403)
+                        self._send_json({"ok": False, "error": "这个位置是受保护文件夹，不能读写"}, status=403)
                         return
                     if not Path(c_file).expanduser().is_file():
                         self._send_json({"ok": False, "error": "指定的本地 cookies.txt 文件不存在"}, status=400)
@@ -2096,7 +2114,7 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
                 video_path = Path(info["path"])
             elif video_raw_path:
                 if _is_blocked_path(video_raw_path):
-                    self._send_json({"ok": False, "error": "目标路径命中受保护目录红线"}, status=403)
+                    self._send_json({"ok": False, "error": "这个位置是受保护文件夹，不能读写"}, status=403)
                     return
                 cand = Path(video_raw_path).expanduser()
                 if not cand.is_file() or cand.suffix.lower() not in ALLOWED_VIDEO_EXTS:
@@ -2119,7 +2137,7 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
                 sub_path = Path(s_info["path"])
             elif sub_raw_path:
                 if _is_blocked_path(sub_raw_path):
-                    self._send_json({"ok": False, "error": "字幕路径命中受保护目录红线"}, status=403)
+                    self._send_json({"ok": False, "error": "这个位置是受保护文件夹，不能读写"}, status=403)
                     return
                 cand_s = Path(sub_raw_path).expanduser()
                 if not cand_s.is_file() or cand_s.suffix.lower() not in ALLOWED_SUB_EXTS:
@@ -2247,6 +2265,8 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
 
 def main() -> None:
     logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(message)s")
+    if not BLOCKED_PATHS_FILE.exists():
+        log.info("未设置本机自定义受保护文件夹，内置保护照常生效。需要时可创建 blocked_paths.local.json。")
     parser = argparse.ArgumentParser(description="视频内容多模态提取工具本地 Web 服务")
     parser.add_argument("--host", default="127.0.0.1", help="仅允许本机回环地址 127.0.0.1")
     parser.add_argument("--port", type=int, default=51620, help="监听端口，默认 51620（0 为自动分配）")
