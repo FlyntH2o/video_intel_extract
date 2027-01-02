@@ -207,7 +207,7 @@ class BrowserReview(unittest.TestCase):
         elif re.fullmatch(r"modules/[a-z0-9-]+\.js", path):
             route.fulfill(path=WEB / path, content_type="text/javascript; charset=utf-8")
         elif path == "api/health":
-            route.fulfill(json={"ok": True, "version": "0.1.3-alpha.5", "ytdlp_available": True, "ocr_backend": "rapidocr", "ocr_device": "DirectML GPU"})
+            route.fulfill(json={"ok": True, "version": "0.1.3-alpha.6", "ytdlp_available": True, "ocr_backend": "rapidocr", "ocr_device": "DirectML GPU"})
         elif path == "api/pool":
             route.fulfill(json={"ok": True, "nodes": [], "available_count": 1, "vision_available_count": 1})
         elif path == "api/extract":
@@ -308,7 +308,7 @@ class BrowserReview(unittest.TestCase):
         from threading import Thread
         import mimetypes
         old, down, count = True, False, 1
-        version = '0.1.3-alpha.5'
+        version = '0.1.3-alpha.6'
         old_worker = b"""self.oninstall=e=>e.waitUntil(caches.open('vie-shell-alpha10-v1')
           .then(c=>c.put('/',new Response('stale alpha.10'))));
           self.onactivate=e=>e.waitUntil(self.clients.claim());"""
@@ -381,7 +381,7 @@ class BrowserReview(unittest.TestCase):
                 for page in pages:
                     self.assertEqual(page.evaluate('window.checks')[2]['percent'],42)
                 self.assertFalse([k for k in a.evaluate('caches.keys()') if k.startswith('vie-shell-')])
-                self.assertIn("vie-shell-0.1.3-alpha5-v1", a.request.get(base + "sw.js").text())
+                self.assertIn("vie-shell-0.1.3-alpha6-v1", a.request.get(base + "sw.js").text())
                 a.fill('#videoUrlInput','保留输入')
                 b.reload()
                 b.click('#openLibrary')
@@ -1964,9 +1964,9 @@ class BrowserReview(unittest.TestCase):
 
     def test_alpha6_glow_wells_mist_ink_icons_copy(self):
         p = self.start(1440, 900)
-        self.assertEqual(p.inner_text("#versionBadge"), "0.1.3-alpha.5")
-        self.assertIn("0.1.3-alpha.5", p.title())
-        self.assertIn("vie-shell-0.1.3-alpha5-v1", (WEB / "sw.js").read_text(encoding="utf-8"))
+        self.assertEqual(p.inner_text("#versionBadge"), "0.1.3-alpha.6")
+        self.assertIn("0.1.3-alpha.6", p.title())
+        self.assertIn("vie-shell-0.1.3-alpha6-v1", (WEB / "sw.js").read_text(encoding="utf-8"))
 
         # 1) 14 枚步进器（28 个加减按钮）全部为 24x24 居中路径
         steppers = p.evaluate("""() => [...document.querySelectorAll('.vie-stepper')].map(w => ({
@@ -3006,9 +3006,9 @@ class BrowserReview(unittest.TestCase):
 
     def test_alpha9_surgical_frontend_finish(self):
         p = self.start(1440, 900)
-        self.assertEqual(p.inner_text("#versionBadge"), "0.1.3-alpha.5")
-        self.assertIn("0.1.3-alpha.5", p.title())
-        self.assertIn("vie-shell-0.1.3-alpha5-v1", (WEB / "sw.js").read_text(encoding="utf-8"))
+        self.assertEqual(p.inner_text("#versionBadge"), "0.1.3-alpha.6")
+        self.assertIn("0.1.3-alpha.6", p.title())
+        self.assertIn("vie-shell-0.1.3-alpha6-v1", (WEB / "sw.js").read_text(encoding="utf-8"))
 
         def bare_checkboxes():
             return p.evaluate("""() => [...document.querySelectorAll('input[type=checkbox]')]
@@ -3461,6 +3461,146 @@ class BrowserReview(unittest.TestCase):
         p.mouse.up()
         self.assertEqual(rail.get_attribute("aria-valuenow"),"500")
         self.capture(p,"dense")
+        self.assertFalse(self.errors, self.errors)
+
+
+    def test_alpha6_quality_lock_unlocked_hides_icons(self):
+        p = self.start(1280, 800)
+        p.locator("#openSettingsBtn").click()
+
+        def lock_state():
+            return p.evaluate("""() => [...document.querySelectorAll('.vie-qual-btn[data-needs-auth="true"]')].map(b => {
+              const ico = b.querySelector('.vie-lock-ico');
+              return {q: b.dataset.quality, locked: b.classList.contains('is-locked'),
+                display: getComputedStyle(ico).display, visible: !!ico.getClientRects().length};
+            })""")
+
+        guest = lock_state()
+        self.assertEqual([row["q"] for row in guest], ["1080p", "best"])
+        for row in guest:
+            self.assertTrue(row["locked"], row)
+            self.assertEqual(row["display"], "block", row)
+            self.assertTrue(row["visible"], row)
+
+        def accept(route):
+            route.fulfill(json={"ok": True, "filename": "sample-cookies.txt",
+                                "has_sessdata": True, "sessdata_valid": True})
+
+        p.route("**/api/cookies/import", accept)
+        p.locator("#cookiesFileInput").evaluate("""n => {
+          const cb = new DataTransfer();
+          cb.setData('text/plain', JSON.stringify([{domain: '.bilibili.com', name: 'demo', value: 'demo'}]));
+          n.dispatchEvent(new ClipboardEvent('paste', {clipboardData: cb, cancelable: true}));
+        }""")
+        p.wait_for_function("document.querySelector('.vie-qual-btn[data-quality=\"1080p\"]').classList.contains('is-locked') === false")
+        unlocked = lock_state()
+        for row in unlocked:
+            self.assertFalse(row["locked"], row)
+            self.assertEqual(row["display"], "none", row)
+            self.assertFalse(row["visible"], row)
+        self.assertIn("全部画质可用", p.inner_text("#qualityLockHint"))
+        self.assertFalse(self.errors, self.errors)
+
+    def test_alpha6_log_order_mixed_sources(self):
+        p = self.start(1280, 800)
+        result = p.evaluate("""async () => {
+          const m = await import('/modules/state.js');
+          m.resetLogs();
+          m.appendLocalLog('local-one');
+          m.appendLocalLog('local-two');
+          const locals = m.localLogs.map(r => ({seq: r.seq, local_seq: r.local_seq, ts_ms: r.ts_ms, ts: r.ts}));
+          const base = 2000;
+          const rows = [
+            {ts: '00:00:01', ts_ms: base, seq: 2, message: 'srv2'},
+            {ts: '00:00:01', ts_ms: base, seq: null, local_seq: 2, message: 'local2'},
+            {ts: '00:00:01', ts_ms: base, seq: 1, message: 'srv1'},
+            {ts: '00:00:01', ts_ms: base, seq: null, local_seq: 1, message: 'local1'},
+            {ts: '23:59:59', ts_ms: base - 1000, seq: 3, message: 'srv0'},
+          ];
+          const ordered = rows.sort(m.compareLogRows).map(r => r.message);
+          return {locals, ordered};
+        }""")
+        self.assertEqual(result["ordered"], ["srv0", "srv1", "srv2", "local1", "local2"])
+        self.assertEqual([row["seq"] for row in result["locals"]], [None, None])
+        self.assertEqual([row["local_seq"] for row in result["locals"]], [1, 2])
+        self.assertTrue(all(isinstance(row["ts_ms"], int) and len(row["ts"]) == 8 for row in result["locals"]))
+        self.assertFalse(self.errors, self.errors)
+
+    def test_alpha6_preserve_stop_reconfig_reuse_flow(self):
+        p = self.start(1280, 800)
+        old_id, new_id = "b" * 12, "c" * 12
+        state = {"old": "running", "new_polls": 0}
+        extract_calls, cancel_calls = [], []
+
+        def extract(route):
+            extract_calls.append(route.request.post_data_json)
+            route.fulfill(json={"ok": True, "job_id": old_id if len(extract_calls) == 1 else new_id})
+
+        def cancel(route):
+            cancel_calls.append(route.request.post_data_json)
+            state["old"] = "kept"
+            route.fulfill(json={"ok": True, "job_id": old_id, "status": "cancelling", "preserve_requested": True})
+
+        def old_job(route):
+            if state["old"] == "running":
+                route.fulfill(json={"ok": True, "status": "running", "stage": 1, "percent": 35,
+                                    "has_stage0": True, "slow_warning": True, "eta_sec": 900,
+                                    "ocr_device": "CPU 4×3",
+                                    "logs": [{"ts": "23:59:59", "ts_ms": 1000, "seq": 1, "stage": 1,
+                                              "message": "OLD-LOG-MARKER 扫描主画面"}]})
+            else:
+                route.fulfill(json={"ok": True, "status": "cancelled", "stage": 1, "percent": 35,
+                                    "has_stage0": True, "preserved": True, "can_reconfig": True,
+                                    "logs": [{"ts": "23:59:59", "ts_ms": 1000, "seq": 1, "stage": 1,
+                                              "message": "OLD-LOG-MARKER 扫描主画面"},
+                                             {"ts": "00:00:01", "ts_ms": 2000, "seq": 2, "stage": 1,
+                                              "message": "已保留本次下载视频与热评，修改参数后点击开始提取将直接跳过下载从抽帧重跑。"}]})
+
+        def new_job(route):
+            state["new_polls"] += 1
+            if state["new_polls"] == 1:
+                route.fulfill(json={"ok": True, "status": "running", "stage": 1, "percent": 40,
+                                    "has_stage0": True, "slow_warning": False,
+                                    "logs": [{"ts": "00:00:02", "ts_ms": 3000, "seq": 1, "stage": 1,
+                                              "message": "已复用保留素材与热评，跳过下载，直接按新参数从抽帧阶段重跑。"}]})
+            else:
+                route.fulfill(json={"ok": True, "status": "done", "stage": 4, "percent": 100,
+                                    "has_stage0": True, "result": self.data,
+                                    "logs": [{"ts": "00:00:02", "ts_ms": 3000, "seq": 1, "stage": 1,
+                                              "message": "已复用保留素材与热评，跳过下载，直接按新参数从抽帧阶段重跑。"}]})
+
+        p.route(re.compile(r".*/api/extract$"), extract)
+        p.route(re.compile(r".*/api/jobs/" + old_id + r"/cancel$"), cancel)
+        p.route(re.compile(r".*/api/jobs/" + old_id + r"$"), old_job)
+        p.route(re.compile(r".*/api/jobs/" + new_id + r"$"), new_job)
+        p.locator(".vie-progress-hit").click()
+        p.wait_for_selector("#logBox", state="visible")
+        p.locator("#runBtn").click()
+        p.wait_for_function("document.querySelector('#progressPct').textContent === '35%'")
+        p.wait_for_function("document.getElementById('logBox').textContent.includes('OLD-LOG-MARKER')")
+        self.assertFalse(p.locator("#reconfigBtn").is_hidden())
+        self.assertFalse(p.locator("#slowWarnBanner").is_hidden())
+        self.assertIn("预计耗时偏长", p.inner_text("#slowWarnBanner"))
+        self.assertIn("停止并改参", p.inner_text("#slowWarnBanner"))
+        p.locator("#reconfigBtn").click()
+        p.wait_for_function("document.getElementById('preserveBanner').hidden === false")
+        self.assertEqual(cancel_calls[-1], {"preserve_media": True})
+        self.assertIn("已保留本次下载视频与热评", p.inner_text("#preserveBannerText"))
+        self.assertFalse(p.locator("#discardMediaBtn").is_hidden())
+        self.assertTrue(p.locator("#reconfigBtn").is_hidden())
+        self.assertTrue(p.locator("#stopBtn").is_hidden())
+        p.locator("#openSettingsBtn").click()
+        p.locator("[data-preset=fast]").click()
+        p.keyboard.press("Escape")
+        p.locator("#runBtn").click()
+        p.wait_for_function("document.querySelector('#progressPct').textContent === '100%'")
+        p.wait_for_function("document.getElementById('runBtnLabel').textContent === '开始提取'")
+        self.assertEqual(len(extract_calls), 2)
+        self.assertEqual(extract_calls[1]["reuse_job_id"], old_id)
+        self.assertEqual(extract_calls[1]["preset"], "fast")
+        self.assertTrue(p.locator("#preserveBanner").is_hidden())
+        self.assertNotIn("OLD-LOG-MARKER", p.inner_text("#logBox"))
+        self.assertIn("已复用保留素材", p.inner_text("#logBox"))
         self.assertFalse(self.errors, self.errors)
 
 

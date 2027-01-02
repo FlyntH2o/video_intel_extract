@@ -88,10 +88,10 @@ class Preview(unittest.TestCase):
                 self.assertIn("manifest+json", headers["Content-Type"])
                 self.assertEqual(json.loads(data)["share_target"]["method"],"GET")
             if path == "/sw.js":
-                self.assertIn(b"vie-shell-0.1.3-alpha5-v1", data)
+                self.assertIn(b"vie-shell-0.1.3-alpha6-v1", data)
             if path.endswith("health"):
                 self.assertIn("ocr_device", json.loads(data))
-                self.assertEqual(json.loads(data)["version"], "0.1.3-alpha.5")
+                self.assertEqual(json.loads(data)["version"], "0.1.3-alpha.6")
         self.assertEqual(self.request("/server.py")[0], 404)
 
     def test_frontend_layers_modules_and_traversal(self):
@@ -123,7 +123,7 @@ class Preview(unittest.TestCase):
         for path in ("/styles/base.css", "/modules/state.js"):
             self.assertEqual(self.request(path, remote=True, headers=jar)[0], 200, path)
         sw = self.request("/sw.js")[2]
-        self.assertIn(b"vie-shell-0.1.3-alpha5-v1", sw)
+        self.assertIn(b"vie-shell-0.1.3-alpha6-v1", sw)
         self.assertIn(b"styles\\/[a-z0-9-]+\\.css", sw)
         self.assertIn(b"modules\\/[a-z0-9-]+\\.js", sw)
 
@@ -885,6 +885,258 @@ class Preview(unittest.TestCase):
         self.assertNotIn("Authorization", google.unredirected_hdrs)
         self.assertEqual(google.headers.get("X-trace"), "1")
         self.assertEqual(bearer.unredirected_hdrs.get("Authorization"), "Bearer " + key)
+
+
+    def _alpha6_min_job(self, job_id, **extra):
+        job = {
+            "job_id": job_id, "logs": [], "log_seq": 0, "status": "running", "stage": 0,
+            "percent": 1, "cancel_event": threading.Event(), "vlm_skip_event": threading.Event(),
+            "preserve_media": True, "reuse_job_id": "", "preserved": False, "can_reconfig": False,
+            "has_stage0": True, "remote": False,
+        }
+        job.update(extra)
+        return job
+
+    def test_alpha6_preserve_reuse_discard_flow(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(server, "RUNS_DIR", Path(d)), \
+                patch.dict(server._JOBS, {}, clear=True), patch.object(server, "_REUSE_REFS", {}):
+            old_id = "b" * 12
+            job = self._alpha6_min_job(old_id)
+            server._JOBS[old_id] = job
+
+            def fake_download(url, out_dir, **kw):
+                dl = Path(out_dir) / "_dl_tmp"
+                dl.mkdir(parents=True, exist_ok=True)
+                vp = dl / "source.mp4"
+                vp.write_bytes(b"fake-video")
+                sp = dl / "source.zh.srt"
+                sp.write_text("1\n00:00:00,000 --> 00:00:01,000\nhi\n", encoding="utf-8")
+                return {"dl_dir": dl, "video_path": vp, "sub_path": sp, "aid": 1, "stage0_sec": 0.2,
+                        "source_meta": {"title": "demo", "uploader": "up", "url": "https://example.invalid/v"}}
+
+            def fake_comments(**kw):
+                return ([video.CommentItem("1", "author", 3, "comment", 0)], 0.1, "ok")
+
+            def fake_pipeline(**kw):
+                kw["cancel_event"].set()
+                raise video.JobCancelledError()
+
+            with patch.object(server, "download_video_with_ytdlp", side_effect=fake_download), \
+                    patch.object(server, "fetch_bilibili_hot_comments", side_effect=fake_comments), \
+                    patch.object(server, "run_pipeline", side_effect=fake_pipeline):
+                server._run_job(old_id, dict(video_url="https://www.bilibili.com/video/BV1JE411F741", quality="720p", browser_cookies="none",
+                                             fps=1.0, diff=0.12, blur=35.0, batch_size=4, ocr_device="cpu",
+                                             use_cls=False, vlm_url="", vlm_key="lm-studio", vlm_model="qwen",
+                                             auto_cleanup_video=True))
+            manifest_path = Path(d) / old_id / "preserved_manifest.json"
+            self.assertTrue(manifest_path.is_file())
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(manifest["video_file"], "source.mp4")
+            self.assertEqual(manifest["subtitle_file"], "source.zh.srt")
+            self.assertEqual(manifest["comments"][0]["content"], "comment")
+            self.assertEqual(manifest["source_meta"]["title"], "demo")
+            self.assertIsInstance(manifest["created_at_ms"], int)
+            self.assertTrue((Path(d) / old_id / "_dl_tmp" / "source.mp4").is_file())
+            self.assertTrue(job["preserved"])
+            self.assertTrue(job["can_reconfig"])
+            self.assertEqual([row["seq"] for row in job["logs"]], list(range(1, len(job["logs"]) + 1)))
+            self.assertTrue(all(isinstance(row["ts_ms"], int) for row in job["logs"]))
+
+            seen = []
+            done = threading.Event()
+
+            def stub_run(new_id, params):
+                seen.append((new_id, params))
+                with server._JOBS_LOCK:
+                    j = server._JOBS[new_id]
+                    j["status"] = "done"
+                    j["stage"] = 4
+                    j["percent"] = 100
+                    server._release_reuse_ref_locked(j)
+                done.set()
+
+            with patch.object(server, "_run_job", side_effect=stub_run):
+                code, _, data = self.request("/api/extract", {"reuse_job_id": old_id, "vlm_source": "off"})
+                self.assertEqual(code, 200, data)
+                payload = json.loads(data)
+                self.assertTrue(payload["reused"])
+                new_id = payload["job_id"]
+                self.assertRegex(new_id, r"^[a-f0-9]{12}$")
+                self.assertNotEqual(new_id, old_id)
+                self.assertTrue(done.wait(5))
+                new_job = server._JOBS[new_id]
+                self.assertEqual(new_job["logs"][0]["seq"], 1)
+                self.assertEqual(new_job["reuse_job_id"], old_id)
+                self.assertTrue(new_job["has_stage0"])
+                self.assertEqual(new_job["logs"][0]["stage"], 1)
+                self.assertEqual(seen[0][1]["reuse_job_id"], old_id)
+                self.assertEqual(server._REUSE_REFS, {})
+                for bad in ("../../evil", "ABCDEF123456", "abc", "a" * 12, 123):
+                    code, _, _ = self.request("/api/extract", {"reuse_job_id": bad})
+                    self.assertEqual(code, 400, bad)
+                code, _, _ = self.request("/api/extract", {"reuse_job_id": old_id}, remote=True, auth=True)
+                self.assertEqual(code, 403)
+                code, _, data = self.request("/api/jobs/" + new_id)
+                snapshot = json.loads(data)
+                self.assertEqual(code, 200)
+                self.assertIn("preserved", snapshot)
+                self.assertIn("can_reconfig", snapshot)
+                self.assertNotIn("_reuse_ref_held", snapshot)
+            code, _, data = self.request("/api/jobs/" + old_id + "/discard-media", {})
+            self.assertEqual(code, 200, data)
+            self.assertTrue(json.loads(data)["discarded"])
+            self.assertFalse(manifest_path.exists())
+            self.assertFalse((Path(d) / old_id / "_dl_tmp").exists())
+            self.assertFalse(job["preserved"])
+            code, _, data = self.request("/api/jobs/" + old_id + "/discard-media", {})
+            self.assertEqual(code, 200)
+            self.assertFalse(json.loads(data)["discarded"])
+            job["remote"] = True
+            code, _, _ = self.request("/api/jobs/" + old_id + "/discard-media", {}, remote=True, auth=True)
+            self.assertEqual(code, 403)
+            job["remote"] = False
+
+    def test_alpha6_stale_preserved_cleanup_protects_active_refs(self):
+        import time as _time
+        now_ms = int(_time.time() * 1000)
+        old_ms = now_ms - 25 * 3600 * 1000
+        with tempfile.TemporaryDirectory() as d, patch.object(server, "RUNS_DIR", Path(d)), \
+                patch.object(server, "_JOBS", {}), patch.object(server, "_REUSE_REFS", {}):
+
+            def make(jid, created_ms, media_job_id=""):
+                jd = Path(d) / jid
+                (jd / "_dl_tmp").mkdir(parents=True, exist_ok=True)
+                (jd / "_dl_tmp" / "source.mp4").write_bytes(b"video")
+                manifest = {"video_file": "source.mp4", "subtitle_file": "", "comments": [], "source_meta": {},
+                            "created_at_ms": created_ms}
+                if media_job_id:
+                    manifest["media_job_id"] = media_job_id
+                (jd / "preserved_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+            stale_free, stale_ref, stale_chain, stale_root = "1" * 12, "2" * 12, "3" * 12, "4" * 12
+            fresh, stale_queued = "5" * 12, "6" * 12
+            make(stale_free, old_ms)
+            make(stale_ref, old_ms)
+            make(stale_root, old_ms)
+            make(stale_chain, old_ms, media_job_id=stale_root)
+            make(fresh, now_ms)
+            make(stale_queued, old_ms)
+            server._REUSE_REFS[stale_ref] = 1
+            server._JOBS["a" * 12] = {"status": "running", "reuse_job_id": stale_chain, "_reuse_ref_held": True}
+            server._JOBS["b" * 12] = {"status": "queued", "reuse_job_id": stale_queued}
+            removed = server._cleanup_stale_preserved()
+            self.assertEqual(removed, 1)
+            self.assertFalse((Path(d) / stale_free / "preserved_manifest.json").exists())
+            self.assertFalse((Path(d) / stale_free / "_dl_tmp").exists())
+            for jid in (stale_ref, stale_chain, stale_root, fresh, stale_queued):
+                self.assertTrue((Path(d) / jid / "preserved_manifest.json").is_file(), jid)
+                self.assertTrue((Path(d) / jid / "_dl_tmp" / "source.mp4").is_file(), jid)
+            code, _, _ = self.request("/api/jobs/" + stale_chain + "/discard-media", {})
+            self.assertEqual(code, 409)
+            server._REUSE_REFS.clear()
+            server._JOBS.clear()
+            code, _, data = self.request("/api/jobs/" + stale_chain + "/discard-media", {})
+            self.assertEqual(code, 200, data)
+            self.assertTrue(json.loads(data)["discarded"])
+            self.assertFalse((Path(d) / stale_chain / "preserved_manifest.json").exists())
+            self.assertTrue((Path(d) / stale_root / "_dl_tmp" / "source.mp4").is_file())
+
+    def test_alpha6_gpu_fallback_reports_sanitized_reason(self):
+        item = video.KeyframeItem(1, 0, "0", "0", 1, 1)
+        events = []
+        calls = {"gpu": 0, "cpu": 0}
+        bad = RuntimeError("device lost at " + str(Path(tempfile.gettempdir()) / "private-model.onnx")
+                           + " token=" + self.access)
+
+        def gpu_engine(*args, **kwargs):
+            def engine(img, use_cls):
+                calls["gpu"] += 1
+                raise bad
+            return engine
+
+        def cpu_engine(*args, **kwargs):
+            def engine(img, use_cls):
+                calls["cpu"] += 1
+                return [([[0, 0], [4, 0], [4, 4], [0, 4]], "ok", 1.0)]
+            return engine
+
+        with patch.object(video, "_gpu_provider", return_value=("DirectML", {"device_id": "0"})), \
+                patch.object(video, "_gpu_engine", side_effect=gpu_engine), \
+                patch.object(video, "_create_rapidocr_engine", side_effect=cpu_engine), \
+                patch.object(video, "load_image_for_ocr", return_value=video.np.zeros((8, 8, 3), dtype="uint8")):
+            out = video.run_local_ocr([item], ocr_device="gpu", corner_pixel_mask=False, progress_cb=events.append)
+        messages = " || ".join(str(e.get("message", "")) for e in events)
+        self.assertIn("DirectML GPU 推理异常（RuntimeError", messages)
+        self.assertIn("已从第 1 帧平滑回退至 CPU", messages)
+        self.assertNotIn(str(Path(tempfile.gettempdir())), messages)
+        self.assertNotIn("private-model.onnx", messages)
+        self.assertNotIn(self.access, messages)
+        self.assertEqual(calls, {"gpu": 1, "cpu": 1})
+        self.assertEqual(out[0].ocr_text, "ok")
+
+    def test_alpha6_log_epoch_ms_seq_across_midnight(self):
+        import time as _time
+        t1 = _time.mktime((2027, 1, 1, 23, 59, 59, 0, 0, -1))
+        t2 = _time.mktime((2027, 1, 2, 0, 0, 1, 0, 0, -1))
+        job = {"logs": [], "log_seq": 0, "stage": 0, "percent": 0}
+        with patch.object(server.time, "time", side_effect=[float(t1), float(t2)]):
+            server._append_log_locked(job, 1, 10, "first")
+            server._append_log_locked(job, 1, 20, "second")
+        first, second = job["logs"]
+        self.assertEqual(first["ts"], "23:59:59")
+        self.assertEqual(second["ts"], "00:00:01")
+        self.assertEqual((first["seq"], second["seq"]), (1, 2))
+        self.assertGreater(second["ts_ms"], first["ts_ms"])
+        self.assertEqual(first["ts_ms"], int(t1 * 1000))
+        self.assertEqual(second["ts_ms"], int(t2 * 1000))
+
+
+    def test_alpha6_reuse_job_skips_download_and_preserves_chain(self):
+        import time as _time
+        with tempfile.TemporaryDirectory() as d, patch.object(server, "RUNS_DIR", Path(d)), \
+                patch.object(server, "_JOBS", {}), patch.object(server, "_REUSE_REFS", {}):
+            src_id, new_id = "7" * 12, "8" * 12
+            src_dir = Path(d) / src_id
+            dl = src_dir / "_dl_tmp"
+            dl.mkdir(parents=True)
+            (dl / "source.mp4").write_bytes(b"video")
+            (dl / "sub.srt").write_text("1\n00:00:00,000 --> 00:00:01,000\nhi\n", encoding="utf-8")
+            manifest = {"video_file": "source.mp4", "subtitle_file": "sub.srt",
+                        "comments": [{"rpid": "9", "author": "a", "likes": 1, "content": "c"}],
+                        "source_meta": {"title": "t"}, "created_at_ms": int(_time.time() * 1000) - 1000}
+            (src_dir / "preserved_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+            job = self._alpha6_min_job(new_id, status="running", stage=1, percent=20, preserve_media=True,
+                                       reuse_job_id=src_id, has_stage0=True)
+            server._JOBS[new_id] = job
+            seen = {}
+
+            def fake_pipeline(**kw):
+                seen.update(kw)
+                kw["cancel_event"].set()
+                raise video.JobCancelledError()
+
+            with patch.object(server, "download_video_with_ytdlp",
+                              side_effect=AssertionError("reuse must skip download")), \
+                    patch.object(server, "fetch_bilibili_hot_comments",
+                                 side_effect=AssertionError("reuse must skip comments fetch")), \
+                    patch.object(server, "run_pipeline", side_effect=fake_pipeline):
+                server._run_job(new_id, dict(reuse_job_id=src_id, fps=1.0, diff=0.12, blur=35.0, batch_size=4,
+                                             ocr_device="cpu", use_cls=False, vlm_url="", vlm_key="k",
+                                             vlm_model="m", auto_cleanup_video=True))
+            self.assertEqual(Path(seen["video_path"]), dl / "source.mp4")
+            self.assertEqual(Path(seen["sub_path"]), dl / "sub.srt")
+            self.assertEqual(seen["comments"][0].content, "c")
+            self.assertEqual(seen["source_meta"]["title"], "t")
+            self.assertEqual(seen["stage0_sec"], 0.0)
+            new_manifest = json.loads((Path(d) / new_id / "preserved_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(new_manifest["media_job_id"], src_id)
+            self.assertEqual(new_manifest["video_file"], "source.mp4")
+            src_manifest = json.loads((src_dir / "preserved_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(src_manifest["created_at_ms"], new_manifest["created_at_ms"])
+            self.assertGreater(new_manifest["created_at_ms"], manifest["created_at_ms"])
+            self.assertTrue(job["preserved"])
+            self.assertTrue(job["can_reconfig"])
+            self.assertTrue((dl / "source.mp4").is_file())
 
 
 if __name__=="__main__":

@@ -234,6 +234,24 @@ export async function uploadFile(file, kind) {
   return data.upload_id;
 }
 
+export function refreshPreserveUI() {
+  const show = Boolean(state.preservedJobId) && !state.activeReuseJobId;
+  const banner = $('preserveBanner');
+  if (!banner) return;
+  banner.hidden = !show;
+  if (!show) return;
+  $('preserveBannerText').textContent = '已保留本次下载视频与热评，修改参数后点击开始提取将直接跳过下载从抽帧重跑';
+  $('discardMediaBtn').hidden = false;
+  $('discardMediaBtn').disabled = false;
+}
+
+export function clearPreservedState() {
+  state.preservedJobId = '';
+  state.preservedUrl = '';
+  const banner = $('preserveBanner');
+  if (banner) banner.hidden = true;
+}
+
 export function pollJob(jobId) {
   clearTimeout(state.pollTimer);
   let failures = 0;
@@ -245,8 +263,11 @@ export function pollJob(jobId) {
     $('runBtnLabel').textContent = '开始提取';
     $('stopBtn').hidden = true;
     $('stopBtn').disabled = false;
+    $('reconfigBtn').hidden = true;
+    $('reconfigBtn').disabled = false;
     $('skipVlmBtn').hidden = true;
     $('skipVlmBtn').disabled = false;
+    $('slowWarnBanner').hidden = true;
   }
 
   // 每次只保留一个进度请求，断线重查原任务，不重复提交。
@@ -268,8 +289,22 @@ export function pollJob(jobId) {
       appendLogs(data.logs);
       if (data.ocr_device) $('healthText').textContent = data.ocr_device;
       $('skipVlmBtn').hidden = !(data.can_skip_vlm && data.status === 'running');
+      const canReconfig = data.status === 'running' && data.has_stage0 && Number(data.stage || 0) >= 1;
+      $('reconfigBtn').hidden = !canReconfig;
+      $('reconfigBtn').disabled = false;
+      const slow = Boolean(data.slow_warning) && data.status === 'running';
+      $('slowWarnBanner').hidden = !slow;
+      if (slow) {
+        const etaMin = Number(data.eta_sec) > 0 ? Math.ceil(Number(data.eta_sec) / 60) : 0;
+        const etaTxt = etaMin ? '（预计还需约 ' + etaMin + ' 分钟）' : '';
+        $('slowWarnBanner').textContent = '扫描速度较慢，预计耗时偏长' + etaTxt + '；'
+          + (canReconfig ? '可点击「停止并改参」保留已下视频，切换更轻参数后跳过下载重跑。'
+            : '可切换更轻参数后重跑。');
+      }
       if (data.vlm_cooling_down) showStatus('视觉模型冷却中，可跳过识图');
       if (data.status === 'done') {
+        if (state.activeReuseJobId && state.preservedJobId === state.activeReuseJobId) clearPreservedState();
+        state.activeReuseJobId = '';
         finish('', data.result?.timings?.total_sec);
         renderResults(data.result);
         complete(jobId);
@@ -280,11 +315,25 @@ export function pollJob(jobId) {
           : (vision?.status === 'failed' ? '识图失败' : '识图跳过') + (vision?.reason ? ' · ' + vision.reason : '');
         showStatus('已完成 · ' + note);
         if (vision && vision.status !== 'skipped') loadPoolConfig(true);
+        refreshPreserveUI();
       } else if (data.status === 'cancelled' || data.status === 'error') {
         const stopped = data.status === 'cancelled';
-        finish(stopped ? '已中止' : '失败');
-        appendLocalLog(stopped ? '已中止' : data.error || '提取失败');
-        setError(stopped ? '任务已中止。' : data.error || '提取失败');
+        const kept = stopped && Boolean(data.preserved) && Boolean(data.can_reconfig);
+        if (kept) {
+          state.preservedJobId = jobId;
+          state.preservedUrl = state.lastSubmittedUrl || state.preservedUrl || $('videoUrlInput').value.trim();
+        }
+        state.activeReuseJobId = '';
+        finish(kept ? '已保留素材' : (stopped ? '已中止' : '失败'));
+        if (kept) {
+          setError('');
+          appendLocalLog('已保留本次下载视频与热评，修改参数后点击开始提取将直接跳过下载从抽帧重跑');
+          showStatus('已保留下载素材，可改参重跑');
+        } else {
+          appendLocalLog(stopped ? '已中止' : data.error || '提取失败');
+          setError(stopped ? '任务已中止。' : data.error || '提取失败');
+        }
+        refreshPreserveUI();
       } else {
         state.pollTimer = setTimeout(tick, 650);
       }
@@ -298,6 +347,8 @@ export function pollJob(jobId) {
         finish('异常');
         appendLocalLog('进度连接异常');
         setError(err.message + '。后台任务可能仍在运行，请勿重复提交。');
+        state.activeReuseJobId = '';
+        refreshPreserveUI();
       }
     }
   }
@@ -320,6 +371,10 @@ export async function startExtract() {
     setError('请先选择本地视频文件，或填写本地视频路径。');
     return;
   }
+
+  const reuseId = state.inputMode === 'url' && state.preservedJobId && state.preservedUrl === videoUrlVal
+    && links.length <= 1 ? state.preservedJobId : '';
+  state.lastSubmittedUrl = videoUrlVal;
 
   const runBtn = $('runBtn');
   runBtn.disabled = true;
@@ -356,6 +411,7 @@ export async function startExtract() {
       corner_pixel_mask: $('cornerPixelMaskToggle') ? $('cornerPixelMaskToggle').checked : true,
       export_mode: state.exportMode,
       max_vlm_batches: state.params.vlmBatches,
+      preset: state.preset,
     };
 
     if (state.inputMode === 'url') {
@@ -371,6 +427,7 @@ export async function startExtract() {
       payload.auto_cleanup_video = $('autoCleanupToggle').checked;
       payload.browser_cookies = $('cookieToggle').checked ? state.browser : 'none';
       payload.cookies_file = $('cookiesFileInput').value.trim();
+      if (reuseId) payload.reuse_job_id = reuseId;
     } else {
       if (state.videoFile) payload.video_upload_id = await uploadFile(state.videoFile, 'video');
       else payload.video_path = videoPathVal;
@@ -389,16 +446,19 @@ export async function startExtract() {
       body: JSON.stringify(payload),
     });
     const data = await resp.json();
-    if (!resp.ok || !data.ok) throw new Error(data.error || `启动失败 (${resp.status})`);
+    if (!resp.ok || !data.ok) throw new Error(data.error || '启动失败 (' + resp.status + ')');
     for (const id of data.job_ids || [data.job_id]) watched.add(id);
     tabs?.postMessage('changed');
     updateQueue();
     state.currentJobId = data.job_id;
+    state.activeReuseJobId = reuseId || '';
+    if (reuseId) refreshPreserveUI();
     $('stopBtn').hidden = false;
     $('stopBtn').disabled = false;
-    showStatus('任务已提交');
+    showStatus(reuseId ? '已复用保留素材，跳过下载' : '任务已提交');
     pollJob(data.job_id);
   } catch (err) {
+    state.activeReuseJobId = '';
     stopElapsedTimer();
     $('progressElapsed').textContent = '失败';
     appendLocalLog(err.message);
@@ -414,11 +474,48 @@ export async function cancelCurrentJob() {
   const btn = $('stopBtn');
   btn.disabled = true;
   try {
-    const resp = await fetch(`/api/jobs/${state.currentJobId}/cancel`, { method: 'POST' });
+    const resp = await fetch('/api/jobs/' + state.currentJobId + '/cancel', { method: 'POST' });
     const data = await resp.json();
     if (!resp.ok || !data.ok) throw new Error(data.error || '取消失败');
     tabs?.postMessage('changed');
     appendLocalLog('已发送停止任务请求，等待当前步骤安全退出...');
+  } catch (err) {
+    setError(err.message);
+    btn.disabled = false;
+  }
+}
+
+export async function reconfigCurrentJob() {
+  if (!state.currentJobId) return;
+  const btn = $('reconfigBtn');
+  btn.disabled = true;
+  try {
+    const resp = await fetch('/api/jobs/' + state.currentJobId + '/cancel', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ preserve_media: true }),
+    });
+    const data = await resp.json();
+    if (!resp.ok || !data.ok) throw new Error(data.error || '停止并改参失败');
+    appendLocalLog('已发送停止并改参请求，正在安全中止并保留本次下载素材...');
+  } catch (err) {
+    setError(err.message);
+    btn.disabled = false;
+  }
+}
+
+export async function discardPreservedMedia() {
+  const id = state.preservedJobId;
+  if (!id) return;
+  const btn = $('discardMediaBtn');
+  btn.disabled = true;
+  try {
+    const resp = await fetch('/api/jobs/' + id + '/discard-media', { method: 'POST' });
+    const data = await resp.json();
+    if (!resp.ok || !data.ok) throw new Error(data.error || '放弃保留素材失败');
+    clearPreservedState();
+    refreshPreserveUI();
+    appendLocalLog('已放弃保留素材');
   } catch (err) {
     setError(err.message);
     btn.disabled = false;
@@ -581,6 +678,10 @@ export function bindRunControls() {
   $('runBtn').addEventListener('click', startExtract);
 
   $('stopBtn').addEventListener('click', cancelCurrentJob);
+
+  $('reconfigBtn').addEventListener('click', reconfigCurrentJob);
+
+  $('discardMediaBtn').addEventListener('click', discardPreservedMedia);
 
   $('skipVlmBtn').addEventListener('click', async () => {
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-视频内容多模态提取工具本地 Web 服务（0.1.3-alpha.5）
+视频内容多模态提取工具本地 Web 服务（0.1.3-alpha.6）
 - 仅使用 Python 标准库（ThreadingHTTPServer），严格绑定 127.0.0.1
 - 支持链接直扒（yt-dlp＋B 站多 CDN＋多级树状热评）与本地视频/字幕上传双模式
 - 预留 POST /api/ingest/bilibili 接收队列，并支持 POST /api/ingest/bilibili/run 一键触发提取
@@ -28,6 +28,7 @@ from hatldw import library_tools as library
 import time
 import sys
 import uuid
+from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -102,6 +103,12 @@ ALLOWED_EXPORT_MODES = {"compact", "full"}
 BLOCKED_PATH_PARTS = {".secrets", "token.json", "00_运行手册", "enti-ub", "05_数据备份"}
 MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB
 MAX_JSON_BYTES = 16 * 1024 * 1024  # 16 MiB
+_JOB_ID_RE = re.compile(r"^[a-f0-9]{12}$")
+_PRESERVED_MANIFEST_NAME = "preserved_manifest.json"
+_PRESERVE_TTL_MS = 24 * 60 * 60 * 1000
+
+_PRESERVE_LOCK = threading.Lock()
+_REUSE_REFS: dict[str, int] = {}
 
 _JOBS: dict[str, dict[str, Any]] = {}
 _JOBS_LOCK = threading.Lock()
@@ -147,22 +154,201 @@ def _clamp_int(val: Any, default: int, lo: int, hi: int) -> int:
     return max(lo, min(hi, num))
 
 
+def _now_epoch_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def _append_log_locked(job: dict[str, Any], stage: int, percent: int, message: str) -> None:
+    """已持有 _JOBS_LOCK 时写入日志：整型纪元毫秒 ts_ms + 任务内全局递增 seq。"""
+    now_ms = _now_epoch_ms()
+    job["stage"] = stage
+    job["percent"] = max(0, min(100, int(percent)))
+    job["log_seq"] = int(job.get("log_seq") or 0) + 1
+    logs = job.setdefault("logs", [])
+    logs.append({
+        "ts": time.strftime("%H:%M:%S", time.localtime(now_ms / 1000.0)),
+        "ts_ms": now_ms,
+        "seq": job["log_seq"],
+        "stage": stage,
+        "message": message,
+    })
+    if len(logs) > 240:
+        job["logs"] = logs[-240:]
+
+
 def _append_log(job_id: str, stage: int, percent: int, message: str) -> None:
     with _JOBS_LOCK:
         job = _JOBS.get(job_id)
         if not job:
             return
-        job["stage"] = stage
-        job["percent"] = max(0, min(100, int(percent)))
-        job["logs"].append(
-            {
-                "ts": time.strftime("%H:%M:%S"),
-                "stage": stage,
-                "message": message,
-            }
-        )
-        if len(job["logs"]) > 240:
-            job["logs"] = job["logs"][-240:]
+        _append_log_locked(job, stage, percent, message)
+
+
+def _safe_media_relname(name: Any, allowed_exts: set[str]) -> str:
+    """保留素材清单只接受纯文件名，拒绝路径分隔符与穿越。"""
+    raw = str(name or "").strip()
+    if not raw or raw in (".", "..") or "/" in raw or "\\" in raw or Path(raw).name != raw:
+        return ""
+    if Path(raw).suffix.lower() not in allowed_exts:
+        return ""
+    return raw
+
+
+def _load_preserved_manifest(job_id: str) -> dict[str, Any] | None:
+    """校验并解析 preserved_manifest.json；非法 job_id、路径穿越或文件缺失返回 None。"""
+    if not _JOB_ID_RE.fullmatch(str(job_id or "")):
+        return None
+    path = RUNS_DIR / job_id / _PRESERVED_MANIFEST_NAME
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    video_file = _safe_media_relname(data.get("video_file"), ALLOWED_VIDEO_EXTS)
+    if not video_file:
+        return None
+    subtitle_file = _safe_media_relname(data.get("subtitle_file"), ALLOWED_SUB_EXTS) if data.get("subtitle_file") else ""
+    media_job_id = str(data.get("media_job_id") or job_id)
+    if not _JOB_ID_RE.fullmatch(media_job_id):
+        return None
+    media_dir = RUNS_DIR / media_job_id / "_dl_tmp"
+    if not (media_dir / video_file).is_file():
+        return None
+    if subtitle_file and not (media_dir / subtitle_file).is_file():
+        subtitle_file = ""
+    try:
+        created_at_ms = int(data.get("created_at_ms") or 0)
+    except (TypeError, ValueError):
+        created_at_ms = 0
+    comments = data.get("comments") if isinstance(data.get("comments"), list) else []
+    source_meta = data.get("source_meta") if isinstance(data.get("source_meta"), dict) else {}
+    return {
+        "video_file": video_file, "subtitle_file": subtitle_file, "media_job_id": media_job_id,
+        "media_dir": media_dir, "created_at_ms": created_at_ms, "comments": comments, "source_meta": source_meta,
+    }
+
+
+def _write_preserved_manifest(job_dir: Path, video_file: str, subtitle_file: str, comments: list[Any],
+                              source_meta: dict[str, Any] | None, media_job_id: str = "") -> None:
+    """原子写入保留素材清单；复用链（media_job_id）指向源目录并续期源清单。"""
+    job_dir.mkdir(parents=True, exist_ok=True)
+    manifest: dict[str, Any] = {
+        "video_file": video_file,
+        "subtitle_file": subtitle_file,
+        "comments": comments,
+        "source_meta": source_meta or {},
+        "created_at_ms": _now_epoch_ms(),
+    }
+    if media_job_id and media_job_id != job_dir.name:
+        manifest["media_job_id"] = media_job_id
+    tmp = job_dir / ".preserved_manifest.tmp"
+    tmp.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, job_dir / _PRESERVED_MANIFEST_NAME)
+    if media_job_id and media_job_id != job_dir.name:
+        src_dir = RUNS_DIR / media_job_id
+        src_path = src_dir / _PRESERVED_MANIFEST_NAME
+        try:
+            src = json.loads(src_path.read_text(encoding="utf-8"))
+            if isinstance(src, dict):
+                src["created_at_ms"] = manifest["created_at_ms"]
+                tmp2 = src_dir / ".preserved_manifest.tmp"
+                tmp2.write_text(json.dumps(src, ensure_ascii=False), encoding="utf-8")
+                os.replace(tmp2, src_path)
+        except (OSError, ValueError):
+            pass
+
+
+def _collect_protected_job_ids_locked() -> set[str]:
+    """已持有 _JOBS_LOCK：收集活跃/排队任务及 reuse_job_id 引用链，清扫时绝不误删。"""
+    protected: set[str] = set()
+
+    def protect(ref: str | None) -> None:
+        current = str(ref or "")
+        seen: set[str] = set()
+        while current and _JOB_ID_RE.fullmatch(current) and current not in seen:
+            seen.add(current)
+            protected.add(current)
+            try:
+                data = json.loads((RUNS_DIR / current / _PRESERVED_MANIFEST_NAME).read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                break
+            current = str(data.get("media_job_id") or "") if isinstance(data, dict) else ""
+
+    for jid, job in _JOBS.items():
+        if not isinstance(job, dict):
+            continue
+        status = str(job.get("status") or "")
+        if job.get("busy") or status not in ("done", "error", "cancelled"):
+            protected.add(jid)
+            protect(job.get("reuse_job_id"))
+    for ref in list(_REUSE_REFS.keys()):
+        protect(ref)
+    return protected
+
+
+def _release_reuse_ref_locked(job: dict[str, Any] | None) -> None:
+    if not isinstance(job, dict) or not job.get("_reuse_ref_held"):
+        return
+    job["_reuse_ref_held"] = False
+    ref = str(job.get("reuse_job_id") or "")
+    if not ref:
+        return
+    remain = int(_REUSE_REFS.get(ref, 0)) - 1
+    if remain > 0:
+        _REUSE_REFS[ref] = remain
+    else:
+        _REUSE_REFS.pop(ref, None)
+
+
+def _cleanup_stale_preserved() -> int:
+    """锁内收集保护集，锁外仅删除 created_at_ms 超过 24 小时且未被引用的保留素材。"""
+    if not RUNS_DIR.is_dir():
+        return 0
+    now_ms = _now_epoch_ms()
+    with _JOBS_LOCK:
+        protected = _collect_protected_job_ids_locked()
+        candidates: list[str] = []
+        for entry in RUNS_DIR.iterdir():
+            if not entry.is_dir() or not _JOB_ID_RE.fullmatch(entry.name):
+                continue
+            manifest = entry / _PRESERVED_MANIFEST_NAME
+            if not manifest.is_file():
+                continue
+            try:
+                data = json.loads(manifest.read_text(encoding="utf-8"))
+                created = int(data.get("created_at_ms") or 0)
+            except (OSError, ValueError, TypeError):
+                continue
+            if created and now_ms - created > _PRESERVE_TTL_MS and entry.name not in protected:
+                candidates.append(entry.name)
+    if not candidates:
+        return 0
+    removed = 0
+    with _PRESERVE_LOCK:
+        with _JOBS_LOCK:
+            protected = _collect_protected_job_ids_locked()
+            fresh: list[str] = []
+            for jid in candidates:
+                if jid in protected:
+                    continue
+                manifest = RUNS_DIR / jid / _PRESERVED_MANIFEST_NAME
+                try:
+                    data = json.loads(manifest.read_text(encoding="utf-8"))
+                    created = int(data.get("created_at_ms") or 0)
+                except (OSError, ValueError, TypeError):
+                    continue
+                if created and _now_epoch_ms() - created > _PRESERVE_TTL_MS:
+                    fresh.append(jid)
+        for jid in fresh:
+            job_dir = RUNS_DIR / jid
+            shutil.rmtree(job_dir / "_dl_tmp", ignore_errors=True)
+            try:
+                (job_dir / _PRESERVED_MANIFEST_NAME).unlink(missing_ok=True)
+            except OSError:
+                pass
+            removed += 1
+    return removed
 
 
 def _run_job(job_id: str, params: dict[str, Any]) -> None:
@@ -170,36 +356,60 @@ def _run_job(job_id: str, params: dict[str, Any]) -> None:
     dl_dir: Path | None = None
     temp_sub_path: Path | None = params.get("temp_sub_path")
     video_url: str = params.get("video_url") or ""
+    reuse_id: str = str(params.get("reuse_job_id") or "")
     with _JOBS_LOCK:
         cancel_event: threading.Event | None = _JOBS.get(job_id, {}).get("cancel_event")
         vlm_skip_event: threading.Event | None = _JOBS.get(job_id, {}).get("vlm_skip_event")
+    scale_pipeline = bool(video_url or reuse_id)
 
     def progress_cb_stage0(event: dict[str, Any]) -> None:
         _append_log(job_id, event["stage"], event["percent"], event["message"])
 
     def progress_cb_pipeline(event: dict[str, Any]) -> None:
-        if "ocr_device" in event:
-            with _JOBS_LOCK:
-                _JOBS[job_id]["ocr_device"] = event["ocr_device"]
         with _JOBS_LOCK:
             job_ref = _JOBS.get(job_id)
             if job_ref is not None:
-                for key in ("vlm_cooling_down", "can_skip_vlm", "vlm_skipped"):
+                if "ocr_device" in event:
+                    job_ref["ocr_device"] = event["ocr_device"]
+                for key in ("vlm_cooling_down", "can_skip_vlm", "vlm_skipped", "slow_warning"):
                     if key in event:
                         job_ref[key] = bool(event[key])
+                if "eta_sec" in event:
+                    job_ref["eta_sec"] = event["eta_sec"]
         pct = event["percent"]
-        if video_url:
+        if scale_pipeline:
             pct = 20 + int(round((pct / 100.0) * 80))
         _append_log(job_id, event["stage"], pct, event["message"])
 
+    video_path: Path | None = None
+    sub_path: Path | None = params.get("sub_path")
+    source_meta: dict[str, Any] | None = None
+    comments_list: list[CommentItem] = []
+    comment_note = ""
+    stage0_sec = 0.0
+    comment_sec = 0.0
+    stage0_done = False
+    reused_manifest: dict[str, Any] | None = None
     try:
-        video_path: Path | None = params.get("video_path")
-        sub_path: Path | None = params.get("sub_path")
-        source_meta: dict[str, Any] | None = None
-
-        comments_list = []
-        comment_sec = 0.0
-        if video_url:
+        if reuse_id:
+            reused_manifest = _load_preserved_manifest(reuse_id)
+            if reused_manifest is None:
+                raise RuntimeError("保留素材不存在或已过期")
+            media_dir: Path = reused_manifest["media_dir"]
+            video_path = media_dir / reused_manifest["video_file"]
+            if reused_manifest["subtitle_file"]:
+                sub_path = media_dir / reused_manifest["subtitle_file"]
+            source_meta = dict(reused_manifest.get("source_meta") or {}) or None
+            if params.get("fallback_title") and source_meta is not None and not source_meta.get("title"):
+                source_meta["title"] = params["fallback_title"]
+            for row in reused_manifest.get("comments") or []:
+                if isinstance(row, dict):
+                    comments_list.append(CommentItem(**{
+                        k: v for k, v in row.items() if k in CommentItem.__dataclass_fields__
+                    }))
+            comment_note = "复用保留热评，已跳过下载与评论抓取"
+            _append_log(job_id, 1, 20, "[0/4] 已复用保留素材与热评，跳过下载，直接按新参数从抽帧阶段重跑。")
+        elif video_url:
             out_dir.mkdir(parents=True, exist_ok=True)
             dl_dir = out_dir / "_dl_tmp"
             dl = download_video_with_ytdlp(
@@ -219,6 +429,7 @@ def _run_job(job_id: str, params: dict[str, Any]) -> None:
             if dl.get("sub_path") is not None:
                 sub_path = dl["sub_path"]
             source_meta = dl.get("source_meta")
+            stage0_done = bool(video_path is not None and dl_dir is not None and Path(video_path).is_file())
             if params.get("fallback_title") and source_meta and not source_meta.get("title"):
                 source_meta["title"] = params["fallback_title"]
             if params.get("fetch_comments", True) and is_bilibili_url(video_url):
@@ -235,8 +446,6 @@ def _run_job(job_id: str, params: dict[str, Any]) -> None:
                 )
             else:
                 comment_note = ""
-        else:
-            stage0_sec = 0.0
 
         if video_path is None:
             raise RuntimeError("未获取到有效视频输入")
@@ -276,6 +485,8 @@ def _run_job(job_id: str, params: dict[str, Any]) -> None:
             vlm_skip_event=vlm_skip_event,
             cancel_event=cancel_event,
             progress_cb=progress_cb_pipeline,
+            preset=params.get("preset", "balanced"),
+            hwaccel=params.get("hwaccel", "off"),
         )
         keyframes_ui = []
         for kf in res["keyframes"]:
@@ -297,6 +508,8 @@ def _run_job(job_id: str, params: dict[str, Any]) -> None:
             job["finished_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
             job["vlm_cooling_down"] = False
             job["can_skip_vlm"] = False
+            job["slow_warning"] = False
+            job["eta_sec"] = None
             if (res.get("vision") or {}).get("vlm_skipped"):
                 job["vlm_skipped"] = True
             job["result"] = {
@@ -317,7 +530,7 @@ def _run_job(job_id: str, params: dict[str, Any]) -> None:
                 "sub_band": res.get("sub_band") or list(HARD_SUB_BAND),
                 "comments": res.get("comments") or [],
                 "comments_count": res.get("comments_count", 0),
-                "comment_note": comment_note if video_url else "",
+                "comment_note": comment_note if (video_url or reuse_id) else "",
                 "timings": res.get("timings") or {},
                 "markdown": res["markdown"],
                 "markdown_compact": res.get("markdown_compact") or res["markdown"],
@@ -337,13 +550,8 @@ def _run_job(job_id: str, params: dict[str, Any]) -> None:
                 job["error"] = ""
                 job["vlm_cooling_down"] = False
                 job["can_skip_vlm"] = False
-                job["logs"].append(
-                    {
-                        "ts": time.strftime("%H:%M:%S"),
-                        "stage": job.get("stage", 0),
-                        "message": "任务已被用户中止，已清理临时视频文件。",
-                    }
-                )
+                job["slow_warning"] = False
+                _append_log_locked(job, job.get("stage", 0), job.get("percent", 0), "任务已被用户中止。")
     except Exception as exc:
         with _JOBS_LOCK:
             job = _JOBS.get(job_id)
@@ -353,19 +561,67 @@ def _run_job(job_id: str, params: dict[str, Any]) -> None:
                 job["finished_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
                 job["vlm_cooling_down"] = False
                 job["can_skip_vlm"] = False
+                job["slow_warning"] = False
                 # 不将上游异常中的签名地址、请求头或私有路径回显到浏览器。
                 job["error"] = "" if cancelled else f"任务未完成（{type(exc).__name__}），请检查来源与网络连接"
-                job["logs"].append({
-                    "ts": job["finished_at"], "stage": job.get("stage", 0),
-                    "message": job["error"] or "已中止任务",
-                })
+                _append_log_locked(job, job.get("stage", 0), job.get("percent", 0), job["error"] or "已中止任务")
     finally:
-        if dl_dir is not None and (params.get("auto_cleanup_video", True)
-                                   or _JOBS.get(job_id, {}).get("status") != "done"):
+        with _JOBS_LOCK:
+            job_ref = _JOBS.get(job_id)
+            preserve_requested = bool(job_ref and job_ref.get("preserve_media"))
+            status_now = str(job_ref.get("status") or "") if job_ref else ""
+        preserved_ok = False
+        if preserve_requested:
+            try:
+                if reused_manifest is not None:
+                    _write_preserved_manifest(
+                        RUNS_DIR / job_id, reused_manifest["video_file"], reused_manifest["subtitle_file"],
+                        [asdict(c) for c in comments_list], source_meta, reused_manifest["media_job_id"],
+                    )
+                    preserved_ok = True
+                elif stage0_done and dl_dir is not None and video_path is not None and dl_dir.is_dir() and video_path.is_file():
+                    video_rel = video_path.resolve().relative_to(dl_dir.resolve()).as_posix()
+                    sub_rel = ""
+                    if sub_path is not None and Path(sub_path).is_file():
+                        try:
+                            sub_rel = Path(sub_path).resolve().relative_to(dl_dir.resolve()).as_posix()
+                        except ValueError:
+                            sub_rel = ""
+                    video_name = _safe_media_relname(video_rel, ALLOWED_VIDEO_EXTS)
+                    sub_name = _safe_media_relname(sub_rel, ALLOWED_SUB_EXTS) if sub_rel else ""
+                    if video_name:
+                        _write_preserved_manifest(
+                            out_dir, video_name, sub_name, [asdict(c) for c in comments_list], source_meta
+                        )
+                        preserved_ok = True
+            except (OSError, ValueError):
+                preserved_ok = False
+        with _JOBS_LOCK:
+            job = _JOBS.get(job_id)
+            if job is not None:
+                job["preserved"] = bool(preserved_ok)
+                job["can_reconfig"] = bool(preserved_ok and status_now == "cancelled")
+                job["slow_warning"] = False
+                current_percent = int(job.get("percent", 0) or 0)
+                current_stage = int(job.get("stage", 0) or 0)
+            else:
+                current_percent, current_stage = 0, 0
+        if preserved_ok:
+            _append_log(job_id, current_stage or 1, current_percent,
+                        "已保留本次下载视频与热评，修改参数后点击开始提取将直接跳过下载从抽帧重跑。")
+        elif preserve_requested and dl_dir is not None and dl_dir.exists():
+            try:
+                shutil.rmtree(dl_dir, ignore_errors=True)
+                _append_log(job_id, current_stage or 4, current_percent,
+                            "阶段 0 下载尚未完成，未保留临时素材，已清理临时下载原视频。")
+            except OSError:
+                pass
+        elif dl_dir is not None and (params.get("auto_cleanup_video", True) or status_now != "done"):
             try:
                 if dl_dir.exists():
                     shutil.rmtree(dl_dir, ignore_errors=True)
-                    _append_log(job_id, 4, 100 if _JOBS.get(job_id, {}).get("status") == "done" else _JOBS.get(job_id, {}).get("percent", 0), "已自动清理临时下载原视频，仅保留关键帧与报告。")
+                    _append_log(job_id, 4, 100 if status_now == "done" else current_percent,
+                                "已自动清理临时下载原视频，仅保留关键帧与报告。")
             except OSError:
                 pass
         if temp_sub_path is not None and temp_sub_path.exists():
@@ -373,6 +629,12 @@ def _run_job(job_id: str, params: dict[str, Any]) -> None:
                 temp_sub_path.unlink(missing_ok=True)
             except OSError:
                 pass
+        with _JOBS_LOCK:
+            _release_reuse_ref_locked(_JOBS.get(job_id))
+        try:
+            _cleanup_stale_preserved()
+        except Exception:
+            pass
 
 
 def _active_jobs():
@@ -380,37 +642,49 @@ def _active_jobs():
         return sum(bool(job.get("busy")) or job["status"] in ("queued", "running", "cancelling") for job in _JOBS.values())
 
 
-def _enqueue_job(params: dict[str, Any], has_stage0: bool) -> str:
+def _enqueue_job_locked(params: dict[str, Any], has_stage0: bool, *, init_stage: int | None = None,
+                        initial_message: str = "") -> str:
     job_id = uuid.uuid4().hex[:12]
-    init_stage = 0 if has_stage0 else 1
-    with _JOBS_LOCK:
-        _JOBS[job_id] = {
-            "job_id": job_id,
-            "remote": params.get("remote", False),
-            "status": "queued",
-            "label": params.get("video_url", "").split("?")[0][:140] or "本地视频",
-            "has_stage0": has_stage0,
-            "stage": init_stage,
-            "percent": 1,
-            "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "finished_at": None,
-            "error": "",
-            "logs": [
-                {
-                    "ts": time.strftime("%H:%M:%S"),
-                    "stage": init_stage,
-                    "message": "任务已创建，准备抓取链接与字幕..." if has_stage0 else "任务已创建，跳过 [0/4] 并启动本地抽帧管线...",
-                }
-            ],
-            "result": None,
-            "cancel_event": threading.Event(),
-            "vlm_skip_event": threading.Event(),
-            "vlm_cooling_down": False,
-            "can_skip_vlm": False,
-            "vlm_skipped": False,
-        }
-        _SERIAL.submit(_dispatch, job_id, params)
+    resolved_stage = (0 if has_stage0 else 1) if init_stage is None else int(init_stage)
+    job = {
+        "job_id": job_id,
+        "remote": params.get("remote", False),
+        "status": "queued",
+        "label": params.get("video_url", "").split("?")[0][:140] or "本地视频",
+        "has_stage0": has_stage0,
+        "stage": resolved_stage,
+        "percent": 1,
+        "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "finished_at": None,
+        "error": "",
+        "logs": [],
+        "log_seq": 0,
+        "result": None,
+        "cancel_event": threading.Event(),
+        "vlm_skip_event": threading.Event(),
+        "vlm_cooling_down": False,
+        "can_skip_vlm": False,
+        "vlm_skipped": False,
+        "slow_warning": False,
+        "eta_sec": None,
+        "preserved": False,
+        "can_reconfig": False,
+        "reuse_job_id": str(params.get("reuse_job_id") or ""),
+        "_reuse_ref_held": bool(params.get("_reuse_ref_held")),
+    }
+    message = initial_message or (
+        "任务已创建，准备抓取链接与字幕..." if has_stage0 else "任务已创建，跳过 [0/4] 并启动本地抽帧管线..."
+    )
+    _append_log_locked(job, resolved_stage, 1, message)
+    _JOBS[job_id] = job
+    _SERIAL.submit(_dispatch, job_id, params)
     return job_id
+
+
+def _enqueue_job(params: dict[str, Any], has_stage0: bool, *, init_stage: int | None = None,
+                 initial_message: str = "") -> str:
+    with _JOBS_LOCK:
+        return _enqueue_job_locked(params, has_stage0, init_stage=init_stage, initial_message=initial_message)
 
 
 def _load_ingest_entry(filename: str) -> dict[str, Any]:
@@ -551,6 +825,12 @@ def parse_common_params(body: dict[str, Any], remote: bool = False) -> dict[str,
     export_mode = str(body.get("export_mode") or "compact").strip().lower()
     if export_mode not in ALLOWED_EXPORT_MODES:
         export_mode = "compact"
+    preset = str(body.get("preset") or "balanced").strip().lower()
+    if preset not in ("fast", "balanced", "fine", "custom"):
+        preset = "balanced"
+    hwaccel = str(body.get("hwaccel") or "off").strip().lower()
+    if hwaccel not in ("off", "d3d11va", "cuda"):
+        hwaccel = "off"
     return {
         "remote": remote,
         "fps": _clamp_float(body.get("fps"), 1.0, 0.2, 6.0),
@@ -584,6 +864,8 @@ def parse_common_params(body: dict[str, Any], remote: bool = False) -> dict[str,
         "remove_watermarks": bool(body.get("remove_watermarks", True)),
         "corner_pixel_mask": bool(body.get("corner_pixel_mask", True)),
         "export_mode": export_mode,
+        "preset": preset,
+        "hwaccel": hwaccel,
     }
 
 
@@ -781,7 +1063,7 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
             raise ValueError("JSON 顶层必须是对象")
         if self.remote:
             forbidden = ("video_path", "subtitle_path", "cookies_file", "cookies", "ingest_file",
-                         "vlm_url", "vlm_key", "api_key", "vlm_enabled")
+                         "vlm_url", "vlm_key", "api_key", "vlm_enabled", "reuse_job_id")
             if (any(data.get(k) for k in forbidden) or str(data.get("vlm_source", "")).strip().lower() == "manual"
                     or data.get("browser_cookies") not in (None, "", "none")):
                 raise PermissionError
@@ -918,10 +1200,16 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
             with _JOBS_LOCK:
                 job = _JOBS.get(job_id)
                 if job:
-                    clean_job = {k: v for k, v in job.items() if k not in ("cancel_event", "vlm_skip_event")}
+                    clean_job = {k: v for k, v in job.items()
+                                 if k not in ("cancel_event", "vlm_skip_event") and not k.startswith("_")}
                     clean_job.setdefault("vlm_cooling_down", False)
                     clean_job.setdefault("can_skip_vlm", False)
                     clean_job.setdefault("vlm_skipped", False)
+                    clean_job.setdefault("preserved", False)
+                    clean_job.setdefault("can_reconfig", False)
+                    clean_job.setdefault("slow_warning", False)
+                    clean_job.setdefault("eta_sec", None)
+                    clean_job.setdefault("has_stage0", False)
                     current_status = str(job.get("status") or "")
                     clean_job["vlm_cooling_down"] = bool(clean_job.get("vlm_cooling_down")) and current_status == "running"
                     clean_job["can_skip_vlm"] = bool(current_status == "running" and job.get("stage") == 3 and not clean_job.get("vlm_skipped"))
@@ -1071,41 +1359,114 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
                 job["vlm_skipped"] = True
                 job["vlm_cooling_down"] = False
                 job["can_skip_vlm"] = False
-                job["logs"].append({
-                    "ts": time.strftime("%H:%M:%S"),
-                    "stage": job.get("stage", 0),
-                    "message": "已请求跳过后续视觉批次，保留已完成批次与全部 OCR、字幕、热评。",
-                })
+                _append_log_locked(job, job.get("stage", 0), job.get("percent", 0),
+                                   "已请求跳过后续视觉批次，保留已完成批次与全部 OCR、字幕、热评。")
             self._send_json({"ok": True, "job_id": job_id, "status": st, "vlm_skipped": True, "can_skip_vlm": False})
             return
 
         m_cancel = re.fullmatch(r"/api/jobs/([a-f0-9]{12})/cancel", path)
         if m_cancel:
             job_id = m_cancel.group(1)
+            try:
+                body = self._read_json_body()
+            except (ValueError, json.JSONDecodeError) as exc:
+                self._send_json({"ok": False, "error": f"无效请求体: {exc}"}, status=400)
+                return
+            preserve_media = body.get("preserve_media") is True
+            if preserve_media and self.remote:
+                return self._deny(403, "仅限本机使用保留素材")
+            response_status = ""
+            extra: dict[str, Any] = {}
+            missing = False
             with _JOBS_LOCK:
                 job = _JOBS.get(job_id)
                 if not job:
-                    self._send_json({"ok": False, "error": "任务不存在"}, status=404)
-                    return
-                st = str(job.get("status") or "")
-                ev = job.get("cancel_event")
-                if st in ("done", "error", "cancelled"):
-                    self._send_json({"ok": True, "job_id": job_id, "status": st})
-                    return
-                if isinstance(ev, threading.Event):
-                    ev.set()
-                if st == "queued":
-                    job["status"] = "cancelled"
-                    job["finished_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
-                    return self._send_json({"ok": True, "job_id": job_id, "status": "cancelled"})
-                job["logs"].append(
-                    {
-                        "ts": time.strftime("%H:%M:%S"),
-                        "stage": job.get("stage", 0),
-                        "message": "已收到停止请求，正在安全中止并清理临时文件...",
-                    }
-                )
-            self._send_json({"ok": True, "job_id": job_id, "status": "cancelling"})
+                    missing = True
+                else:
+                    st = str(job.get("status") or "")
+                    ev = job.get("cancel_event")
+                    if st in ("done", "error", "cancelled"):
+                        response_status = st
+                        extra = {"preserved": bool(job.get("preserved")), "can_reconfig": bool(job.get("can_reconfig"))}
+                    elif preserve_media and st == "queued":
+                        if isinstance(ev, threading.Event):
+                            ev.set()
+                        job["status"] = "cancelled"
+                        job["finished_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                        job["slow_warning"] = False
+                        _release_reuse_ref_locked(job)
+                        _append_log_locked(job, job.get("stage", 0), job.get("percent", 0),
+                                           "下载尚未开始，无法保留临时素材，任务已取消。")
+                        response_status = "cancelled"
+                        extra = {"preserved": False, "can_reconfig": False}
+                    elif preserve_media:
+                        job["preserve_media"] = True
+                        if isinstance(ev, threading.Event):
+                            ev.set()
+                        _append_log_locked(job, job.get("stage", 0), job.get("percent", 0),
+                                           "已收到停止并改参请求，正在安全中止并保留已下载素材...")
+                        response_status = "cancelling"
+                        extra = {"preserve_requested": True}
+                    elif st == "queued":
+                        if isinstance(ev, threading.Event):
+                            ev.set()
+                        job["status"] = "cancelled"
+                        job["finished_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                        _release_reuse_ref_locked(job)
+                        _append_log_locked(job, job.get("stage", 0), job.get("percent", 0), "任务已取消。")
+                        response_status = "cancelled"
+                        extra = {"preserved": False, "can_reconfig": False}
+                    else:
+                        if isinstance(ev, threading.Event):
+                            ev.set()
+                        _append_log_locked(job, job.get("stage", 0), job.get("percent", 0),
+                                           "已收到停止请求，正在安全中止并清理临时文件...")
+                        response_status = "cancelling"
+            if missing:
+                self._send_json({"ok": False, "error": "任务不存在"}, status=404)
+                return
+            self._send_json({"ok": True, "job_id": job_id, "status": response_status, **extra})
+            return
+
+        m_discard = re.fullmatch(r"/api/jobs/([a-f0-9]{12})/discard-media", path)
+        if m_discard:
+            try:
+                self._read_json_body()
+            except (ValueError, json.JSONDecodeError):
+                pass
+            if self.remote:
+                return self._deny(403, "仅限本机管理保留素材")
+            job_id = m_discard.group(1)
+            conflict = ""
+            discarded = False
+            with _PRESERVE_LOCK:
+                with _JOBS_LOCK:
+                    job = _JOBS.get(job_id)
+                    st = str(job.get("status") or "") if job else ""
+                    if job and (job.get("busy") or st not in ("done", "error", "cancelled")):
+                        conflict = "任务仍在运行，无法清理保留素材"
+                    elif job_id in _collect_protected_job_ids_locked():
+                        conflict = "保留素材正在被重跑引用，无法清理"
+                    else:
+                        job_dir = RUNS_DIR / job_id
+                        if (job_dir / _PRESERVED_MANIFEST_NAME).is_file():
+                            discarded = True
+                if not conflict and discarded:
+                    job_dir = RUNS_DIR / job_id
+                    shutil.rmtree(job_dir / "_dl_tmp", ignore_errors=True)
+                    try:
+                        (job_dir / _PRESERVED_MANIFEST_NAME).unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    with _JOBS_LOCK:
+                        job = _JOBS.get(job_id)
+                        if job is not None:
+                            job["preserved"] = False
+                            job["can_reconfig"] = False
+            if conflict:
+                self._send_json({"ok": False, "error": conflict}, status=409)
+                return
+            self._send_json({"ok": True, "job_id": job_id, "discarded": discarded})
             return
 
         if path == "/api/pool":
@@ -1513,6 +1874,34 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
                 return
 
             params = self._parse_common_params(body)
+            reuse_raw = body.get("reuse_job_id")
+            reuse_id = ""
+            if reuse_raw not in (None, ""):
+                if self.remote:
+                    return self._deny(403, "远程访问不能复用本机保留素材")
+                if not isinstance(reuse_raw, str) or not _JOB_ID_RE.fullmatch(reuse_raw):
+                    self._send_json({"ok": False, "error": "reuse_job_id 格式无效"}, status=400)
+                    return
+                reuse_id = reuse_raw
+            if reuse_id:
+                params["reuse_job_id"] = reuse_id
+                if body.get("fallback_title"):
+                    params["fallback_title"] = str(body.get("fallback_title") or "").strip()
+                new_job_id = ""
+                with _PRESERVE_LOCK:
+                    with _JOBS_LOCK:
+                        if _load_preserved_manifest(reuse_id) is not None:
+                            _REUSE_REFS[reuse_id] = int(_REUSE_REFS.get(reuse_id, 0)) + 1
+                            params["_reuse_ref_held"] = True
+                            new_job_id = _enqueue_job_locked(
+                                params, True, init_stage=1,
+                                initial_message="任务已创建，复用保留素材并跳过下载，直接从抽帧阶段重跑...",
+                            )
+                if not new_job_id:
+                    self._send_json({"ok": False, "error": "保留素材不存在、已失效或已过期，请重新下载"}, status=400)
+                    return
+                self._send_json({"ok": True, "job_id": new_job_id, "has_stage0": True, "reused": True})
+                return
             ingest_file = str(body.get("ingest_file") or "").strip()
             video_url_raw = str(body.get("video_url") or "").strip()
             temp_sub_path: Path | None = None
@@ -1751,6 +2140,12 @@ def main() -> None:
 
     RUNS_DIR.mkdir(parents=True, exist_ok=True)
     INGEST_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        removed = _cleanup_stale_preserved()
+        if removed:
+            log.info("已清理过期保留素材目录 %d 个", removed)
+    except Exception:
+        log.warning("启动时清理过期保留素材失败")
 
     try:
         server = HaTldwHTTPServer((args.host, args.port), VideoIntelHandler)

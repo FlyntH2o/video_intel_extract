@@ -484,8 +484,6 @@ html[data-page-scheme="light"] .vie-tooltip {
 
 .vie-seg-compact button {padding-inline:7px;}
 
-.vie-qual-btn:not(.is-locked) .vie-lock-ico {display:none;}
-
 .vie-glow-swatches {
   display: inline-flex;
   align-items: center;
@@ -977,6 +975,14 @@ html[data-page-scheme="dark"] .vie-primary-btn:not(:disabled) {
   color: var(--vie-warn);
   font-size: 11.5px;
   text-align: center;
+}
+
+.vie-preserve-banner {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 .vie-error-banner {

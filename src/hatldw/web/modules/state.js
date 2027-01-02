@@ -25,6 +25,10 @@ export const state = {
   currentJobId: '',
   currentResult: null,
   currentMarkdown: '',
+  preservedJobId: '',
+  preservedUrl: '',
+  activeReuseJobId: '',
+  lastSubmittedUrl: '',
   poolEnabledCount: 0,
   poolVisionCount: 0,
   poolConfig: { global_thinking_mode: 'off', nodes: [], presets: [] },
@@ -210,12 +214,24 @@ export function cleanLogMessage(raw) {
 // 状态条保留一行，日志正文只在打开时构建，不抢用户查看旧记录的滚动位置。
 
 export let taskLogs = [], localLogs = [], latestStatus = '';
+let localLogSeq = 0;
+
+export function compareLogRows(a, b) {
+  const am = Number.isFinite(a?.ts_ms) ? a.ts_ms : 0;
+  const bm = Number.isFinite(b?.ts_ms) ? b.ts_ms : 0;
+  if (am !== bm) return am - bm;
+  const aServer = a?.seq !== null;
+  const bServer = b?.seq !== null;
+  if (aServer !== bServer) return aServer ? -1 : 1;
+  if (aServer) return Number(a?.seq || 0) - Number(b?.seq || 0);
+  return Number(a?.local_seq || 0) - Number(b?.local_seq || 0);
+}
 
 export function renderLogBox() {
   const box = $('logBox');
   if (box.inert) return;
   const follow = box.scrollHeight - box.scrollTop - box.clientHeight < 12;
-  const lines = [...taskLogs, ...localLogs].sort((a,b) => a.ts.localeCompare(b.ts));
+  const lines = [...taskLogs, ...localLogs].sort(compareLogRows);
   if (!lines.length) {
     box.textContent = '暂无日志';
     return;
@@ -276,7 +292,8 @@ export function showStatus(text, direct = false) {
 export function appendLogs(logs) {
   if (!logs?.length) return;
   const prev = taskLogs.at(-1), last = logs.at(-1);
-  const changed = !prev || prev.ts !== last.ts || prev.message !== last.message || taskLogs.length !== logs.length;
+  const changed = !prev || prev.ts_ms !== last.ts_ms || prev.seq !== last.seq
+    || prev.ts !== last.ts || prev.message !== last.message || taskLogs.length !== logs.length;
   taskLogs = logs;
   if (!changed) return;
   const text = cleanLogMessage(last.message);
@@ -285,7 +302,9 @@ export function appendLogs(logs) {
 }
 
 export function appendLocalLog(message) {
-  localLogs.push({ts: new Date().toTimeString().slice(0,8), message});
+  const tsMs = Date.now();
+  localLogSeq += 1;
+  localLogs.push({ts: new Date(tsMs).toTimeString().slice(0,8), ts_ms: tsMs, local_seq: localLogSeq, seq: null, message});
   if (localLogs.length > 240) localLogs.shift();
   showStatus(message);
 }
@@ -376,4 +395,4 @@ export const SVG_NS = 'http://www.w3.org/2000/svg';
 
 export const connection = { checking: false, heartbeat: null, failures: 0, poolReady: false, poolSynced: false, online: false };
 
-export function resetLogs() { taskLogs = []; localLogs = []; }
+export function resetLogs() { taskLogs = []; localLogs = []; localLogSeq = 0; }

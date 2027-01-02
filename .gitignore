@@ -62,3 +62,6 @@ node_modules/
 playwright-report/
 test-results/
 *.tmp.local
+
+# 本机发布总检锚点双保险标记（公开仓不提交）
+scripts/.anchor-required

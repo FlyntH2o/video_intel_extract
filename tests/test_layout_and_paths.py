@@ -29,7 +29,7 @@ ROOT = Path(__file__).resolve().parent.parent
 PACKAGE_DIR = ROOT / "src" / "hatldw"
 FORWARDERS = ("server.py", "mcp_server.py", "video_intel_extract.py", "api_pool.py",
               "asr_router.py", "library_tools.py", "pack_portable.py")
-EXPECTED_VERSION = "0.1.3-alpha.5"
+EXPECTED_VERSION = "0.1.3-alpha.6"
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
@@ -275,6 +275,48 @@ class LayoutAndPathsTests(unittest.TestCase):
                              or leaf == "cookies.txt" or leaf.startswith(".env") or leaf.endswith("_cookies.txt"), item)
         self.assertIn("models/README.txt", manifest)
         self.assertEqual(pkg_video.APP_VERSION, EXPECTED_VERSION)
+
+
+    def test_07_verify_anchor_env_and_marker_fail_closed(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("hatldw_verify_release", ROOT / "scripts" / "verify_release.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            scripts = root / "scripts"
+            scripts.mkdir()
+            marker = scripts / ".anchor-required"
+            self.assertEqual(mod.anchor_requirement({}, False, marker), (None, False))
+            self.assertEqual(mod.check_anchor(None, False, "abc"), (0, "ANCHOR=UNSET_SKIPPED"))
+            marker.write_text("", encoding="utf-8")
+            path, required = mod.anchor_requirement({}, False, marker)
+            self.assertTrue(required)
+            self.assertEqual(mod.check_anchor(path, required, "abc")[0], 3)
+            self.assertTrue(mod.anchor_requirement({}, True, scripts / "missing-marker")[1])
+            anchor = root / "anchor.sha256"
+            anchor.write_text("deadbeef\n", encoding="utf-8")
+            path, required = mod.anchor_requirement({mod.ANCHOR_ENV: str(anchor)}, False, scripts / "missing-marker")
+            self.assertEqual((path, required), (anchor, True))
+            self.assertEqual(mod.check_anchor(path, required, "cafebabe")[0], 2)
+            anchor.write_text("cafebabe", encoding="utf-8")
+            self.assertEqual(mod.check_anchor(path, required, "cafebabe"), (0, "ANCHOR=MATCH"))
+            self.assertEqual(mod.check_anchor(root / "no-such-anchor", True, "x")[0], 3)
+            target = scripts / "verify_release.py"
+            target.write_bytes((ROOT / "scripts" / "verify_release.py").read_bytes())
+            marker.write_text("", encoding="utf-8")
+            env = dict(os.environ)
+            env.pop(mod.ANCHOR_ENV, None)
+            env["PYTHONUTF8"] = "1"
+            proc = subprocess.run([sys.executable, str(target)], cwd=root, env=env,
+                                  capture_output=True, text=True, encoding="utf-8", errors="replace")
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("ANCHOR=MISSING_REQUIRED", proc.stdout)
+            marker.unlink()
+            marker_absent = scripts / "missing-marker"
+            self.assertFalse(marker_absent.exists())
+            self.assertEqual(mod.anchor_requirement(env, False, marker)[1], False)
+            self.assertEqual(mod.check_anchor(None, False, "x"), (0, "ANCHOR=UNSET_SKIPPED"))
 
 
 if __name__ == "__main__":

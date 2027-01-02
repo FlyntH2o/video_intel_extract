@@ -16,8 +16,28 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-ANCHOR = Path(r"C:\Users\Flynt\Documents\deepseek-harness\default-workspace\.hatldw_verify_anchor.sha256")
+ANCHOR_ENV = "HATLDW_VERIFY_ANCHOR"
+ANCHOR_MARKER = ROOT / "scripts" / ".anchor-required"
 WEB = ROOT / "src" / "hatldw" / "web"
+
+
+def anchor_requirement(env: dict[str, str], require_flag: bool, marker: Path) -> tuple[Path | None, bool]:
+    """外部锚点路径只来自环境变量；显式开关或本机标记文件存在时缺锚点必须 fail-closed。"""
+    raw = str(env.get(ANCHOR_ENV) or "").strip()
+    path = Path(raw).expanduser() if raw else None
+    return path, bool(require_flag or raw or marker.exists())
+
+
+def check_anchor(path: Path | None, required: bool, own_hash: str) -> tuple[int, str]:
+    if path is not None and path.is_file():
+        expected = path.read_text(encoding="utf-8").strip().lower()
+        if not hmac.compare_digest(expected, own_hash):
+            return 2, f"ANCHOR=MISMATCH anchor={expected} actual={own_hash}"
+        return 0, "ANCHOR=MATCH"
+    if required:
+        where = str(path) if path is not None else "HATLDW_VERIFY_ANCHOR=UNSET"
+        return 3, f"ANCHOR=MISSING_REQUIRED {where}"
+    return 0, "ANCHOR=UNSET_SKIPPED"
 
 
 def say(message: str) -> None:
@@ -70,7 +90,6 @@ def run_privacy_scan(files: list[Path]) -> None:
     cookie_re = re.compile(r"document\.cookie\b|(?:SESSDATA|bili_jct|DedeUserID|__Host-vie)=[A-Za-z0-9%._-]{8,}|Cookie\s*:\s*[A-Za-z0-9_%.-]{12,}")
     private_path_re = re.compile(r"(?:[A-Za-z]:\\Users\\[^\\\s'\"`<>|]+|[A-Za-z]:\\LocalAI\\|G:\\我的云端硬盘)")
     suffixes = {".py", ".js", ".css", ".html", ".md", ".toml", ".json", ".txt", ".yml", ".yaml", ".webmanifest"}
-    anchor_text = str(ANCHOR)
     hits: list[tuple[str, int, str]] = []
     scanned = 0
     for path in files:
@@ -91,12 +110,12 @@ def run_privacy_scan(files: list[Path]) -> None:
             if email_re.search(line): categories.append("email")
             if key_re.search(line): categories.append("key")
             if cookie_re.search(line): categories.append("cookie")
-            if private_path_re.search(line.replace(anchor_text, "")): categories.append("private-path")
+            if private_path_re.search(line): categories.append("private-path")
             for category in categories:
                 hits.append((rel, lineno, category))
     for rel, lineno, category in hits:
         say(f"PRIVACY_HIT {rel}:{lineno} category={category}")
-    say(f"PRIVACY_SCAN files={scanned} hits={len(hits)} anchor_literal_exempt=1")
+    say(f"PRIVACY_SCAN files={scanned} hits={len(hits)}")
     if hits:
         fail(f"privacy/dangerous-DOM scan failed with {len(hits)} hit(s)")
 
@@ -267,7 +286,8 @@ def run_optional_dependency_cruiser() -> None:
 
 
 def run_tests(with_browser: bool) -> None:
-    modules = ["tests.test_layout_and_paths", "tests.test_mcp", "tests.test_asr_router", "tests.test_preview"]
+    modules = ["tests.test_layout_and_paths", "tests.test_mcp", "tests.test_asr_router", "tests.test_preview",
+               "tests.test_alpha6_pipeline"]
     if with_browser:
         modules.append("tests.test_browser")
     env = os.environ.copy()
@@ -289,18 +309,17 @@ def run_tests(with_browser: bool) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="HaTLDW release verifier")
     parser.add_argument("--with-browser", action="store_true", help="run the complete browser suite once")
+    parser.add_argument("--require-anchor", action="store_true", help="fail closed when the external anchor is missing")
     args = parser.parse_args()
     own_hash = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
     say(f"VERIFY_SELF_SHA256={own_hash}")
-    say(f"VERIFY_ANCHOR_PATH={ANCHOR}")
-    if ANCHOR.is_file():
-        expected = ANCHOR.read_text(encoding="utf-8").strip().lower()
-        if not hmac.compare_digest(expected, own_hash):
-            say(f"VERIFY_ANCHOR=MISMATCH anchor={expected} actual={own_hash}")
-            raise SystemExit(2)
-        say("VERIFY_ANCHOR=MATCH")
-    else:
-        say("VERIFY_ANCHOR=ABSENT")
+    anchor_path, anchor_required = anchor_requirement(os.environ, args.require_anchor, ANCHOR_MARKER)
+    if anchor_path is not None:
+        say(f"VERIFY_ANCHOR_PATH={anchor_path}")
+    anchor_code, anchor_line = check_anchor(anchor_path, anchor_required, own_hash)
+    say(anchor_line)
+    if anchor_code:
+        raise SystemExit(anchor_code)
     files = tracked_and_new_files()
     run_python_compile(files)
     run_node_check(files)

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hatldw"
-version = "0.1.3-alpha.5"
+version = "0.1.3-alpha.6"
 description = "哈基米省流 HaTLDW：本地优先、极度省词元的视频多模态省流工作台"
 readme = "README.md"
 requires-python = ">=3.10"

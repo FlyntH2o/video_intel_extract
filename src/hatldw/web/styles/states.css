@@ -6,6 +6,9 @@ html.vie-boot .vie-app *, html.vie-boot .vie-app *::before, html.vie-boot .vie-a
 
 [hidden] { display: none !important; }
 
+/* 登录态已解锁时隐藏 1080p / 原画小锁；置于末层覆盖 components 层对按钮内 svg 的 display。 */
+.vie-qual-btn:not(.is-locked) .vie-lock-ico { display: none; }
+
 .vie-ambient-ghost.is-leaving { opacity:0 !important; }
 
 @media (prefers-reduced-motion:reduce) {
@@ -67,5 +70,4 @@ html[data-kbd-nav="1"] :is(button,input,textarea,summary,[role="button"],a[href]
 html[data-kbd-nav="1"] .vie-switch input:focus-visible + .vie-switch-track {
   box-shadow:var(--vie-ring),var(--vie-inset-shadow);
 }
-
 

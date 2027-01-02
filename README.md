@@ -6,7 +6,7 @@
 
 **本地优先、极度省词元的视频多模态省流工作台 —— 把长视频压成图文时间轴与精华热评**
 
-[![Version](https://img.shields.io/badge/Version-0.1.3--alpha.5-6366f1?style=flat-square)](#快速开始)
+[![Version](https://img.shields.io/badge/Version-0.1.3--alpha.6-6366f1?style=flat-square)](#快速开始)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-38bdf8?style=flat-square)](#快速开始)
 [![Mode](https://img.shields.io/badge/Local--First-Zero%20Telemetry-10b981?style=flat-square)](#隐私与安全)
 [![Suite](https://img.shields.io/badge/HaGemini%20Suite-HaTLDW-818cf8?style=flat-square)](#致谢与免责声明)
@@ -33,6 +33,15 @@
 
 ---
 
+## 0.1.3-alpha.6 4K 抽帧性能重构与保留素材改参重跑
+
+- 阶段一抽帧改为 PyAV 帧级多线程解码（`thread_type="AUTO"`）+ 单会话复用 `VideoReformatter` 在 C 层等比缩到 320px 小图后再裁底 22%，切变阈值经 4K 真值合成片四档校准保持 27.0；非采样/非切变帧跳过拉普拉斯与 4K 原图转换，关键帧默认限宽 1920px 落盘；阶段缓存版本升至 `v: 2`。
+- 扫描满 15 秒后按已推进视频时长实时上报 `eta_sec`，预计超过 600 秒附带 `slow_warning` 中文预警；任务进入阶段 1/2/3 后可点「停止并改参」保留已下载视频、字幕与热评，修改参数后以全新任务与全新日志表跳过下载、原地从抽帧重跑；新增「放弃保留素材」与 24 小时过期暂存清扫（活跃引用与正在重跑素材不误删）。
+- 极速档 `NONREF` 跳帧保持全量解码（4K 合成片基准未达“耗时缩短 > 30%”硬判据）；硬件解码默认关闭并预留 `off` / `d3d11va` / `cuda`；阶段二 DirectML/CUDA 推理异常回退 CPU 时输出脱敏后的异常类型与简短原因。
+- 修复 CSS `@layer` 小锁图标跨层回归（规则迁至末层 `states.css`，登录态解锁后 1080p/原画小锁隐藏）；日志新增整型 `ts_ms` 与任务内递增 `seq`，前端本地日志使用独立 `local_seq`，跨零点及同毫秒混排顺序确定。
+- `scripts/verify_release.py` 外部锚点改由环境变量 `HATLDW_VERIFY_ANCHOR` 提供并新增 `--require-anchor` 与本机 `scripts/.anchor-required` 双保险（加入 `.gitignore`，公开仓不提交），缺失或不匹配直接非零退出。
+
+[返回顶部](#哈基米省流-hatldw)
 ## 0.1.3-alpha.5 前端原生分层与 ES Modules 拆分
 
 - 保持零视觉改动：`app.css` 拆为 `styles/` 下 tokens、base、layout、components、themes、states 六层，全部 `!important` 收归末层 `states.css`，`@property --vie-prism-angle` 归入 `tokens.css`；原深色炭灰收官、三档按压与键盘焦点环层叠顺序保持等价。

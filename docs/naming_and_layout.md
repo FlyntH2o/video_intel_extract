@@ -34,7 +34,7 @@
 - 阶段二前端 ES Modules 循环依赖扫描选用 `dependency-cruiser`；`madge` 已停止维护，仅可作人工辅助参考。
 - `ls-lint` 在 Windows 仅使用官方预编译二进制或 `scoop install main/ls-lint`，严禁要求模型自行编译 Go 工具链。
 - 发布总检统一入口为 `scripts/verify_release.py`，不使用 `pre-commit`，仅用 Python 标准库串联：自有 SHA-256 与外部只读锚点比对、Python `py_compile` 与 Node `--check`、隐私与危险 DOM 扫描、AST 导入边界、纯 Python ES Modules 循环依赖扫描，以及离线单测。传入 `--with-browser` 时单次合跑完整 `tests/test_browser.py`；未安装的 `ruff`、`import-linter`、`dependency-cruiser` 只如实报告，不联网安装。
-- 外部锚点默认路径为工作区之外的 `C:\Users\Flynt\Documents\deepseek-harness\default-workspace\.hatldw_verify_anchor.sha256`，只保存脚本自身的 SHA-256 并设为只读；脚本改动后必须更新锚点并完整重跑总检。
+- 外部锚点路径只从环境变量 `HATLDW_VERIFY_ANCHOR` 读取（本机可另建 `scripts/.anchor-required` 作为双保险，该文件加入 `.gitignore`、不得提交），锚点只保存脚本自身的 SHA-256 并设为只读；脚本改动后必须同步新哈希并完整重跑总检。
 
 ## 编辑约定
 

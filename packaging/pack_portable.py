@@ -10,7 +10,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 EXCLUDE_DIRS = {".git", ".venv", "__pycache__", "runs", "ingest_queue", "dist", "build", "node_modules", ".secrets", ".pytest_cache"}
-EXCLUDE_NAMES = {"api_pool.local.json", "cookies.txt", ".env", ".env.local", ".DS_Store", "Thumbs.db", "desktop.ini"}
+EXCLUDE_NAMES = {"api_pool.local.json", "cookies.txt", ".env", ".env.local", ".DS_Store", "Thumbs.db", "desktop.ini",
+                 ".anchor-required"}
 EXCLUDE_EXTS = {".pyc", ".pyo", ".log", ".gguf", ".safetensors", ".bin", ".pt", ".pth", ".ckpt"}
 PRIVATE_RE = re.compile(r"(?:^|/)(?:api_pool\.local\.json|.*\.local\.json|cookies\.txt|.*_cookies\.txt|\.env(?:\..*)?)$", re.I)
 MAX_ONNX_BYTES = 50 * 1024 * 1024

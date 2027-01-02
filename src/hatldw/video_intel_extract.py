@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-视频内容多模态提取工具（本地优先、省词元原型 0.1.3-alpha.5）
+视频内容多模态提取工具（本地优先、省词元原型 0.1.3-alpha.6）
 管线流程：
 1. 低帧率扫描 + 像素差值/感知哈希去重 + 大跳变区间二分补帧 + 稳定性/清晰度过滤
 2. 本地离线 RapidOCR 提取画面文字，按文本相似度去重
@@ -40,10 +40,23 @@ from PIL import Image, ImageDraw, ImageFont
 
 from hatldw.paths import resolve_data_dir
 
-APP_VERSION = "0.1.3-alpha.5"
+APP_VERSION = "0.1.3-alpha.6"
 # 底部硬字幕物理隔离带（占画面底部 22%，位于要求的 20%–25% 区间内）。
 HARD_SUB_BAND = (0.78, 1.0)
 CONTENT_ROI_BOTTOM_RATIO = 0.22
+# 阶段一 4K 扫描先在 FFmpeg C 层等比缩到 320px 宽小图，再裁底送入切变/帧差检测。
+SCAN_MAX_WIDTH = 320
+# 落盘关键帧默认等比限宽 1920px（原图不超过 1920px 时按原尺寸保存）。
+KEYFRAME_JPEG_MAX_WIDTH = 1920
+# 裁底 22% + 320px 小图在 4K 真值合成片（cut_times=2.0/5.0/8.0s）上校准；27.0 达成 3/3 命中且零误切。
+SCENE_CUT_THRESHOLD = 27.0
+# 极速档 NONREF 跳帧硬闸门：4K@30fps 全量 0.313s / NONREF 0.321s（未缩短）；
+# 4K@60fps 含 B 帧 0.427s / 0.301s（仅缩短 29.56%，仍 < 30%）→ 判据①未达标，保持全量解码。
+NONREF_BENCHMARK_APPROVED = False
+NONREF_MIN_FPS = 60.0
+ALLOWED_HWACCEL = ("off", "d3d11va", "cuda")
+SCAN_ETA_MIN_ELAPSED_SEC = 15.0
+SCAN_SLOW_WARN_SEC = 600.0
 MODELS_DIR = resolve_data_dir() / "models"
 log = logging.getLogger("video_intel_extract")
 
@@ -281,6 +294,50 @@ def _crop_content_region(frame: np.ndarray, bottom_ratio: float = CONTENT_ROI_BO
     return frame[:keep, :]
 
 
+def _frame_ts_ticks(frame: Any) -> int | None:
+    """严格整型时间戳回退链：best_effort_timestamp -> pts -> dts；不使用 float frame.time。"""
+    for attr in ("best_effort_timestamp", "pts", "dts"):
+        value = getattr(frame, attr, None)
+        if value is not None:
+            try:
+                return int(value)
+            except (TypeError, ValueError):
+                continue
+    return None
+
+
+def _scan_size(width: int, height: int) -> tuple[int, int]:
+    """C 层缩图尺寸：宽 320px、偶数高；原宽不足 320px 时保持原尺寸。"""
+    width = int(width or 0)
+    height = int(height or 0)
+    if width <= 0 or height <= 0:
+        return SCAN_MAX_WIDTH, 180
+    if width < SCAN_MAX_WIDTH:
+        return width, height
+    return SCAN_MAX_WIDTH, max(2, int(round(height * SCAN_MAX_WIDTH / float(width) / 2.0)) * 2)
+
+
+def _limit_jpeg_width(bgr: np.ndarray, max_width: int = KEYFRAME_JPEG_MAX_WIDTH) -> np.ndarray:
+    height, width = bgr.shape[:2]
+    if width <= max_width:
+        return bgr
+    return cv2.resize(bgr, (max_width, max(1, int(round(height * max_width / float(width))))), interpolation=cv2.INTER_AREA)
+
+
+def _estimate_scan_eta(elapsed_sec: float, progressed: float, total: float) -> float | None:
+    """扫描满 15 秒后按已推进时长占比估算剩余墙钟秒数。"""
+    if elapsed_sec < SCAN_ETA_MIN_ELAPSED_SEC or total <= 0 or progressed <= 0:
+        return None
+    frac = min(1.0, float(progressed) / float(total))
+    if frac <= 0:
+        return None
+    return max(0.0, float(elapsed_sec) * (1.0 - frac) / frac)
+
+
+class _SkipFrameFallback(Exception):
+    """极速档 NONREF 跳帧的整型时间戳校验失败，回退全量解码。"""
+
+
 def extract_keyframes(
     video_path: Path,
     out_dir: Path,
@@ -297,18 +354,23 @@ def extract_keyframes(
     sub_band_top: float = HARD_SUB_BAND[0],
     static_diff_threshold: float = 0.02,
     stats_out: dict[str, Any] | None = None,
+    hwaccel: str = "off",
+    preset: str = "balanced",
 ) -> list[KeyframeItem]:
-    """PyAV 容器时间戳解码 + PySceneDetect 裁底切变检测 + 静态画面低阈值增量辅检。
+    """PyAV 帧级多线程解码 + C 层缩图 + PySceneDetect 裁底切变检测 + 静态画面低阈值增量辅检。
 
-    切变与帧差只在去掉底部 20%–25% 后的上半主画面计算，底部滚动字幕不会触发重复帧。
+    切变与帧差只在 320px 小图去掉底部 20%–25% 后的上半主画面计算；底部滚动字幕不会触发重复帧，
+    拉普拉斯清晰度与原图转换只发生在采样/切变候选帧上。
     """
     frames_dir = out_dir / "frames"
     frames_dir.mkdir(parents=True, exist_ok=True)
     roi_bottom_ratio = max(0.20, min(0.25, 1.0 - float(sub_band_top)))
+    preset_name = str(preset or "balanced").strip().lower()
+    skip_eligible = bool(NONREF_BENCHMARK_APPROVED and preset_name == "fast")
     cache_root: Path | None = None
     source_sha = ""
     params_key = {
-        "v": 1,
+        "v": 2,
         "sample_fps": round(float(sample_fps), 4),
         "diff_threshold": round(float(diff_threshold), 4),
         "big_jump_threshold": round(float(big_jump_threshold), 4),
@@ -318,6 +380,9 @@ def extract_keyframes(
         "max_bisect_depth": int(max_bisect_depth),
         "static_diff_threshold": round(float(static_diff_threshold), 4),
         "roi_bottom_ratio": round(roi_bottom_ratio, 4),
+        "scan_width": SCAN_MAX_WIDTH,
+        "threshold": SCENE_CUT_THRESHOLD,
+        "decode": "nonref" if skip_eligible else "full",
         "engine": "pyav+scenedetect-roi",
     }
     if cache_dir is not None:
@@ -359,101 +424,198 @@ def extract_keyframes(
     from scenedetect import ContentDetector, FrameTimecode
 
     next_sample_gap = 1.0 / max(0.2, float(sample_fps))
-    raw_kept: list[dict[str, Any]] = []
-    cut_times: list[float] = []
-    decoded = 0
-    fps = 25.0
-    total_frames = 0
-    duration_sec = 0.0
+    hwaccel_name = str(hwaccel or "off").strip().lower()
+    if hwaccel_name not in ALLOWED_HWACCEL:
+        hwaccel_name = "off"
 
-    with av.open(str(video_path)) as container:
-        if not container.streams.video:
-            raise RuntimeError(f"无法打开视频文件: {video_path}")
-        vstream = container.streams.video[0]
-        try:
-            fps = float(vstream.average_rate or vstream.guessed_rate or 25.0)
-        except Exception:
-            fps = 25.0
-        if not math.isfinite(fps) or fps <= 0:
-            fps = 25.0
-        try:
-            total_frames = int(vstream.frames or 0)
-        except Exception:
-            total_frames = 0
-        try:
-            duration_sec = float(container.duration or 0.0) / 1_000_000.0
-        except Exception:
-            duration_sec = 0.0
-        if duration_sec <= 0 and total_frames > 0:
-            duration_sec = total_frames / fps
-        detector = ContentDetector(threshold=27.0, min_scene_len=max(1, int(round(fps * max(0.1, float(min_gap_sec))))))
-        next_sample_ts = 0.0
-        last_kept_small: np.ndarray | None = None
-        last_kept_hash: np.ndarray | None = None
-        last_kept_ts = -1e9
-        saved_count = 0
-
-        for decoded, frame in enumerate(container.decode(vstream), start=1):
-            _check_cancel(cancel_event)
+    def scan_once(skip_nonref: bool) -> dict[str, Any]:
+        raw_kept: list[dict[str, Any]] = []
+        cut_times: list[float] = []
+        decoded = 0
+        fps = 25.0
+        total_frames = 0
+        duration_sec = 0.0
+        scan_w, scan_h = SCAN_MAX_WIDTH, 180
+        effective_hwaccel = "off"
+        for stale in frames_dir.glob("kf_*.jpg"):
             try:
-                ts = float(frame.time) if frame.time is not None else float(decoded - 1) / fps
-            except Exception:
-                ts = float(decoded - 1) / fps
-            if not math.isfinite(ts) or ts < 0:
-                ts = float(decoded - 1) / fps
-            bgr = frame.to_ndarray(format="bgr24")
-            content = _crop_content_region(bgr, roi_bottom_ratio)
-            gray = cv2.cvtColor(content, cv2.COLOR_BGR2GRAY)
-            small = cv2.resize(gray, (160, 90), interpolation=cv2.INTER_AREA)
-            hash_b = compute_dhash(small)
-            blur = laplacian_blur_score(gray)
+                stale.unlink()
+            except OSError:
+                pass
+        open_kwargs: dict[str, Any] = {}
+        if hwaccel_name != "off":
             try:
-                cuts = detector.process_frame(FrameTimecode(decoded - 1, fps), content) or []
+                from av.codec.hwaccel import HWAccel
+
+                open_kwargs["hwaccel"] = HWAccel(hwaccel_name, allow_software_fallback=True)
+                effective_hwaccel = hwaccel_name
+            except Exception as exc:
+                log.warning("硬件解码 %s 初始化失败（%s），改用 AUTO 多线程软解", hwaccel_name, type(exc).__name__)
+                open_kwargs = {}
+        with av.open(str(video_path), **open_kwargs) as container:
+            if not container.streams.video:
+                raise RuntimeError(f"无法打开视频文件: {video_path}")
+            vstream = container.streams.video[0]
+            try:
+                vstream.thread_type = "AUTO"
             except Exception:
-                cuts = []
-            is_cut = bool(cuts)
-            if is_cut:
-                cut_times.append(round(ts, 3))
+                try:
+                    vstream.codec_context.thread_type = "AUTO"
+                except Exception:
+                    pass
+            try:
+                fps = float(vstream.average_rate or vstream.guessed_rate or 25.0)
+            except Exception:
+                fps = 25.0
+            if not math.isfinite(fps) or fps <= 0:
+                fps = 25.0
+            skip_nonref = bool(skip_nonref and fps >= NONREF_MIN_FPS)
+            if skip_nonref:
+                vstream.codec_context.skip_frame = "NONREF"
+            try:
+                total_frames = int(vstream.frames or 0)
+            except Exception:
+                total_frames = 0
+            try:
+                duration_sec = float(container.duration or 0.0) / 1_000_000.0
+            except Exception:
+                duration_sec = 0.0
+            if duration_sec <= 0 and total_frames > 0:
+                duration_sec = total_frames / fps
+            codec_ctx = vstream.codec_context
+            src_w = int(getattr(codec_ctx, "width", 0) or getattr(vstream, "width", 0) or 0)
+            src_h = int(getattr(codec_ctx, "height", 0) or getattr(vstream, "height", 0) or 0)
+            scan_w, scan_h = _scan_size(src_w, src_h)
+            time_base = vstream.time_base
+            reformatter = av.video.reformatter.VideoReformatter()
+            detector = ContentDetector(
+                threshold=SCENE_CUT_THRESHOLD,
+                min_scene_len=max(1, int(round(fps * max(0.1, float(min_gap_sec))))),
+            )
+            next_sample_ts = 0.0
+            last_kept_small: np.ndarray | None = None
+            last_kept_hash: np.ndarray | None = None
+            last_kept_ts = -1e9
+            saved_count = 0
+            prev_ticks: int | None = None
+            scan_started = time.perf_counter()
+            try:
+                for decoded, frame in enumerate(container.decode(vstream), start=1):
+                    _check_cancel(cancel_event)
+                    ticks = _frame_ts_ticks(frame)
+                    if skip_nonref:
+                        if ticks is None:
+                            raise _SkipFrameFallback("best_effort_timestamp/pts/dts 均为空")
+                        if prev_ticks is not None and ticks <= prev_ticks:
+                            raise _SkipFrameFallback("整型时间戳检测到倒退或重复")
+                        prev_ticks = ticks
+                    if ticks is not None and time_base is not None:
+                        try:
+                            ts = float(ticks * time_base)
+                        except Exception:
+                            ts = float(decoded - 1) / fps
+                    else:
+                        ts = float(decoded - 1) / fps
+                    if not math.isfinite(ts) or ts < 0:
+                        ts = float(decoded - 1) / fps
+                    # 每帧只在 C 层缩到 320px 小图；4K 原图不参与逐帧特征计算。
+                    small_bgr = reformatter.reformat(
+                        frame, width=scan_w, height=scan_h, format="bgr24", interpolation="FAST_BILINEAR"
+                    ).to_ndarray(format="bgr24")
+                    content_small = _crop_content_region(small_bgr, roi_bottom_ratio)
+                    gray = cv2.cvtColor(content_small, cv2.COLOR_BGR2GRAY)
+                    small = cv2.resize(gray, (160, 90), interpolation=cv2.INTER_AREA)
+                    hash_b = compute_dhash(small)
+                    try:
+                        cuts = detector.process_frame(FrameTimecode(decoded - 1, fps), content_small) or []
+                    except Exception:
+                        cuts = []
+                    is_cut = bool(cuts)
+                    if is_cut:
+                        cut_times.append(round(ts, 3))
+                    sample_due = (not raw_kept) or (ts + 1e-6 >= next_sample_ts)
+                    if sample_due:
+                        next_sample_ts = ts + next_sample_gap
+                    if sample_due or is_cut:
+                        # 仅采样/切变候选帧才转换较清晰原图，用于清晰度校验与按需落盘。
+                        big_bgr = frame.to_ndarray(format="bgr24")
+                        blur = laplacian_blur_score(cv2.cvtColor(big_bgr, cv2.COLOR_BGR2GRAY))
+                        gap = ts - last_kept_ts
+                        if last_kept_small is None:
+                            should_keep = True
+                            diff_score = 1.0
+                        else:
+                            diff = cv2.absdiff(last_kept_small, small)
+                            mean_delta = float(np.mean(diff)) / 255.0
+                            changed_ratio = float(np.mean(diff > 22))
+                            diff_score = round(mean_delta * 0.45 + changed_ratio * 0.55, 4)
+                            h_dist = hamming_ratio(last_kept_hash, hash_b) if last_kept_hash is not None else 1.0
+                            strong = is_cut or diff_score >= diff_threshold or h_dist >= dhash_threshold
+                            static_increment = diff_score >= max(0.005, float(static_diff_threshold))
+                            gap_ok = gap >= max(0.0, float(min_gap_sec) - 0.05)
+                            blur_ok = blur >= float(min_blur) or is_cut or diff_score >= float(big_jump_threshold)
+                            should_keep = gap_ok and blur_ok and (strong or static_increment)
+                        if should_keep:
+                            saved_count += 1
+                            ts_str = fmt_ts(ts)
+                            img_path = frames_dir / f"kf_{saved_count:04d}_{ts_str.replace(':', '-')}.jpg"
+                            save_jpeg_safe(img_path, _limit_jpeg_width(big_bgr), 88)
+                            raw_kept.append({
+                                "f_idx": decoded - 1, "timestamp_sec": round(ts, 2), "timestamp_str": ts_str,
+                                "frame_path": str(img_path), "file": img_path.name,
+                                "diff_score": float(diff_score), "blur_score": round(float(blur), 1),
+                            })
+                            last_kept_small, last_kept_hash, last_kept_ts = small, hash_b, ts
+                    if progress_cb and decoded % max(1, int(fps * 2)) == 0:
+                        ratio = (ts / duration_sec) if duration_sec > 0 else ((decoded / total_frames) if total_frames > 0 else 0.0)
+                        pct = 5 + int(max(0.0, min(1.0, ratio)) * 20)
+                        eta = _estimate_scan_eta(time.perf_counter() - scan_started, ratio, 1.0)
+                        details: dict[str, Any] = {}
+                        message = f"扫描主画面 {fmt_ts(ts)}，已初筛 {len(raw_kept)} 张"
+                        if eta is not None:
+                            details["eta_sec"] = round(eta, 1)
+                            details["slow_warning"] = bool(eta > SCAN_SLOW_WARN_SEC)
+                            if eta > SCAN_SLOW_WARN_SEC:
+                                message += (
+                                    f"｜预计还需约 {int(math.ceil(eta / 60.0))} 分钟，耗时偏长，"
+                                    "可点击「停止并改参」切换更轻参数（无需重下视频）"
+                                )
+                        _emit(progress_cb, 1, pct, message, **details)
+            finally:
+                # 只在容器仍打开、已解出至少一帧且 codec_context 确实打开时防御性 flush。
+                try:
+                    cc = getattr(vstream, "codec_context", None)
+                    if (
+                        decoded > 0
+                        and not getattr(container, "closed", False)
+                        and cc is not None
+                        and getattr(cc, "is_open", False)
+                    ):
+                        cc.flush_buffers()
+                except Exception:
+                    pass
+        return {
+            "raw_kept": raw_kept, "cut_times": cut_times, "decoded": decoded, "fps": fps,
+            "total_frames": total_frames, "duration_sec": duration_sec, "scan_size": [scan_w, scan_h],
+            "hwaccel": effective_hwaccel, "skip_frame": "NONREF" if skip_nonref else "off",
+            "elapsed_sec": round(time.perf_counter() - scan_started, 3),
+        }
 
-            sample_due = (not raw_kept) or (ts + 1e-6 >= next_sample_ts)
-            if sample_due:
-                next_sample_ts = ts + next_sample_gap
-            if not (sample_due or is_cut):
-                if progress_cb and duration_sec > 0 and decoded % max(1, int(fps * 2)) == 0:
-                    pct = 5 + int(min(1.0, ts / duration_sec) * 20)
-                    _emit(progress_cb, 1, pct, f"扫描主画面 {fmt_ts(ts)}，已初筛 {len(raw_kept)} 张")
-                continue
+    want_skip = skip_eligible
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            scan = scan_once(want_skip and attempt == 1)
+            break
+        except _SkipFrameFallback as exc:
+            log.warning("极速档 NONREF 跳帧校验失败（%s），关闭 skip_frame 并从第 1 帧回退全量解码", exc)
+            _emit(progress_cb, 1, 5, "极速档跳帧时间戳校验未通过，已关闭跳帧并从第 1 帧回退全量解码...")
+            want_skip = False
 
-            gap = ts - last_kept_ts
-            if last_kept_small is None:
-                should_keep = True
-                diff_score = 1.0
-            else:
-                diff = cv2.absdiff(last_kept_small, small)
-                mean_delta = float(np.mean(diff)) / 255.0
-                changed_ratio = float(np.mean(diff > 22))
-                diff_score = round(mean_delta * 0.45 + changed_ratio * 0.55, 4)
-                h_dist = hamming_ratio(last_kept_hash, hash_b) if last_kept_hash is not None else 1.0
-                strong = is_cut or diff_score >= diff_threshold or h_dist >= dhash_threshold
-                static_increment = diff_score >= max(0.005, float(static_diff_threshold))
-                gap_ok = gap >= max(0.0, float(min_gap_sec) - 0.05)
-                blur_ok = blur >= float(min_blur) or is_cut or diff_score >= float(big_jump_threshold)
-                should_keep = gap_ok and blur_ok and (strong or static_increment)
-            if should_keep:
-                saved_count += 1
-                ts_str = fmt_ts(ts)
-                img_path = frames_dir / f"kf_{saved_count:04d}_{ts_str.replace(':', '-')}.jpg"
-                save_jpeg_safe(img_path, bgr, 88)
-                raw_kept.append({
-                    "f_idx": decoded - 1, "timestamp_sec": round(ts, 2), "timestamp_str": ts_str,
-                    "frame_path": str(img_path), "file": img_path.name,
-                    "diff_score": float(diff_score), "blur_score": round(float(blur), 1),
-                })
-                last_kept_small, last_kept_hash, last_kept_ts = small, hash_b, ts
-            if progress_cb and duration_sec > 0 and decoded % max(1, int(fps * 2)) == 0:
-                pct = 5 + int(min(1.0, ts / duration_sec) * 20)
-                _emit(progress_cb, 1, pct, f"扫描主画面 {fmt_ts(ts)}，已初筛 {len(raw_kept)} 张")
-
+    raw_kept = scan["raw_kept"]
+    cut_times = scan["cut_times"]
+    decoded = scan["decoded"]
     items: list[KeyframeItem] = []
     for n, rec in enumerate(raw_kept, start=1):
         items.append(KeyframeItem(
@@ -461,9 +623,13 @@ def extract_keyframes(
             frame_path=rec["frame_path"], diff_score=rec["diff_score"], blur_score=rec["blur_score"],
         ))
     if stats_out is not None:
+        elapsed = float(scan["elapsed_sec"])
         stats_out.update({
             "cache_hit": False, "decoded_frames": decoded, "scene_cuts": cut_times,
             "roi_bottom_ratio": roi_bottom_ratio, "engine": "pyav+scenedetect-roi",
+            "scan_size": scan["scan_size"], "hwaccel": scan["hwaccel"], "skip_frame": scan["skip_frame"],
+            "threshold": SCENE_CUT_THRESHOLD, "scan_elapsed_sec": elapsed,
+            "scan_fps": round(decoded / elapsed, 2) if elapsed > 0 else None,
         })
     if cache_root is not None and raw_kept:
         try:
@@ -478,7 +644,7 @@ def extract_keyframes(
                     "index": n, "timestamp_sec": rec["timestamp_sec"], "timestamp_str": rec["timestamp_str"],
                     "file": src.name, "diff_score": rec["diff_score"], "blur_score": rec["blur_score"],
                 })
-            manifest = {"v": 1, "source_sha256": source_sha, "params": params_key,
+            manifest = {"v": 2, "source_sha256": source_sha, "params": params_key,
                         "decoded_frames": decoded, "scene_cuts": cut_times, "items": rec_items}
             tmp_manifest = cache_root / ".manifest.tmp"
             tmp_manifest.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
@@ -486,7 +652,6 @@ def extract_keyframes(
         except OSError:
             pass
     return items
-
 
 def _parse_ocr_entries(raw_result: Any) -> list[tuple[Any, str, float]]:
     """兼容 rapidocr v3 RapidOCROutput 与旧版 rapidocr_onnxruntime 元组返回格式。"""
@@ -1599,6 +1764,18 @@ def fetch_soft_subtitles_only(
         shutil.rmtree(dl_dir, ignore_errors=True)
 
 
+def _sanitize_gpu_error_reason(exc: Exception) -> str:
+    """GPU 推理异常只保留可读的简短原因：去掉本地路径、凭据与大段标识。"""
+    try:
+        text = " ".join(str(exc).split())
+    except Exception:
+        return ""
+    text = re.sub(r"(?:[A-Za-z]:[\\/]|\\\\|/home/|/Users/)[^\s'\"，。;；,]+|<path>", "<path>", text)
+    text = re.sub(r"\b(?:sk-|AIza|gh[pousr]_|AKIA|xox[baprs]-|Bearer\s+)\S+", "<redacted>", text, flags=re.I)
+    text = re.sub(r"\b[A-Za-z0-9_\-]{32,}\b", "<redacted>", text)
+    return text.strip()[:120]
+
+
 def _ocr_frames(items, max_w, static_mask, ocr_threads, ocr_device, use_cls, cancel_event, progress_cb):
     def prepare(item):
         _check_cancel(cancel_event)
@@ -1652,9 +1829,17 @@ def _ocr_frames(items, max_w, static_mask, ocr_threads, ocr_device, use_cls, can
                     result = future.result()
                 except JobCancelledError:
                     raise
-                except Exception:
+                except Exception as exc:
                     if not provider:
                         raise
+                    reason = _sanitize_gpu_error_reason(exc)
+                    detail = f"：{reason}" if reason else ""
+                    _emit(
+                        progress_cb, 2, 30 + pos * 28 // len(items),
+                        f"{provider[0]} GPU 推理异常（{type(exc).__name__}{detail}），"
+                        f"已从第 {pos + 1} 帧平滑回退至 CPU",
+                        ocr_device="CPU（GPU 回退）",
+                    )
                     break  # 从出错帧切换 CPU，已汇总的帧不重跑。
                 _check_cancel(cancel_event)
                 if not announced:
@@ -3789,6 +3974,8 @@ def run_pipeline(
     cache_dir: Path | None = None,
     asr_enabled: bool = True,
     asr_language: str = "auto",
+    preset: str = "balanced",
+    hwaccel: str = "off",
 ) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     stage_cache = Path(cache_dir) if cache_dir is not None else (out_dir / ".hatldw_cache")
@@ -3807,6 +3994,8 @@ def run_pipeline(
         cancel_event=cancel_event,
         progress_cb=progress_cb,
         cache_dir=stage_cache,
+        hwaccel=hwaccel,
+        preset=preset,
     )
     stage1_sec = round(time.perf_counter() - t1, 2)
     _emit(progress_cb, 1, 26, f"[1/4] 完成，耗时 {stage1_sec:.1f}s（初筛保留 {len(kfs)} 张关键帧）")
