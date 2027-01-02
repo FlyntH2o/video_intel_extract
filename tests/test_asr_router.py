@@ -16,6 +16,7 @@ import wave
 from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 from urllib.parse import urlparse
 
 import numpy as np
@@ -908,6 +909,284 @@ class AsrRouterTests(unittest.TestCase):
             self.assertEqual(self.server.counts[KEY_MED], stats["total_chunks"])
             self.assertEqual(self.server.peaks[KEY_MED], stats["node_peak_concurrency"]["untimed-split"])
             self.assertGreaterEqual(self.server.peaks[KEY_MED], 2)
+
+    @staticmethod
+    def _alpha8_sub(text, origin=None, source=None, lang=""):
+        d = {"start_sec": 0.0, "end_sec": 1.0, "start_str": "0:00", "end_str": "0:01", "text": text}
+        d["source"] = source or ("soft_ai" if origin in ("auto_orig", "auto_trans") else "soft_official")
+        if origin:
+            d["origin"] = origin
+            d["lang"] = lang or origin
+        return d
+
+    def test_alpha8_language_detection_helpers(self):
+        cn = [{"text": "这是一段中文字幕", "start_sec": 0, "end_sec": 1}]
+        en = [{"text": "This is an English subtitle", "start_sec": 0, "end_sec": 1}]
+        ja = [{"text": "これは日本語の字幕です", "start_sec": 0, "end_sec": 1}]
+        mixed = [{"text": "这句话主要是中文 with a little English", "start_sec": 0, "end_sec": 1}]
+        self.assertTrue(video._is_chinese_subtitles(cn))
+        self.assertFalse(video._is_chinese_subtitles(en))
+        self.assertFalse(video._is_chinese_subtitles(ja))
+        self.assertFalse(video._is_chinese_subtitles([]))
+        self.assertTrue(video._is_english_subtitles(en))
+        self.assertFalse(video._is_english_subtitles(cn))
+        self.assertFalse(video._is_english_subtitles(ja))
+        self.assertFalse(video._is_english_subtitles([]))
+        self.assertTrue(video._is_chinese_subtitles(mixed))
+
+    def test_alpha8_youtube_origin_and_exact_track_selection(self):
+        yt = "https://www.youtube.com/watch?v=abcdefghijk"
+        info = {
+            "automatic_captions": {
+                "zh-Hans": [{"url": "https://rr.example/api/timedtext?lang=zh-Hans&tlang=zh-Hans", "ext": "vtt"}],
+                "en-orig": [{"url": "https://rr.example/api/timedtext?lang=en&kind=asr", "ext": "vtt"}],
+                "en-ja": [{"url": "https://rr.example/api/timedtext?lang=en-ja&tlang=en", "ext": "vtt"}],
+            },
+            "subtitles": {"en": [{"url": "https://rr.example/api/timedtext?lang=en", "ext": "srt"}]},
+            "formats": [],
+        }
+        sel = video._select_subtitle_tracks(info, yt)
+        self.assertEqual(sel["zh"]["key"], "zh-Hans")
+        self.assertEqual(sel["zh"]["origin"], "auto_trans")
+        self.assertEqual(sel["en"]["key"], "en")
+        self.assertEqual(sel["en"]["origin"], "manual")
+        self.assertTrue(sel["audio_is_en"])
+        self.assertEqual(sel["audio_lang"], "en")
+        combo = {
+            "automatic_captions": {
+                "zh-Hans-orig": [{"url": "https://rr.example/api/timedtext?lang=zh-Hans", "ext": "vtt"}],
+                "zh-Hans-en": [{"url": "https://rr.example/api/timedtext?lang=zh-Hans-en", "ext": "vtt"}],
+                "en-ja": [{"url": "https://rr.example/api/timedtext?lang=en-ja", "ext": "vtt"}],
+            },
+            "subtitles": {},
+        }
+        sel2 = video._select_subtitle_tracks(combo, yt)
+        self.assertEqual(sel2["zh"]["key"], "zh-Hans-orig")
+        self.assertEqual(sel2["zh"]["origin"], "auto_orig")
+        self.assertEqual(sel2["en"]["key"], "en-ja")
+        self.assertEqual(sel2["en"]["origin"], "auto_trans")
+        self.assertFalse(sel2["audio_is_en"])
+        self.assertEqual(sel2["audio_lang"], "zh")
+        only_combo = {
+            "subtitles": {
+                "zh-Hans-en": [{"url": "https://rr.example/api/timedtext?lang=zh-Hans-en", "ext": "srt"}],
+                "en-ja": [{"url": "https://rr.example/api/timedtext?lang=en-ja", "ext": "srt"}],
+            },
+        }
+        sel3 = video._select_subtitle_tracks(only_combo, yt)
+        self.assertEqual(sel3["zh"]["origin"], "auto_trans")
+        self.assertEqual(sel3["en"]["origin"], "auto_trans")
+        self.assertIsNone(sel3["audio_is_en"])
+
+    def test_alpha8_bilibili_ai_en_and_zh_hant_exact_keys(self):
+        bili = "https://www.bilibili.com/video/BV1JE411F741"
+        info = {
+            "subtitles": {"zh-Hant": [{"url": "https://api.example/sub?lan=zh-Hant", "ext": "srt"}]},
+            "automatic_captions": {
+                "ai-zh": [{"url": "https://api.example/sub?lan=ai-zh", "ext": "srt"}],
+                "ai-en": [{"url": "https://api.example/sub?lan=ai-en", "ext": "srt"}],
+            },
+            "formats": [{"acodec": "aac", "language": None}],
+        }
+        sel = video._select_subtitle_tracks(info, bili)
+        self.assertEqual(sel["zh"]["key"], "zh-Hant")
+        self.assertEqual(sel["zh"]["origin"], "auto_orig")
+        self.assertEqual(sel["en"]["key"], "ai-en")
+        self.assertEqual(sel["en"]["origin"], "auto_orig")
+        self.assertIsNone(sel["audio_is_en"])
+        info2 = dict(info, formats=[{"acodec": "aac", "language": "zh"}])
+        sel2 = video._select_subtitle_tracks(info2, bili)
+        self.assertEqual(sel2["en"]["origin"], "auto_trans")
+        self.assertFalse(sel2["audio_is_en"])
+
+    def test_alpha8_subtitle_track_download_failure_is_isolated(self):
+        from types import SimpleNamespace
+        yt_url = "https://www.youtube.com/watch?v=abcdefghijk"
+        info = {
+            "subtitles": {"zh-Hans": [{"url": "https://rr.example/api/timedtext?lang=zh-Hans", "ext": "srt"}]},
+            "automatic_captions": {"en-orig": [{"url": "https://rr.example/api/timedtext?lang=en", "ext": "srt"}]},
+            "formats": [{"acodec": "aac", "language": "en"}],
+        }
+        state = {"fail_key": "en-orig", "download_calls": []}
+        class FakeYDL:
+            def __init__(self, opts):
+                self.opts = opts
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def extract_info(self, url, download=True):
+                langs = list(self.opts.get("subtitleslangs") or [])
+                if not download:
+                    return info
+                state["download_calls"].append(langs)
+                if langs == [state["fail_key"]]:
+                    raise RuntimeError("simulated single track failure")
+                target = Path(self.opts["outtmpl"].replace("%(ext)s", "srt"))
+                text = "中文字幕测试" if langs == ["zh-Hans"] else "English subtitle test"
+                target.write_text(f"1\n00:00:00,000 --> 00:00:01,000\n{text}\n", encoding="utf-8")
+                return info
+        fake = SimpleNamespace(YoutubeDL=FakeYDL)
+        with tempfile.TemporaryDirectory() as td, patch.object(video, "yt_dlp", fake):
+            state["fail_key"] = "en-orig"
+            res = video.fetch_soft_subtitle_tracks(yt_url, Path(td))
+            self.assertEqual([s["text"] for s in res["soft_subtitles"]], ["中文字幕测试"])
+            self.assertEqual(res["soft_subtitles"][0]["origin"], "manual")
+            self.assertEqual(res["soft_subtitles"][0]["source"], "soft_official")
+            self.assertEqual(res["soft_subtitles_en"], [])
+            self.assertEqual(res["soft_meta"]["en_origin"], "")
+            self.assertTrue(all(len(c) == 1 for c in state["download_calls"]))
+            self.assertEqual(state["download_calls"], [["zh-Hans"], ["en-orig"]])
+            state["fail_key"] = "zh-Hans"
+            state["download_calls"].clear()
+            res2 = video.fetch_soft_subtitle_tracks(yt_url, Path(td))
+            self.assertEqual([s["text"] for s in res2["soft_subtitles_en"]], ["English subtitle test"])
+            self.assertEqual(res2["soft_subtitles_en"][0]["origin"], "auto_orig")
+            self.assertEqual(res2["soft_subtitles_en"][0]["source"], "soft_ai")
+            self.assertEqual(res2["soft_subtitles"][0]["origin"], "auto_orig")
+            self.assertEqual(state["download_calls"], [["zh-Hans"], ["en-orig"]])
+
+    def test_alpha8_zh_first_priority_chain_and_no_mixed_fill(self):
+        mk = self._alpha8_sub
+        local_cn = mk("本地中文字幕", "local_upload")
+        manual_cn = mk("平台人工中文字幕", "manual")
+        auto_cn = mk("平台机翻中文字幕", "auto_trans")
+        hard_cn = {"start_sec": 1.0, "end_sec": 2.0, "text": "中文画面字幕", "source": "ocr_hard"}
+        vlm_cn = dict(hard_cn, source="vlm_vision")
+        asr_cn = {"start_sec": 0.0, "end_sec": 1.0, "text": "中文在线听写", "source": "asr_pool"}
+        en_manual = mk("English manual subtitle", "manual", lang="en")
+        en_auto = mk("English auto subtitle", "auto_orig", lang="en")
+        en_asr = {"start_sec": 0.0, "end_sec": 1.0, "text": "English ASR subtitle", "source": "asr_pool"}
+        # (1) 本地上传中文优先于人工中文/中文画面/中文听写
+        subs, label = video.merge_authoritative_subtitles([local_cn], [hard_cn], asr_subs=[asr_cn], soft_en_dicts=[en_manual])
+        self.assertEqual(subs, [local_cn])
+        self.assertEqual(label, "官方/外挂软字幕")
+        # (2) 真人工中文优先于中文画面/中文听写
+        subs, label = video.merge_authoritative_subtitles([manual_cn], [hard_cn], asr_subs=[asr_cn], soft_en_dicts=[en_manual])
+        self.assertEqual(subs, [manual_cn])
+        self.assertEqual(label, "官方人工软字幕")
+        # (3) 中文画面字幕严格排在中文听写与非中文人工轨之前，且不被英文自动轨补缺混排
+        subs, label = video.merge_authoritative_subtitles([en_manual], [hard_cn], asr_subs=[asr_cn], soft_en_dicts=[en_auto])
+        self.assertEqual(subs, [hard_cn])
+        self.assertEqual(label, "净化底部硬字幕 OCR")
+        subs, label = video.merge_authoritative_subtitles([en_manual], [vlm_cn], asr_subs=[asr_cn])
+        self.assertEqual(subs, [vlm_cn])
+        self.assertEqual(label, "视觉 API 提取硬字幕")
+        # (4) 中文听写排在中文自动/机翻与非中文轨之前
+        subs, label = video.merge_authoritative_subtitles([en_manual], [], asr_subs=[asr_cn], soft_en_dicts=[auto_cn])
+        self.assertEqual(subs, [asr_cn])
+        self.assertEqual(label, "在线免费 ASR 轮换池")
+        # (5) 中文自动/机翻排在非中文人工轨之前
+        subs, label = video.merge_authoritative_subtitles([en_manual], [], asr_subs=[], soft_en_dicts=[auto_cn])
+        self.assertEqual(subs, [auto_cn])
+        self.assertEqual(label, "平台 AI 软字幕")
+        # (6) 全非中文沿用旧顺序与旧标签；英文听写不得插到中文画面前面
+        subs, label = video.merge_authoritative_subtitles([en_manual], [], asr_subs=[en_asr], soft_en_dicts=[en_auto])
+        self.assertEqual(subs, [en_manual])
+        self.assertEqual(label, "官方人工软字幕")
+        subs, label = video.merge_authoritative_subtitles([en_manual], [hard_cn], asr_subs=[en_asr])
+        self.assertEqual(subs, [hard_cn])
+        self.assertEqual(label, "净化底部硬字幕 OCR")
+
+    def test_alpha8_original_en_four_scenarios(self):
+        mk = self._alpha8_sub
+        en_manual = mk("English manual", "manual", lang="en")
+        en_orig_auto = mk("English original auto", "auto_orig", lang="en-orig")
+        en_mt = mk("English machine translation", "auto_trans", lang="en-zh")
+        en_asr = {"start_sec": 0.0, "end_sec": 1.0, "text": "English ASR result", "source": "asr_pool"}
+        zh_manual = mk("中文字幕", "manual", lang="zh-Hans")
+        zh_asr = {"start_sec": 0.0, "end_sec": 1.0, "text": "中文听写结果", "source": "asr_pool"}
+        local_en = mk("Local English subtitle", "local_upload", lang="")
+        kwargs = {"subtitle_lang_pref": "original_en"}
+        # 本地英文字幕优先于原版人工英文
+        subs, label = video.merge_authoritative_subtitles([local_en], [], asr_subs=[en_asr], soft_en_dicts=[en_manual], audio_is_en=True, **kwargs)
+        self.assertEqual(subs, [local_en])
+        self.assertEqual(label, "官方/外挂软字幕")
+        # audio_is_en True：人工英文 > 英文听写/原语自动 > 英文机翻
+        subs, label = video.merge_authoritative_subtitles([zh_manual], [], asr_subs=[en_asr], soft_en_dicts=[en_manual], audio_is_en=True, **kwargs)
+        self.assertEqual(subs, [en_manual])
+        self.assertEqual(label, "官方人工软字幕")
+        subs, label = video.merge_authoritative_subtitles([en_orig_auto], [], asr_subs=[en_asr], soft_en_dicts=[], audio_is_en=True, **kwargs)
+        self.assertEqual(subs, [en_asr])
+        self.assertEqual(label, "在线免费 ASR 轮换池")
+        subs, label = video.merge_authoritative_subtitles([en_orig_auto], [], asr_subs=[], soft_en_dicts=[en_mt], audio_is_en=True, **kwargs)
+        self.assertEqual(subs, [en_orig_auto])
+        self.assertEqual(label, "平台 AI 软字幕")
+        subs, label = video.merge_authoritative_subtitles([zh_manual], [], asr_subs=[zh_asr], soft_en_dicts=[en_mt], audio_is_en=True, **kwargs)
+        self.assertEqual(subs, [en_mt])
+        self.assertEqual(label, "平台 AI 软字幕")
+        # audio_is_en False：跳过听写，人工英文 > 英文机翻（含 ai-en 归入 auto_trans）
+        subs, label = video.merge_authoritative_subtitles([zh_manual], [], asr_subs=[en_asr], soft_en_dicts=[en_mt], audio_is_en=False, **kwargs)
+        self.assertEqual(subs, [en_mt])
+        self.assertEqual(label, "平台 AI 软字幕")
+        subs, label = video.merge_authoritative_subtitles([en_manual], [], asr_subs=[en_asr], soft_en_dicts=[en_mt], audio_is_en=False, **kwargs)
+        self.assertEqual(subs, [en_manual])
+        self.assertEqual(label, "官方人工软字幕")
+        subs, label = video.merge_authoritative_subtitles([en_orig_auto], [], asr_subs=[en_asr], soft_en_dicts=[], audio_is_en=False, **kwargs)
+        self.assertEqual(subs, [])
+        self.assertEqual(label, "暂无字幕")
+        # audio_is_en None：不丢弃 ai-en（auto_orig），人工英文 > 英文听写 > 英文自动 > 英文机翻
+        subs, label = video.merge_authoritative_subtitles([en_orig_auto], [], asr_subs=[], soft_en_dicts=[en_mt], audio_is_en=None, **kwargs)
+        self.assertEqual(subs, [en_orig_auto])
+        self.assertEqual(label, "平台 AI 软字幕")
+        subs, label = video.merge_authoritative_subtitles([en_orig_auto], [], asr_subs=[en_asr], soft_en_dicts=[], audio_is_en=None, **kwargs)
+        self.assertEqual(subs, [en_asr])
+        self.assertEqual(label, "在线免费 ASR 轮换池")
+        subs, label = video.merge_authoritative_subtitles([en_manual], [], asr_subs=[en_asr], soft_en_dicts=[en_orig_auto], audio_is_en=None, **kwargs)
+        self.assertEqual(subs, [en_manual])
+        self.assertEqual(label, "官方人工软字幕")
+        # 全部英文缺失且存在中文：不静默替换中文
+        subs, label = video.merge_authoritative_subtitles([zh_manual], [], asr_subs=[zh_asr], soft_en_dicts=[], audio_is_en=True, **kwargs)
+        self.assertEqual(subs, [])
+        self.assertEqual(label, "暂无字幕")
+
+    def test_alpha8_source_code_mapping_keeps_legacy_labels(self):
+        cases = {
+            "官方人工软字幕": "manual_soft",
+            "官方/外挂软字幕": "soft_external",
+            "在线免费 ASR 轮换池": "asr",
+            "画面硬字幕优先（AI 软字幕补漏）": "hard_ai_fill",
+            "视觉 API 提取硬字幕": "vlm",
+            "净化底部硬字幕 OCR": "hard_ocr",
+            "画面硬字幕 OCR 拆分": "hard_ocr",
+            "平台 AI 软字幕": "platform_ai",
+            "暂无字幕": "none",
+        }
+        for label, code in cases.items():
+            self.assertEqual(video.resolve_subtitle_source_code(label), code)
+        self.assertEqual(video.resolve_subtitle_source_code("官方人工软字幕", [{"origin": "local_upload", "source": "soft_official", "text": "中文"}]), "soft_external")
+        self.assertEqual(video.resolve_subtitle_source_code("官方人工软字幕", [{"origin": "auto_orig", "source": "soft_ai", "text": "x"}]), "platform_ai")
+        self.assertEqual(video.resolve_subtitle_source_code("平台 AI 软字幕", [{"origin": "auto_trans", "source": "soft_ai", "text": "x"}]), "platform_ai")
+        result = video.merge_authoritative_subtitles([], [])
+        self.assertIsInstance(result, tuple)
+        self.assertEqual(len(result), 2)
+        self.assertEqual(result, ([], "暂无字幕"))
+        manual_cn = {"start_sec": 0.0, "end_sec": 1.0, "text": "中文人工字幕", "source": "soft_official", "origin": "manual"}
+        self.assertEqual(video.merge_authoritative_subtitles([manual_cn], [], soft_is_ai=False)[1], "官方人工软字幕")
+
+    def test_alpha8_local_upload_chinese_skips_asr_and_keeps_origin(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sub = root / "local.srt"
+            sub.write_text("1\n00:00:00,000 --> 00:00:01,000\n本地导入的中文字幕\n", encoding="utf-8")
+            kfs = [video.KeyframeItem(1, 0.5, "0:00", "frame.jpg", 0.1, 100.0, screen_text="画面文字", subtitle_text="")]
+            class FakePool:
+                def available_nodes(self, capability=None):
+                    return [{}] if capability == "asr" else []
+            with patch.object(video, "extract_keyframes", return_value=kfs), \
+                    patch("hatldw.asr_router.transcribe_with_pool", side_effect=AssertionError("local upload must skip ASR")):
+                res = video.run_pipeline(root / "input.mp4", root / "out", sub, ocr_enabled=False, vlm_source="off",
+                                         pool_client=FakePool(), asr_enabled=True, min_blur=0.0,
+                                         subtitle_local_upload=True)
+            self.assertEqual(res["soft_subtitles"][0]["origin"], "local_upload")
+            self.assertEqual(res["soft_subtitles"][0]["source"], "soft_official")
+            self.assertEqual(res["raw_subtitles"][0]["text"], "本地导入的中文字幕")
+            self.assertEqual(res["primary_subtitle_source"], "官方/外挂软字幕")
+            self.assertEqual(res["primary_subtitle_source_code"], "soft_external")
+            self.assertEqual(res["soft_meta"]["subtitle_lang_pref"], "zh_first")
+            self.assertEqual(res["asr"]["status"], "skipped")
+            self.assertEqual(res["soft_subtitles_en"], [])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

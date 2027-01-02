@@ -1267,5 +1267,244 @@ class Preview(unittest.TestCase):
             self.assertTrue((dl / "source.mp4").is_file())
 
 
+    def test_alpha8_pipeline_dual_tracks_original_en_metadata(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            zh = root / "source.zh-Hans.srt"
+            en = root / "source.en-zh.srt"
+            zh.write_text("1\n00:00:00,000 --> 00:00:01,000\n这是中文字幕内容\n", encoding="utf-8")
+            en.write_text("1\n00:00:00,000 --> 00:00:01,000\nThis is the English translation subtitle\n", encoding="utf-8")
+            kfs = [video.KeyframeItem(1, 0.5, "0:00", "frame.jpg", 0.1, 100.0, screen_text="画面文字保留", subtitle_text="")]
+            meta = {"main_origin": "auto_orig", "main_lang": "zh-Hans", "en_origin": "auto_trans", "en_lang": "en-zh",
+                    "audio_is_en": True, "audio_lang": "en"}
+            with patch.object(video, "extract_keyframes", return_value=kfs):
+                res = video.run_pipeline(root / "input.mp4", root / "out", zh, ocr_enabled=False, vlm_source="off",
+                                         asr_enabled=False, min_blur=0.0, sub_path_en=en, soft_meta=meta,
+                                         subtitle_lang_pref="original_en")
+            self.assertEqual([s["text"] for s in res["soft_subtitles"]], ["这是中文字幕内容"])
+            self.assertEqual([s["text"] for s in res["soft_subtitles_en"]], ["This is the English translation subtitle"])
+            self.assertTrue(all(s["origin"] == "auto_orig" and s["source"] == "soft_ai" for s in res["soft_subtitles"]))
+            self.assertTrue(all(s["origin"] == "auto_trans" and s["source"] == "soft_ai" for s in res["soft_subtitles_en"]))
+            self.assertEqual(res["soft_meta"]["main_origin"], "auto_orig")
+            self.assertEqual(res["soft_meta"]["en_origin"], "auto_trans")
+            self.assertTrue(res["soft_meta"]["audio_is_en"])
+            self.assertEqual(res["soft_meta"]["subtitle_lang_pref"], "original_en")
+            self.assertEqual(res["soft_meta"]["subtitle_notice"], "")
+            self.assertEqual(res["raw_subtitles"][0]["text"], "This is the English translation subtitle")
+            self.assertEqual(res["primary_subtitle_source"], "平台 AI 软字幕")
+            self.assertEqual(res["primary_subtitle_source_code"], "platform_ai")
+            tj = json.loads((root / "out" / "timeline.json").read_text(encoding="utf-8"))
+            self.assertEqual(tj["soft_subtitles_en"][0]["origin"], "auto_trans")
+            self.assertEqual(tj["soft_meta"]["en_origin"], "auto_trans")
+            self.assertEqual(tj["primary_subtitle_source_code"], "platform_ai")
+            self.assertEqual(tj["soft_subtitles"][0]["origin"], "auto_orig")
+
+    def test_alpha8_pipeline_original_en_missing_english_notice(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            zh = root / "source.zh-Hans.srt"
+            zh.write_text("1\n00:00:00,000 --> 00:00:01,000\n这是中文字幕内容\n", encoding="utf-8")
+            kfs = [video.KeyframeItem(1, 0.5, "0:00", "frame.jpg", 0.1, 100.0, screen_text="画面文字保留", subtitle_text="")]
+            meta = {"main_origin": "manual", "main_lang": "zh-Hans", "en_origin": "", "en_lang": "",
+                    "audio_is_en": True, "audio_lang": "en"}
+            comments = [video.CommentItem("1", "author", 3, "comment", 0)]
+            with patch.object(video, "extract_keyframes", return_value=kfs):
+                res = video.run_pipeline(root / "input.mp4", root / "out", zh, ocr_enabled=False, vlm_source="off",
+                                         asr_enabled=False, min_blur=0.0, soft_meta=meta, comments=comments,
+                                         subtitle_lang_pref="original_en")
+            self.assertEqual(res["raw_subtitles"], [])
+            self.assertEqual(res["subtitles_count"], 0)
+            self.assertEqual(res["primary_subtitle_source"], "暂无字幕")
+            self.assertEqual(res["primary_subtitle_source_code"], "none")
+            self.assertEqual(res["soft_meta"]["subtitle_notice"], "这个视频没有英文字幕")
+            self.assertEqual(res["soft_subtitles"][0]["origin"], "manual")
+            self.assertTrue(res["keyframes"] and res["keyframes"][0]["screen_text"] == "画面文字保留")
+            self.assertEqual(res["comments_count"], 1)
+            tj = json.loads((root / "out" / "timeline.json").read_text(encoding="utf-8"))
+            self.assertEqual(tj["subtitles"][0]["text"], "这是中文字幕内容")
+            self.assertEqual(tj["soft_meta"]["subtitle_notice"], "这个视频没有英文字幕")
+            self.assertEqual(tj["primary_subtitle_source_code"], "none")
+
+    def test_alpha8_non_chinese_manual_does_not_skip_chinese_asr(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            en = root / "manual.en.srt"
+            en.write_text("1\n00:00:00,000 --> 00:00:01,000\nEnglish manual subtitle\n", encoding="utf-8")
+            kfs = [video.KeyframeItem(1, 0.5, "0:00", "frame.jpg", 0.1, 100.0, screen_text="画面", subtitle_text="")]
+            class FakePool:
+                def available_nodes(self, capability=None):
+                    return [{}] if capability == "asr" else []
+            asr_subs = [{"start_sec": 0.0, "end_sec": 1.0, "text": "中文在线听写结果", "source": "asr_pool"}]
+            meta = {"main_origin": "manual", "main_lang": "en", "audio_is_en": True, "audio_lang": "en"}
+            with patch.object(video, "extract_keyframes", return_value=kfs), \
+                    patch("hatldw.asr_router.transcribe_with_pool", return_value={"ok": True, "subtitles": asr_subs,
+                                                                                 "source": "在线免费 ASR 轮换池"}):
+                res = video.run_pipeline(root / "input.mp4", root / "out", en, ocr_enabled=False, vlm_source="off",
+                                         pool_client=FakePool(), asr_enabled=True, min_blur=0.0, soft_meta=meta)
+            self.assertEqual(res["asr"]["status"], "done")
+            self.assertEqual(res["raw_subtitles"], asr_subs)
+            self.assertEqual(res["primary_subtitle_source"], "在线免费 ASR 轮换池")
+            self.assertEqual(res["primary_subtitle_source_code"], "asr")
+            self.assertEqual(res["soft_subtitles"][0]["origin"], "manual")
+
+    def test_alpha8_manifest_dual_tracks_roundtrip_compat(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(server, "RUNS_DIR", Path(d)):
+            jid = "a" * 12
+            dl = Path(d) / jid / "_dl_tmp"
+            dl.mkdir(parents=True)
+            (dl / "source.mp4").write_bytes(b"v")
+            (dl / "source.zh.srt").write_text("1\n00:00:00,000 --> 00:00:01,000\n中文\n", encoding="utf-8")
+            (dl / "source.en.srt").write_text("1\n00:00:00,000 --> 00:00:01,000\nEnglish\n", encoding="utf-8")
+            meta = {"main_origin": "auto_orig", "main_lang": "zh", "en_origin": "auto_trans", "en_lang": "en-zh",
+                    "audio_is_en": True, "audio_lang": "en", "subtitle_lang_pref": "original_en", "subtitle_notice": ""}
+            server._write_preserved_manifest(Path(d) / jid, "source.mp4", "source.zh.srt", [], {"title": "t"},
+                                             subtitle_file_en="source.en.srt", soft_meta=meta)
+            loaded = server._load_preserved_manifest(jid)
+            self.assertEqual(loaded["subtitle_file"], "source.zh.srt")
+            self.assertEqual(loaded["subtitle_file_en"], "source.en.srt")
+            self.assertEqual(loaded["soft_meta"]["en_origin"], "auto_trans")
+            self.assertEqual(loaded["soft_meta"]["subtitle_lang_pref"], "original_en")
+            old = json.loads((Path(d) / jid / "preserved_manifest.json").read_text(encoding="utf-8"))
+            old.pop("subtitle_file_en")
+            old.pop("soft_meta")
+            (Path(d) / jid / "preserved_manifest.json").write_text(json.dumps(old), encoding="utf-8")
+            loaded_old = server._load_preserved_manifest(jid)
+            self.assertEqual(loaded_old["subtitle_file"], "source.zh.srt")
+            self.assertEqual(loaded_old["subtitle_file_en"], "")
+            self.assertEqual(loaded_old["soft_meta"], {})
+
+    def test_alpha8_reuse_job_carries_dual_tracks_and_origins(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(server, "RUNS_DIR", Path(d)), \
+                patch.dict(server._JOBS, {}, clear=True), patch.object(server, "_REUSE_REFS", {}):
+            src_id, new_id = "9" * 12, "c" * 12
+            src_dir = Path(d) / src_id
+            dl = src_dir / "_dl_tmp"
+            dl.mkdir(parents=True)
+            (dl / "source.mp4").write_bytes(b"video")
+            (dl / "source.zh.srt").write_text("1\n00:00:00,000 --> 00:00:01,000\n中文\n", encoding="utf-8")
+            (dl / "source.en.srt").write_text("1\n00:00:00,000 --> 00:00:01,000\nEnglish\n", encoding="utf-8")
+            meta = {"main_origin": "auto_orig", "main_lang": "zh-Hans", "en_origin": "auto_trans", "en_lang": "en-zh",
+                    "audio_is_en": True, "audio_lang": "en"}
+            server._write_preserved_manifest(src_dir, "source.mp4", "source.zh.srt", [], {"title": "t"},
+                                             subtitle_file_en="source.en.srt", soft_meta=meta)
+            job = self._alpha7_min_job(new_id, status="running", stage=1, percent=20, preserve_media=True,
+                                       reuse_job_id=src_id, has_stage0=True)
+            server._JOBS[new_id] = job
+            seen = {}
+            def fake_pipeline(**kw):
+                seen.update(kw)
+                kw["cancel_event"].set()
+                raise video.JobCancelledError()
+            with patch.object(server, "download_video_with_ytdlp", side_effect=AssertionError("reuse must skip download")), \
+                    patch.object(server, "run_pipeline", side_effect=fake_pipeline):
+                server._run_job(new_id, dict(reuse_job_id=src_id, fps=1.0, diff=0.12, blur=35.0, batch_size=4,
+                                             ocr_device="cpu", use_cls=False, vlm_url="", vlm_key="k",
+                                             vlm_model="m", auto_cleanup_video=True, subtitle_lang_pref="original_en"))
+            self.assertEqual(Path(seen["sub_path"]), dl / "source.zh.srt")
+            self.assertEqual(Path(seen["sub_path_en"]), dl / "source.en.srt")
+            self.assertEqual(seen["soft_meta"]["main_origin"], "auto_orig")
+            self.assertEqual(seen["soft_meta"]["en_origin"], "auto_trans")
+            self.assertEqual(seen["subtitle_lang_pref"], "original_en")
+            self.assertFalse(seen["subtitle_local_upload"])
+            new_manifest = json.loads((Path(d) / new_id / "preserved_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(new_manifest["subtitle_file"], "source.zh.srt")
+            self.assertEqual(new_manifest["subtitle_file_en"], "source.en.srt")
+            self.assertEqual(new_manifest["soft_meta"]["en_origin"], "auto_trans")
+            self.assertEqual(new_manifest["media_job_id"], src_id)
+
+    def test_alpha8_download_manifest_carries_dual_tracks(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(server, "RUNS_DIR", Path(d)), \
+                patch.dict(server._JOBS, {}, clear=True):
+            jid = "d" * 12
+            job = self._alpha7_min_job(jid, status="running", stage=0, percent=1, preserve_media=True)
+            server._JOBS[jid] = job
+            def fake_download(url, out_dir, **kw):
+                dl = Path(out_dir) / "_dl_tmp"
+                dl.mkdir(parents=True, exist_ok=True)
+                vp = dl / "source.mp4"
+                vp.write_bytes(b"fake-video")
+                zh = dl / "source.zh-Hans.srt"
+                zh.write_text("1\n00:00:00,000 --> 00:00:01,000\n中文\n", encoding="utf-8")
+                en = dl / "source.en.srt"
+                en.write_text("1\n00:00:00,000 --> 00:00:01,000\nEnglish\n", encoding="utf-8")
+                return {"dl_dir": dl, "video_path": vp, "sub_path": zh, "sub_path_en": en, "aid": 1,
+                        "stage0_sec": 0.2, "audio_is_en": None, "audio_lang": "",
+                        "soft_meta": {"main_origin": "auto_orig", "main_lang": "zh-Hans",
+                                       "en_origin": "auto_trans", "en_lang": "en-zh", "audio_is_en": None, "audio_lang": ""},
+                        "source_meta": {"title": "demo", "uploader": "up", "url": "https://www.bilibili.com/video/BV1JE411F741"}}
+            def fake_pipeline(**kw):
+                kw["cancel_event"].set()
+                raise video.JobCancelledError()
+            with patch.object(server, "download_video_with_ytdlp", side_effect=fake_download), \
+                    patch.object(server, "fetch_bilibili_hot_comments", return_value=([], 0.0, "")), \
+                    patch.object(server, "run_pipeline", side_effect=fake_pipeline):
+                server._run_job(jid, dict(video_url="https://www.bilibili.com/video/BV1JE411F741", quality="720p",
+                                          browser_cookies="none", fps=1.0, diff=0.12, blur=35.0, batch_size=4,
+                                          ocr_device="cpu", use_cls=False, vlm_url="", vlm_key="lm-studio",
+                                          vlm_model="qwen", auto_cleanup_video=True))
+            manifest = json.loads((Path(d) / jid / "preserved_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["subtitle_file"], "source.zh-Hans.srt")
+            self.assertEqual(manifest["subtitle_file_en"], "source.en.srt")
+            self.assertEqual(manifest["soft_meta"]["main_origin"], "auto_orig")
+            self.assertEqual(manifest["soft_meta"]["en_origin"], "auto_trans")
+
+    def test_alpha8_reextract_modes_preserve_dual_tracks_and_origins(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(server, "RUNS_DIR", Path(d)), \
+                patch.dict(server._JOBS, {}, clear=True):
+            jid = "e" * 12
+            out = Path(d) / jid
+            out.mkdir(parents=True)
+            zh = {"start_sec": 0.0, "end_sec": 1.0, "start_str": "0:00", "end_str": "0:01", "text": "中文字幕",
+                  "source": "soft_ai", "origin": "auto_orig", "lang": "zh-Hans"}
+            en = {"start_sec": 0.0, "end_sec": 1.0, "start_str": "0:00", "end_str": "0:01", "text": "English subtitle",
+                  "source": "soft_ai", "origin": "auto_trans", "lang": "en-zh"}
+            meta = {"main_origin": "auto_orig", "main_lang": "zh-Hans", "en_origin": "auto_trans", "en_lang": "en-zh",
+                    "audio_is_en": True, "audio_lang": "en", "subtitle_lang_pref": "original_en", "subtitle_notice": ""}
+            timeline = {"version": "0.1.3-alpha.7", "source_meta": {"url": "https://www.bilibili.com/video/BV1JE411F741", "title": "t"},
+                        "video": "video.mp4", "sub_band": [0.82, 0.98], "primary_subtitle_source": "平台 AI 软字幕",
+                        "keyframes": [], "subtitles": [], "soft_subtitles": [zh], "soft_subtitles_en": [en],
+                        "soft_meta": meta, "hard_subtitles": [], "asr_subtitles": [], "raw_subtitles": [en],
+                        "polished_subtitles": [], "comments": []}
+            (out / "timeline.json").write_text(json.dumps(timeline, ensure_ascii=False), encoding="utf-8")
+            code, _, data = self.request(f"/api/jobs/{jid}/reextract-subtitles", {"mode": "hard_resplit"})
+            payload = json.loads(data)
+            self.assertEqual(code, 200, payload)
+            self.assertEqual(payload["soft_subtitles_en"][0]["origin"], "auto_trans")
+            self.assertEqual(payload["soft_subtitles"][0]["origin"], "auto_orig")
+            self.assertEqual(payload["raw_subtitles"][0]["text"], "English subtitle")
+            self.assertEqual(payload["primary_subtitle_source_code"], "platform_ai")
+            tj = json.loads((out / "timeline.json").read_text(encoding="utf-8"))
+            self.assertEqual(tj["soft_subtitles_en"][0]["origin"], "auto_trans")
+            self.assertEqual(tj["soft_meta"]["subtitle_lang_pref"], "original_en")
+            self.assertEqual(tj["primary_subtitle_source_code"], "platform_ai")
+            zh2 = [{"start_sec": 0.0, "end_sec": 1.0, "start_str": "0:00", "end_str": "0:01", "text": "重拉中文字幕",
+                    "source": "soft_ai", "origin": "auto_orig", "lang": "zh-Hans"}]
+            en2 = [{"start_sec": 0.0, "end_sec": 1.0, "start_str": "0:00", "end_str": "0:01", "text": "Refetched English subtitle",
+                    "source": "soft_ai", "origin": "auto_trans", "lang": "en-zh"}]
+            def fake_fetch(url, out_dir, browser_cookies="none", cookies_file="", result_out=None, **kw):
+                new_meta = dict(meta, main_lang="zh-Hans", en_lang="en-zh")
+                if isinstance(result_out, dict):
+                    result_out.update({"soft_subtitles": zh2, "soft_subtitles_en": en2, "soft_meta": new_meta, "note": "ok"})
+                return zh2, "ok"
+            with patch.object(server, "fetch_soft_subtitles_only", side_effect=fake_fetch):
+                code, _, data = self.request(f"/api/jobs/{jid}/reextract-subtitles", {"mode": "soft"})
+            payload = json.loads(data)
+            self.assertEqual(code, 200, payload)
+            self.assertEqual(payload["soft_subtitles"][0]["origin"], "auto_orig")
+            self.assertEqual(payload["soft_subtitles_en"][0]["text"], "Refetched English subtitle")
+            self.assertEqual(payload["soft_subtitles_en"][0]["origin"], "auto_trans")
+            tj = json.loads((out / "timeline.json").read_text(encoding="utf-8"))
+            self.assertEqual(tj["soft_subtitles_en"][0]["origin"], "auto_trans")
+            self.assertEqual(tj["soft_meta"]["subtitle_lang_pref"], "original_en")
+            code, _, data = self.request(f"/api/jobs/{jid}/reextract-subtitles", {"mode": "polish", "source": "soft", "use_ai_polish": False})
+            payload = json.loads(data)
+            self.assertEqual(code, 200, payload)
+            self.assertEqual(payload["soft_subtitles_en"][0]["origin"], "auto_trans")
+            self.assertEqual(payload["soft_subtitles"][0]["origin"], "auto_orig")
+            tj = json.loads((out / "timeline.json").read_text(encoding="utf-8"))
+            self.assertEqual(tj["soft_subtitles_en"][0]["origin"], "auto_trans")
+            self.assertEqual(tj["soft_meta"]["subtitle_lang_pref"], "original_en")
+
+
 if __name__=="__main__":
     unittest.main()

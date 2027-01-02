@@ -67,6 +67,7 @@ from hatldw.video_intel_extract import (
     JobCancelledError,
     KeyframeItem,
     SubtitleItem,
+    build_soft_meta,
     chrome_cookies_to_netscape,
     default_ocr_device,
     download_video_with_ytdlp,
@@ -81,6 +82,7 @@ from hatldw.video_intel_extract import (
     merge_authoritative_subtitles,
     normalize_video_url,
     polish_subtitles_with_ai,
+    resolve_subtitle_source_code,
     run_pipeline,
     scan_local_cookie_files,
     scan_local_models,
@@ -117,6 +119,7 @@ ALLOWED_VLM_MODES = {"standard", "accessible_ad"}
 ALLOWED_VLM_SOURCES = {"pool", "manual", "off"}
 ALLOWED_COMMENT_SORTS = {"hot", "replies", "likes"}
 ALLOWED_SUB_PRIORITIES = {"hard_first", "soft_first"}
+ALLOWED_SUB_LANG_PREFS = {"zh_first", "original_en"}
 ALLOWED_EXPORT_MODES = {"compact", "full"}
 GENERIC_BLOCKED_PATH_PARTS = {".secrets", "token.json", "auth.json", ".env", "credentials.json", "client_secret.json"}
 BLOCKED_PATHS_FILE = BASE_DIR / "blocked_paths.local.json"
@@ -248,6 +251,8 @@ def _load_preserved_manifest(job_id: str) -> dict[str, Any] | None:
     if not video_file:
         return None
     subtitle_file = _safe_media_relname(data.get("subtitle_file"), ALLOWED_SUB_EXTS) if data.get("subtitle_file") else ""
+    subtitle_file_en = _safe_media_relname(data.get("subtitle_file_en"), ALLOWED_SUB_EXTS) if data.get("subtitle_file_en") else ""
+    soft_meta = data.get("soft_meta") if isinstance(data.get("soft_meta"), dict) else {}
     media_job_id = str(data.get("media_job_id") or job_id)
     if not _JOB_ID_RE.fullmatch(media_job_id):
         return None
@@ -256,6 +261,8 @@ def _load_preserved_manifest(job_id: str) -> dict[str, Any] | None:
         return None
     if subtitle_file and not (media_dir / subtitle_file).is_file():
         subtitle_file = ""
+    if subtitle_file_en and not (media_dir / subtitle_file_en).is_file():
+        subtitle_file_en = ""
     try:
         created_at_ms = int(data.get("created_at_ms") or 0)
     except (TypeError, ValueError):
@@ -263,18 +270,22 @@ def _load_preserved_manifest(job_id: str) -> dict[str, Any] | None:
     comments = data.get("comments") if isinstance(data.get("comments"), list) else []
     source_meta = data.get("source_meta") if isinstance(data.get("source_meta"), dict) else {}
     return {
-        "video_file": video_file, "subtitle_file": subtitle_file, "media_job_id": media_job_id,
+        "video_file": video_file, "subtitle_file": subtitle_file, "subtitle_file_en": subtitle_file_en,
+        "soft_meta": soft_meta, "media_job_id": media_job_id,
         "media_dir": media_dir, "created_at_ms": created_at_ms, "comments": comments, "source_meta": source_meta,
     }
 
 
 def _write_preserved_manifest(job_dir: Path, video_file: str, subtitle_file: str, comments: list[Any],
-                              source_meta: dict[str, Any] | None, media_job_id: str = "") -> None:
+                              source_meta: dict[str, Any] | None, media_job_id: str = "",
+                              subtitle_file_en: str = "", soft_meta: dict[str, Any] | None = None) -> None:
     """原子写入保留素材清单；复用链（media_job_id）指向源目录并续期源清单。"""
     job_dir.mkdir(parents=True, exist_ok=True)
     manifest: dict[str, Any] = {
         "video_file": video_file,
         "subtitle_file": subtitle_file,
+        "subtitle_file_en": subtitle_file_en,
+        "soft_meta": soft_meta or {},
         "comments": comments,
         "source_meta": source_meta or {},
         "created_at_ms": _now_epoch_ms(),
@@ -424,7 +435,14 @@ def _run_job(job_id: str, params: dict[str, Any]) -> None:
         _append_log(job_id, event["stage"], pct, event["message"])
 
     video_path: Path | None = None
-    sub_path: Path | None = params.get("sub_path")
+    local_sub_path: Path | None = params.get("sub_path")
+    sub_path: Path | None = local_sub_path
+    sub_path_en: Path | None = None
+    soft_meta_in: dict[str, Any] = {}
+    subtitle_local_upload = bool(local_sub_path)
+    if local_sub_path:
+        soft_meta_in = {"main_origin": "local_upload", "main_lang": ""}
+    manifest_soft_meta: dict[str, Any] = dict(soft_meta_in)
     source_meta: dict[str, Any] | None = None
     comments_list: list[CommentItem] = []
     comment_note = ""
@@ -439,8 +457,11 @@ def _run_job(job_id: str, params: dict[str, Any]) -> None:
                 raise RuntimeError("保留素材不存在或已过期")
             media_dir: Path = reused_manifest["media_dir"]
             video_path = media_dir / reused_manifest["video_file"]
-            if reused_manifest["subtitle_file"]:
-                sub_path = media_dir / reused_manifest["subtitle_file"]
+            sub_path = media_dir / reused_manifest["subtitle_file"] if reused_manifest["subtitle_file"] else None
+            sub_path_en = media_dir / reused_manifest["subtitle_file_en"] if reused_manifest["subtitle_file_en"] else None
+            soft_meta_in = dict(reused_manifest.get("soft_meta") or {})
+            subtitle_local_upload = str(soft_meta_in.get("main_origin") or "") == "local_upload"
+            manifest_soft_meta = dict(soft_meta_in)
             source_meta = dict(reused_manifest.get("source_meta") or {}) or None
             if params.get("fallback_title") and source_meta is not None and not source_meta.get("title"):
                 source_meta["title"] = params["fallback_title"]
@@ -468,8 +489,23 @@ def _run_job(job_id: str, params: dict[str, Any]) -> None:
             dl_dir = dl["dl_dir"]
             video_path = dl["video_path"]
             stage0_sec = float(dl.get("stage0_sec") or 0.0)
-            if dl.get("sub_path") is not None:
-                sub_path = dl["sub_path"]
+            dl_meta = dict(dl.get("soft_meta") or {})
+            if local_sub_path is not None:
+                sub_path = local_sub_path
+                subtitle_local_upload = True
+                sub_path_en = dl.get("sub_path_en")
+                soft_meta_in = {
+                    "main_origin": "local_upload", "main_lang": "",
+                    "en_lang": dl_meta.get("en_lang", ""), "en_origin": dl_meta.get("en_origin", ""),
+                    "en_source": dl_meta.get("en_source", ""),
+                    "audio_is_en": dl_meta.get("audio_is_en"), "audio_lang": dl_meta.get("audio_lang", ""),
+                }
+            else:
+                sub_path = dl.get("sub_path") if dl.get("sub_path") is not None else sub_path
+                sub_path_en = dl.get("sub_path_en")
+                soft_meta_in = dl_meta
+                subtitle_local_upload = False
+            manifest_soft_meta = dict(soft_meta_in)
             source_meta = dl.get("source_meta")
             stage0_done = bool(video_path is not None and dl_dir is not None and Path(video_path).is_file())
             if params.get("fallback_title") and source_meta and not source_meta.get("title"):
@@ -517,6 +553,10 @@ def _run_job(job_id: str, params: dict[str, Any]) -> None:
             stage0_sec=stage0_sec,
             comment_sec=comment_sec,
             subtitle_priority=params.get("subtitle_priority", "hard_first"),
+            subtitle_lang_pref=params.get("subtitle_lang_pref", "zh_first"),
+            sub_path_en=sub_path_en,
+            soft_meta=soft_meta_in,
+            subtitle_local_upload=subtitle_local_upload,
             dedup_rolling_subs=params.get("dedup_rolling_subs", True),
             remove_watermarks=params.get("remove_watermarks", True),
             corner_pixel_mask=params.get("corner_pixel_mask", True),
@@ -533,6 +573,7 @@ def _run_job(job_id: str, params: dict[str, Any]) -> None:
             local_vlm_block_reason=str(gate["local_vlm_block_reason"]),
             game_coexist=bool(gate["game_coexist"]),
         )
+        manifest_soft_meta = dict(res.get("soft_meta") or soft_meta_in or {})
         keyframes_ui = []
         for kf in res["keyframes"]:
             fname = Path(kf["frame_path"]).name
@@ -567,12 +608,16 @@ def _run_job(job_id: str, params: dict[str, Any]) -> None:
                 "vision": res["vision"],
                 "subtitles_count": res["subtitles_count"],
                 "soft_subtitles": res.get("soft_subtitles") or [],
+                "soft_subtitles_en": res.get("soft_subtitles_en") or [],
+                "soft_meta": res.get("soft_meta") or {},
                 "hard_subtitles": res.get("hard_subtitles") or [],
                 "asr_subtitles": res.get("asr_subtitles") or [],
                 "asr": res.get("asr") or {},
                 "raw_subtitles": res.get("raw_subtitles") or [],
                 "polished_subtitles": res.get("polished_subtitles") or [],
                 "primary_subtitle_source": res.get("primary_subtitle_source") or "暂无字幕",
+                "primary_subtitle_source_code": res.get("primary_subtitle_source_code") or resolve_subtitle_source_code(
+                    res.get("primary_subtitle_source") or "暂无字幕", res.get("raw_subtitles") or []),
                 "sub_band": res.get("sub_band") or list(HARD_SUB_BAND),
                 "comments": res.get("comments") or [],
                 "comments_count": res.get("comments_count", 0),
@@ -626,21 +671,32 @@ def _run_job(job_id: str, params: dict[str, Any]) -> None:
                     _write_preserved_manifest(
                         RUNS_DIR / job_id, reused_manifest["video_file"], reused_manifest["subtitle_file"],
                         [asdict(c) for c in comments_list], source_meta, reused_manifest["media_job_id"],
+                        subtitle_file_en=reused_manifest.get("subtitle_file_en", ""),
+                        soft_meta=manifest_soft_meta or reused_manifest.get("soft_meta") or {},
                     )
                     preserved_ok = True
                 elif stage0_done and dl_dir is not None and video_path is not None and dl_dir.is_dir() and video_path.is_file():
                     video_rel = video_path.resolve().relative_to(dl_dir.resolve()).as_posix()
                     sub_rel = ""
-                    if sub_path is not None and Path(sub_path).is_file():
+                    sub_rel_en = ""
+                    for _p, _is_en in ((sub_path, False), (sub_path_en, True)):
+                        if _p is None or not Path(_p).is_file():
+                            continue
                         try:
-                            sub_rel = Path(sub_path).resolve().relative_to(dl_dir.resolve()).as_posix()
+                            _rel = Path(_p).resolve().relative_to(dl_dir.resolve()).as_posix()
                         except ValueError:
-                            sub_rel = ""
+                            continue
+                        if _is_en:
+                            sub_rel_en = _rel
+                        else:
+                            sub_rel = _rel
                     video_name = _safe_media_relname(video_rel, ALLOWED_VIDEO_EXTS)
                     sub_name = _safe_media_relname(sub_rel, ALLOWED_SUB_EXTS) if sub_rel else ""
+                    sub_name_en = _safe_media_relname(sub_rel_en, ALLOWED_SUB_EXTS) if sub_rel_en else ""
                     if video_name:
                         _write_preserved_manifest(
-                            out_dir, video_name, sub_name, [asdict(c) for c in comments_list], source_meta
+                            out_dir, video_name, sub_name, [asdict(c) for c in comments_list], source_meta,
+                            subtitle_file_en=sub_name_en, soft_meta=manifest_soft_meta or soft_meta_in,
                         )
                         preserved_ok = True
             except (OSError, ValueError):
@@ -911,6 +967,9 @@ def parse_common_params(body: dict[str, Any], remote: bool = False) -> dict[str,
     subtitle_priority = str(body.get("subtitle_priority") or "hard_first").strip().lower()
     if subtitle_priority not in ALLOWED_SUB_PRIORITIES:
         subtitle_priority = "hard_first"
+    subtitle_lang_pref = str(body.get("subtitle_lang_pref") or "zh_first").strip().lower()
+    if subtitle_lang_pref not in ALLOWED_SUB_LANG_PREFS:
+        subtitle_lang_pref = "zh_first"
     export_mode = str(body.get("export_mode") or "compact").strip().lower()
     if export_mode not in ALLOWED_EXPORT_MODES:
         export_mode = "compact"
@@ -950,6 +1009,7 @@ def parse_common_params(body: dict[str, Any], remote: bool = False) -> dict[str,
         "vlm_no_think": bool(body.get("vlm_no_think", True)),
         "vlm_source": vlm_source,
         "subtitle_priority": subtitle_priority,
+        "subtitle_lang_pref": subtitle_lang_pref,
         "dedup_rolling_subs": bool(body.get("dedup_rolling_subs", True)),
         "remove_watermarks": bool(body.get("remove_watermarks", True)),
         "corner_pixel_mask": bool(body.get("corner_pixel_mask", True)),
@@ -961,6 +1021,9 @@ def parse_common_params(body: dict[str, Any], remote: bool = False) -> dict[str,
         "game_coexist": bool(gate["game_coexist"]),
     }
     return params
+
+
+_parse_common_params = parse_common_params
 
 
 class HaTldwHTTPServer(ThreadingHTTPServer):
@@ -1687,6 +1750,14 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
                         }
                         for s in tdata["subtitles"]
                     ]
+                soft_en_list = list(tdata.get("soft_subtitles_en") or [])
+                soft_meta_prior = dict(tdata.get("soft_meta") or {})
+                lang_pref = str(soft_meta_prior.get("subtitle_lang_pref") or "zh_first").strip().lower()
+                if lang_pref not in ALLOWED_SUB_LANG_PREFS:
+                    lang_pref = "zh_first"
+                audio_is_en = soft_meta_prior.get("audio_is_en")
+                if audio_is_en not in (True, False, None):
+                    audio_is_en = None
                 hard_list = list(tdata.get("hard_subtitles") or [])
                 asr_list = list(tdata.get("asr_subtitles") or [])
                 polished_list = list(tdata.get("polished_subtitles") or [])
@@ -1702,18 +1773,24 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
                         return
                     cookies_file = str(body.get("cookies_file") or "").strip()
                     browser_cookies = str(body.get("browser_cookies") or "none").strip().lower()
+                    tracks_out: dict[str, Any] = {}
                     new_soft, note = fetch_soft_subtitles_only(
                         src_url,
                         out_dir,
                         browser_cookies=browser_cookies,
                         cookies_file=cookies_file,
+                        result_out=tracks_out,
                     )
                     if not new_soft:
                         # 失败保留既有字幕不销毁
                         self._send_json({"ok": False, "error": note, "preserved": True}, status=200)
                         return
                     soft_list = new_soft
-                    primary_source = "官方/外挂软字幕"
+                    if tracks_out:
+                        soft_en_list = list(tracks_out.get("soft_subtitles_en") or [])
+                        new_meta = dict(tracks_out.get("soft_meta") or {})
+                        soft_meta_prior = new_meta
+                        audio_is_en = new_meta.get("audio_is_en") if new_meta.get("audio_is_en") in (True, False, None) else None
                     polished_list = []
 
                 elif mode == "hard_resplit":
@@ -1751,7 +1828,16 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
 
                 soft_is_ai_flag = bool(soft_list) and all(str(s.get("source") or "") == "soft_ai" for s in soft_list)
                 raw_primary, primary_source = merge_authoritative_subtitles(
-                    soft_list, hard_list, soft_is_ai=soft_is_ai_flag, subtitle_priority="hard_first", asr_subs=asr_list
+                    soft_list, hard_list, soft_is_ai=soft_is_ai_flag, subtitle_priority="hard_first", asr_subs=asr_list,
+                    soft_en_dicts=soft_en_list, subtitle_lang_pref=lang_pref, audio_is_en=audio_is_en,
+                )
+                soft_meta_out = build_soft_meta(
+                    soft_list, soft_en_list, audio_is_en=audio_is_en,
+                    audio_lang=str(soft_meta_prior.get("audio_lang") or ""), subtitle_lang_pref=lang_pref,
+                    primary_subs=raw_primary, prior=soft_meta_prior,
+                )
+                primary_source_code = resolve_subtitle_source_code(
+                    primary_source, raw_primary, origin=str(soft_meta_out.get("main_origin") or ""),
                 )
                 sub_items = [
                     SubtitleItem(float(s.get("start_sec", 0.0)), float(s.get("end_sec", 0.0)), str(s.get("text") or ""))
@@ -1773,6 +1859,10 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
                     polished_subtitles=polished_list or None,
                     subtitle_source_label=primary_source,
                     sub_band=sub_band,
+                    soft_subtitles=soft_list,
+                    soft_subtitles_en=soft_en_list,
+                    soft_meta=soft_meta_out,
+                    subtitle_lang_pref=lang_pref,
                 )
                 kfs_ui = []
                 for kf in kfs_objs:
@@ -1792,6 +1882,9 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
                         job["result"]["polished_subtitles"] = polished_list
                         job["result"]["subtitles_count"] = len(polished_list or raw_primary)
                         job["result"]["primary_subtitle_source"] = primary_source
+                        job["result"]["primary_subtitle_source_code"] = primary_source_code
+                        job["result"]["soft_subtitles_en"] = soft_en_list
+                        job["result"]["soft_meta"] = soft_meta_out
                         job["result"]["sub_band"] = [round(sub_band[0], 3), round(sub_band[1], 3)]
                         job["result"]["markdown"] = md_text
                 _append_log(job_id, 4, 100, note)
@@ -1801,11 +1894,14 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
                         "mode": mode,
                         "note": note,
                         "soft_subtitles": soft_list,
+                        "soft_subtitles_en": soft_en_list,
+                        "soft_meta": soft_meta_out,
                         "hard_subtitles": hard_list,
                         "asr_subtitles": asr_list,
                         "raw_subtitles": raw_primary,
                         "polished_subtitles": polished_list,
                         "primary_subtitle_source": primary_source,
+                        "primary_subtitle_source_code": primary_source_code,
                         "sub_band": [round(sub_band[0], 3), round(sub_band[1], 3)],
                         "keyframes": kfs_ui,
                         "markdown": md_text,
@@ -1890,6 +1986,11 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
                     for kf in (tdata.get("keyframes") or [])
                 ]
                 soft_list = list(tdata.get("soft_subtitles") or [])
+                soft_en_list = list(tdata.get("soft_subtitles_en") or [])
+                soft_meta_prior = dict(tdata.get("soft_meta") or {})
+                lang_pref = str(soft_meta_prior.get("subtitle_lang_pref") or "zh_first").strip().lower()
+                if lang_pref not in ALLOWED_SUB_LANG_PREFS:
+                    lang_pref = "zh_first"
                 sub_items = [
                     SubtitleItem(float(s.get("start_sec", 0.0)), float(s.get("end_sec", 0.0)), str(s.get("text") or ""))
                     for s in soft_list
@@ -1907,6 +2008,10 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
                     polished_subtitles=tdata.get("polished_subtitles") or None,
                     subtitle_source_label=str(tdata.get("primary_subtitle_source") or ""),
                     sub_band=(float(sb_raw[0]), float(sb_raw[1])),
+                    soft_subtitles=soft_list,
+                    soft_subtitles_en=soft_en_list,
+                    soft_meta=soft_meta_prior,
+                    subtitle_lang_pref=lang_pref,
                 )
                 comments_dicts = [json.loads(json.dumps(c.__dict__, ensure_ascii=False)) for c in comments_objs]
                 with _JOBS_LOCK:

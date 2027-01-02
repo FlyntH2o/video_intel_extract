@@ -1289,15 +1289,204 @@ def _is_ui_chrome_text(txt: str) -> bool:
     return False
 
 
-def merge_authoritative_subtitles(
-    soft_dicts: list[dict[str, Any]],
-    hard_subs: list[dict[str, Any]],
-    soft_is_ai: bool = False,
-    subtitle_priority: str = "hard_first",
-    asr_subs: list[dict[str, Any]] | None = None,
-) -> tuple[list[dict[str, Any]], str]:
-    """字幕最终优先级锁死：人工官方软字幕 ＞ 在线 ASR 轮换池 ＞ 净化底部硬字幕 ＞ 平台 AI 软字幕。"""
-    asr_list = list(asr_subs or [])
+SUBTITLE_LANG_PREFS = ("zh_first", "original_en")
+SUBTITLE_ORIGINS = ("manual", "auto_orig", "auto_trans", "local_upload")
+SUBTITLE_NOTICE_NO_EN = "这个视频没有英文字幕"
+_SUBTITLE_SINGLE_LANG_RE = re.compile(
+    r"^(?:zh(?:-(?:hans|hant|cn|tw|hk|sg))?(?:-(?:cn|tw|hk|sg))?|en(?:-(?:us|gb|au|ca|in|ie|nz|za|ph))?)$"
+)
+_HAN_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+_KANA_RE = re.compile(r"[\u3040-\u30ff\u31f0-\u31ff]")
+_LATIN_RE = re.compile(r"[A-Za-z]")
+
+
+def _normalize_subtitle_lang_pref(pref: Any) -> str:
+    value = str(pref or "zh_first").strip().lower()
+    return value if value in SUBTITLE_LANG_PREFS else "zh_first"
+
+
+def _normalize_subtitle_origin(origin: Any) -> str:
+    value = str(origin or "").strip()
+    return value if value in SUBTITLE_ORIGINS else ""
+
+
+def _origin_to_source(origin: str) -> str:
+    return "soft_ai" if origin in ("auto_orig", "auto_trans") else "soft_official"
+
+
+def _subtitle_script_stats(subs: Any) -> tuple[int, int, int, int, int, int]:
+    lines: list[str] = []
+    for sub in subs or []:
+        text = str(sub.get("text") or "") if isinstance(sub, dict) else str(getattr(sub, "text", "") or "")
+        lines.extend(line.strip() for line in text.splitlines() if line.strip())
+    total = len(lines)
+    han = sum(len(_HAN_RE.findall(line)) for line in lines)
+    kana = sum(len(_KANA_RE.findall(line)) for line in lines)
+    latin = sum(len(_LATIN_RE.findall(line)) for line in lines)
+    han_lines = sum(1 for line in lines if _HAN_RE.search(line))
+    latin_lines = sum(1 for line in lines if _LATIN_RE.search(line))
+    return total, han, kana, latin, han_lines, latin_lines
+
+
+def _is_chinese_subtitles(subs: Any) -> bool:
+    """有效非空字幕行中汉字占比达标才算中文；假名多于汉字的日文轨道不算。"""
+    total, han, kana, latin, han_lines, _ = _subtitle_script_stats(subs)
+    if total == 0 or han == 0 or kana > han:
+        return False
+    if han_lines / float(total) < 0.3:
+        return False
+    return han / float(max(1, han + latin)) >= 0.15
+
+
+def _is_english_subtitles(subs: Any) -> bool:
+    """有效非空字幕行中拉丁字母占主导才算英文。"""
+    total, han, kana, latin, _, latin_lines = _subtitle_script_stats(subs)
+    if total == 0 or latin == 0:
+        return False
+    if han > latin or kana > latin:
+        return False
+    return latin_lines / float(total) >= 0.4
+
+
+def _subtitle_track_identity(subs: list[dict[str, Any]] | None) -> tuple[str, str, str]:
+    lang = ""
+    source = ""
+    for sub in subs or []:
+        if isinstance(sub, dict):
+            if not lang:
+                lang = str(sub.get("lang") or "").strip()
+            if not source:
+                source = str(sub.get("source") or "").strip()
+    for sub in subs or []:
+        origin = _normalize_subtitle_origin(sub.get("origin")) if isinstance(sub, dict) else ""
+        if origin:
+            return lang, origin, source or _origin_to_source(origin)
+    if source == "soft_ai":
+        return lang, "auto_orig", "soft_ai"
+    return lang, "", source
+
+
+def build_soft_meta(
+    soft_dicts: list[dict[str, Any]] | None,
+    soft_en_dicts: list[dict[str, Any]] | None = None,
+    *,
+    audio_is_en: bool | None = None,
+    audio_lang: str = "",
+    subtitle_lang_pref: str = "zh_first",
+    primary_subs: list[dict[str, Any]] | None = None,
+    prior: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    main_lang, main_origin, main_source = _subtitle_track_identity(soft_dicts)
+    en_lang, en_origin, en_source = _subtitle_track_identity(soft_en_dicts)
+    prior_meta = prior or {}
+    if not main_origin:
+        main_origin = _normalize_subtitle_origin(prior_meta.get("main_origin"))
+    if not en_origin:
+        en_origin = _normalize_subtitle_origin(prior_meta.get("en_origin"))
+    if not main_lang:
+        main_lang = str(prior_meta.get("main_lang") or "")
+    if not en_lang:
+        en_lang = str(prior_meta.get("en_lang") or "")
+    if main_origin and not main_source:
+        main_source = _origin_to_source(main_origin)
+    if en_origin and not en_source:
+        en_source = _origin_to_source(en_origin)
+    pref = _normalize_subtitle_lang_pref(subtitle_lang_pref or prior_meta.get("subtitle_lang_pref"))
+    notice = SUBTITLE_NOTICE_NO_EN if pref == "original_en" and not primary_subs else ""
+    return {
+        "main_lang": main_lang, "main_origin": main_origin, "main_source": main_source,
+        "lang": main_lang, "origin": main_origin,
+        "en_lang": en_lang, "en_origin": en_origin, "en_source": en_source,
+        "lang_en": en_lang, "origin_en": en_origin,
+        "audio_is_en": audio_is_en, "audio_lang": str(audio_lang or ""),
+        "subtitle_lang_pref": pref, "subtitle_notice": notice,
+    }
+
+
+_SUBTITLE_SOURCE_CODES = {
+    "官方人工软字幕": "manual_soft",
+    "官方/外挂软字幕": "soft_external",
+    "在线免费 ASR 轮换池": "asr",
+    "画面硬字幕优先（AI 软字幕补漏）": "hard_ai_fill",
+    "视觉 API 提取硬字幕": "vlm",
+    "净化底部硬字幕 OCR": "hard_ocr",
+    "画面硬字幕 OCR 拆分": "hard_ocr",
+    "平台 AI 软字幕": "platform_ai",
+    "暂无字幕": "none",
+}
+
+
+def resolve_subtitle_source_code(label: str, subs: list[dict[str, Any]] | None = None, origin: str = "",
+                                 source: str = "", **_: Any) -> str:
+    """旧中文标签 → 标准来源码；新数据优先按字幕行的 origin/source 校正软字幕来源。"""
+    if isinstance(subs, str):
+        origin, subs = subs, None
+    text = str(label or "").strip()
+    code = _SUBTITLE_SOURCE_CODES.get(text, "")
+    if not code:
+        if "人工软字幕" in text:
+            code = "manual_soft"
+        elif "外挂软字幕" in text:
+            code = "soft_external"
+        elif "ASR" in text:
+            code = "asr"
+        elif "硬字幕" in text and "补漏" in text:
+            code = "hard_ai_fill"
+        elif "硬字幕" in text and ("VLM" in text or "视觉" in text):
+            code = "vlm"
+        elif "硬字幕" in text:
+            code = "hard_ocr"
+        elif "平台 AI" in text:
+            code = "platform_ai"
+        elif "暂无" in text:
+            code = "none"
+    if code in ("asr", "hard_ai_fill", "vlm", "hard_ocr"):
+        return code
+    items = [s for s in (subs or []) if isinstance(s, dict)]
+    if not items:
+        return code or "none"
+    origins = {str(s.get("origin") or "").strip() for s in items}
+    sources = {str(s.get("source") or "").strip() for s in items}
+    if origin:
+        origins.add(str(origin).strip())
+    if source:
+        sources.add(str(source).strip())
+    if "local_upload" in origins:
+        return "soft_external"
+    if "soft_ai" in sources or (origins & {"auto_orig", "auto_trans"}):
+        return "platform_ai"
+    if "manual" in origins:
+        return "manual_soft"
+    return code or "none"
+
+
+def _sub_sig(s: dict[str, Any]) -> tuple[Any, ...]:
+    def _f(v: Any) -> float:
+        try:
+            return round(float(v or 0.0), 2)
+        except (TypeError, ValueError):
+            return 0.0
+    return (_f(s.get("start_sec")), _f(s.get("end_sec")), str(s.get("text") or ""),
+            str(s.get("source") or ""), str(s.get("origin") or ""), str(s.get("lang") or ""))
+
+
+def _dedupe_subtitle_list(subs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    seen: set[tuple[Any, ...]] = set()
+    out: list[dict[str, Any]] = []
+    for s in subs:
+        if not isinstance(s, dict):
+            continue
+        sig = _sub_sig(s)
+        if sig in seen:
+            continue
+        seen.add(sig)
+        out.append(s)
+    return out
+
+
+def _legacy_merge(soft_dicts: list[dict[str, Any]], hard_subs: list[dict[str, Any]],
+                  soft_is_ai: bool, asr_list: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], str]:
+    """全部非中文候选的兼容保底：保持原 merge_authoritative_subtitles 的顺序与标签。"""
     if soft_dicts and not soft_is_ai:
         return list(soft_dicts), "官方人工软字幕"
     if asr_list:
@@ -1318,13 +1507,134 @@ def merge_authoritative_subtitles(
         combined.sort(key=lambda x: float(x.get("start_sec", 0.0) or 0.0))
         return combined, "画面硬字幕优先（AI 软字幕补漏）"
     if hard_subs:
-        # 底部字幕带只写硬字幕；若走视觉提取则保留原来源标识。
         if str(hard_subs[0].get("source") or "") == "vlm_vision":
             return list(hard_subs), "视觉 API 提取硬字幕"
         return list(hard_subs), "净化底部硬字幕 OCR"
     if soft_dicts:
         return list(soft_dicts), ("平台 AI 软字幕" if soft_is_ai else "官方/外挂软字幕")
     return [], "暂无字幕"
+
+
+def _hard_subtitle_label(hard_list: list[dict[str, Any]]) -> str:
+    if str(hard_list[0].get("source") or "") == "vlm_vision":
+        return "视觉 API 提取硬字幕"
+    return "净化底部硬字幕 OCR"
+
+
+def merge_authoritative_subtitles(
+    soft_dicts: list[dict[str, Any]],
+    hard_subs: list[dict[str, Any]],
+    soft_is_ai: bool = False,
+    subtitle_priority: str = "hard_first",
+    asr_subs: list[dict[str, Any]] | None = None,
+    *,
+    soft_en_dicts: list[dict[str, Any]] | None = None,
+    subtitle_lang_pref: str = "zh_first",
+    audio_is_en: bool | None = None,
+) -> tuple[list[dict[str, Any]], str]:
+    """保持二元组返回。zh_first 按中文字幕身份排序；全非中文时沿用旧顺序与旧标签。"""
+    asr_list = list(asr_subs or [])
+    hard_list = list(hard_subs or [])
+    soft_main = list(soft_dicts or [])
+    pref = _normalize_subtitle_lang_pref(subtitle_lang_pref)
+    main_fallback = "manual" if soft_is_ai is False else "auto_orig"
+
+    def _track(items: list[dict[str, Any]], fallback_origin: str) -> dict[str, Any]:
+        origin = ""
+        lang = ""
+        for s in items:
+            if not origin:
+                origin = _normalize_subtitle_origin(s.get("origin"))
+            if not lang:
+                lang = str(s.get("lang") or "").strip()
+        if not origin:
+            origin = "auto_orig" if any(str(s.get("source") or "") == "soft_ai" for s in items) else fallback_origin
+        return {"subs": items, "origin": origin, "lang": lang,
+                "is_cn": _is_chinese_subtitles(items), "is_en": _is_english_subtitles(items),
+                "source": _origin_to_source(origin)}
+
+    tracks: list[dict[str, Any]] = []
+    if soft_main:
+        tracks.append(_track(soft_main, main_fallback))
+    soft_en = list(soft_en_dicts or [])
+    if soft_en:
+        sig_main = [_sub_sig(s) for s in soft_main]
+        sig_en = [_sub_sig(s) for s in soft_en]
+        if not (sig_main and sig_main == sig_en):
+            tracks.append(_track(soft_en, "manual"))
+
+    def _first(pred: Any) -> dict[str, Any] | None:
+        for t in tracks:
+            if pred(t):
+                return t
+        return None
+
+    if pref == "original_en":
+        t = _first(lambda x: x["origin"] == "local_upload" and x["is_en"])
+        if t:
+            return list(t["subs"]), "官方/外挂软字幕"
+        if audio_is_en is True:
+            t = _first(lambda x: x["origin"] == "manual" and x["is_en"])
+            if t:
+                return list(t["subs"]), "官方人工软字幕"
+            if asr_list and _is_english_subtitles(asr_list):
+                return asr_list, "在线免费 ASR 轮换池"
+            t = _first(lambda x: x["origin"] == "auto_orig" and x["is_en"])
+            if t:
+                return list(t["subs"]), "平台 AI 软字幕"
+            t = _first(lambda x: x["origin"] == "auto_trans" and x["is_en"])
+            if t:
+                return list(t["subs"]), "平台 AI 软字幕"
+            return [], "暂无字幕"
+        if audio_is_en is False:
+            t = _first(lambda x: x["origin"] == "manual" and x["is_en"])
+            if t:
+                return list(t["subs"]), "官方人工软字幕"
+            t = _first(lambda x: x["origin"] == "auto_trans" and x["is_en"])
+            if t:
+                return list(t["subs"]), "平台 AI 软字幕"
+            return [], "暂无字幕"
+        t = _first(lambda x: x["origin"] == "manual" and x["is_en"])
+        if t:
+            return list(t["subs"]), "官方人工软字幕"
+        if asr_list and _is_english_subtitles(asr_list):
+            return asr_list, "在线免费 ASR 轮换池"
+        t = _first(lambda x: x["origin"] == "auto_orig" and x["is_en"])
+        if t:
+            return list(t["subs"]), "平台 AI 软字幕"
+        t = _first(lambda x: x["origin"] == "auto_trans" and x["is_en"])
+        if t:
+            return list(t["subs"]), "平台 AI 软字幕"
+        return [], "暂无字幕"
+
+    hard_cn = _is_chinese_subtitles(hard_list)
+    asr_cn = _is_chinese_subtitles(asr_list)
+    any_cn = any(t["is_cn"] for t in tracks) or hard_cn or asr_cn
+    if not any_cn:
+        if soft_en_dicts is not None:
+            fb_soft = soft_main or soft_en
+            fb_soft = _dedupe_subtitle_list(fb_soft)
+            fb_is_ai = bool(fb_soft) and all(str(s.get("source") or "") == "soft_ai" for s in fb_soft)
+        else:
+            fb_soft, fb_is_ai = soft_main, soft_is_ai
+        return _legacy_merge(fb_soft, hard_list, fb_is_ai, asr_list)
+    t = _first(lambda x: x["origin"] == "local_upload" and x["is_cn"])
+    if t:
+        return list(t["subs"]), "官方/外挂软字幕"
+    t = _first(lambda x: x["origin"] == "manual" and x["is_cn"])
+    if t:
+        return list(t["subs"]), "官方人工软字幕"
+    if hard_cn:
+        return hard_list, _hard_subtitle_label(hard_list)
+    if asr_cn:
+        return asr_list, "在线免费 ASR 轮换池"
+    auto_tracks = [x for x in tracks if x["is_cn"] and x["origin"] in ("auto_orig", "auto_trans")]
+    auto_tracks.sort(key=lambda x: 0 if x["origin"] == "auto_orig" else 1)
+    if auto_tracks:
+        return list(auto_tracks[0]["subs"]), "平台 AI 软字幕"
+    fb_soft = _dedupe_subtitle_list(soft_main or soft_en)
+    fb_is_ai = bool(fb_soft) and all(str(s.get("source") or "") == "soft_ai" for s in fb_soft)
+    return _legacy_merge(fb_soft, hard_list, fb_is_ai, asr_list)
 
 
 def _clean_screen(text: str) -> str:
@@ -1518,16 +1828,18 @@ def clean_subtitles_locally(subs: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 if len(txt) > len(prev["text"]):
                     prev["text"] = txt
                 continue
-        cleaned.append(
-            {
-                "start_sec": round(start_sec, 2),
-                "end_sec": round(max(start_sec, end_sec), 2),
-                "start_str": fmt_ts(start_sec),
-                "end_str": fmt_ts(max(start_sec, end_sec)),
-                "text": txt,
-                "source": src,
-            }
-        )
+        row = {
+            "start_sec": round(start_sec, 2),
+            "end_sec": round(max(start_sec, end_sec), 2),
+            "start_str": fmt_ts(start_sec),
+            "end_str": fmt_ts(max(start_sec, end_sec)),
+            "text": txt,
+            "source": src,
+        }
+        for key in ("origin", "lang"):
+            if raw.get(key):
+                row[key] = raw[key]
+        cleaned.append(row)
     return cleaned
 
 
@@ -1706,16 +2018,261 @@ def format_subtitles_txt(subs: list[dict[str, Any]]) -> str:
     return "\n".join(f"[{s.get('start_str') or fmt_ts(float(s.get('start_sec', 0.0) or 0.0))}] {str(s.get('text') or '').strip()}" for s in (subs or []))
 
 
-def fetch_soft_subtitles_only(
-    url: str,
-    out_dir: Path,
-    browser_cookies: str = "none",
-    cookies_file: str = "",
-    progress_cb: ProgressCallback | None = None,
-) -> tuple[list[dict[str, Any]], str]:
-    """仅轻量调用 yt-dlp --skip-download 重拉官方软字幕（零视频流下载）。"""
+def _is_youtube_url(url: str) -> bool:
+    host = (urlparse(str(url or "")).hostname or "").lower()
+    return host == "youtu.be" or host == "youtube.com" or host.endswith(".youtube.com") or host.endswith("youtube-nocookie.com")
+
+
+def _canonical_audio_lang(value: Any) -> str:
+    text = str(value or "").strip().lower().replace("_", "-")
+    if not text:
+        return ""
+    if text.startswith("ai-"):
+        text = text[3:]
+    if text.endswith("-orig"):
+        text = text[:-5]
+    return text.split("-")[0].strip()
+
+
+def _infer_audio_language(info: dict[str, Any] | None) -> tuple[bool | None, str]:
+    """读 info.language、音轨 language、automatic_captions 的 -orig 语言码推断原声。"""
+    data = info if isinstance(info, dict) else {}
+    raw: list[str] = []
+    if data.get("language"):
+        raw.append(str(data["language"]))
+    for fmt in data.get("formats") or []:
+        if not isinstance(fmt, dict):
+            continue
+        if str(fmt.get("acodec") or "").strip().lower() == "none":
+            continue
+        if fmt.get("language"):
+            raw.append(str(fmt["language"]))
+    for cap_key in ("requested_formats", "requested_downloads"):
+        for fmt in data.get(cap_key) or []:
+            if isinstance(fmt, dict) and fmt.get("language"):
+                raw.append(str(fmt["language"]))
+    for key in (data.get("automatic_captions") or {}):
+        low = str(key or "").strip().lower()
+        if low.endswith("-orig"):
+            raw.append(low[:-5])
+    for value in raw:
+        lang = _canonical_audio_lang(value)
+        if lang:
+            return (lang == "en"), lang
+    return None, ""
+
+
+def _looks_like_translation_key(key: str) -> bool:
+    low = str(key or "").strip().lower()
+    if low.startswith("ai-"):
+        return False
+    stem = low[:-5] if low.endswith("-orig") else low
+    if not (stem == "zh" or stem.startswith("zh-") or stem == "en" or stem.startswith("en-")):
+        return False
+    return not bool(_SUBTITLE_SINGLE_LANG_RE.fullmatch(stem))
+
+
+def _is_chinese_subtitle_key(key: str) -> bool:
+    low = str(key or "").strip().lower()
+    return low == "zh" or low.startswith("zh-") or low.startswith("zh_") or low == "ai-zh" or low.startswith("ai-zh-") or low.startswith("ai-zh_")
+
+
+def _is_english_subtitle_key(key: str) -> bool:
+    low = str(key or "").strip().lower()
+    return low == "en" or low.startswith("en-") or low.startswith("en_") or low == "ai-en" or low.startswith("ai-en-") or low.startswith("ai-en_")
+
+
+def _subtitle_variant_rank(key: str, chinese: bool) -> int:
+    low = str(key or "").strip().lower()
+    order = (
+        ["zh-hans-orig", "zh-orig", "zh-hant-orig", "zh-hans", "zh-cn", "zh", "zh-hant", "zh-tw", "ai-zh"]
+        if chinese else
+        ["en-orig", "en", "en-us", "en-gb", "ai-en"]
+    )
+    for idx, tag in enumerate(order):
+        if low == tag:
+            return idx
+    stem = low[:-5] if low.endswith("-orig") else low
+    for idx, tag in enumerate(order):
+        if stem == tag:
+            return idx
+    return len(order) + 1
+
+
+def _select_subtitle_tracks(info: dict[str, Any] | None, url: str) -> dict[str, Any]:
+    """精确挑出最多一条中文轨和一条英文轨：真人工 > 原语自动 > 机翻；元数据缺失保守按自动。"""
+    data = info if isinstance(info, dict) else {}
+    platform = "youtube" if _is_youtube_url(url) else ("bilibili" if is_bilibili_url(url) else "other")
+    audio_is_en, audio_lang = _infer_audio_language(data)
+    entries: dict[str, dict[str, Any]] = {}
+    for cap_key, kind in (("subtitles", "manual"), ("automatic_captions", "auto")):
+        for key, formats in (data.get(cap_key) or {}).items():
+            if not isinstance(formats, list):
+                continue
+            rec = entries.setdefault(str(key), {"kinds": set(), "urls": [], "exts": []})
+            rec["kinds"].add(kind)
+            for fmt in formats:
+                if isinstance(fmt, dict) and fmt.get("url"):
+                    rec["urls"].append(str(fmt["url"]))
+                    if fmt.get("ext"):
+                        rec["exts"].append(str(fmt["ext"]).lower())
+    ranked: dict[str, list[tuple[tuple[Any, ...], dict[str, Any]]]] = {"zh": [], "en": []}
+    for key, rec in entries.items():
+        if not rec["urls"]:
+            continue
+        chinese = _is_chinese_subtitle_key(key)
+        role = "zh" if chinese else ("en" if _is_english_subtitle_key(key) else "")
+        if not role:
+            continue
+        low = key.strip().lower()
+        if any("tlang=" in u.lower() for u in rec["urls"]):
+            origin = "auto_trans"
+        elif low.startswith("ai-"):
+            track_lang = _canonical_audio_lang(low)
+            origin = "auto_trans" if (audio_lang and track_lang and track_lang != audio_lang) else "auto_orig"
+        elif platform == "youtube":
+            if _looks_like_translation_key(key):
+                origin = "auto_trans"
+            elif rec["kinds"] == {"manual"}:
+                origin = "manual"
+            else:
+                origin = "auto_orig"
+        else:
+            origin = "auto_trans" if _looks_like_translation_key(key) else "auto_orig"
+        origin_rank = {"manual": 0, "auto_orig": 1, "auto_trans": 2}.get(origin, 2)
+        fmt_rank = 0 if "srt" in rec["exts"] else (1 if "vtt" in rec["exts"] else 2)
+        rank = (origin_rank, _subtitle_variant_rank(key, chinese), fmt_rank, low)
+        ranked[role].append((rank, {"key": key, "lang": key, "origin": origin,
+                                    "source": _origin_to_source(origin), "urls": list(rec["urls"])}))
+    chosen: dict[str, dict[str, Any] | None] = {"zh": None, "en": None}
+    for role in ("zh", "en"):
+        if ranked[role]:
+            ranked[role].sort(key=lambda pair: pair[0])
+            chosen[role] = ranked[role][0][1]
+    return {"zh": chosen["zh"], "en": chosen["en"], "audio_is_en": audio_is_en,
+            "audio_lang": audio_lang, "platform": platform}
+
+
+def _subtitle_only_opts(target_dir: Path, lang_key: str, *, cookie_file: str = "",
+                        browser_cookies: str = "none") -> dict[str, Any]:
+    opts: dict[str, Any] = {
+        "skip_download": True,
+        "writesubtitles": True,
+        "writeautomaticsub": True,
+        "subtitleslangs": [lang_key],
+        "subtitlesformat": "srt/vtt/best",
+        "outtmpl": str(target_dir / "source.%(ext)s"),
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "noprogress": True,
+    }
+    cookie_path = str(cookie_file or "").strip()
+    if cookie_path and Path(cookie_path).expanduser().is_file():
+        opts["cookiefile"] = str(Path(cookie_path).expanduser())
+    elif browser_cookies in _SUPPORTED_BROWSERS:
+        opts["cookiesfrombrowser"] = (browser_cookies,)
+    return opts
+
+
+def _find_subtitle_file(directory: Path) -> Path | None:
+    candidates = [p for p in directory.iterdir() if p.is_file() and p.suffix.lower() in (".srt", ".vtt")]
+    candidates.sort(key=lambda p: (0 if p.suffix.lower() == ".srt" else 1, p.name))
+    return candidates[0] if candidates else None
+
+
+def _download_selected_subtitle_tracks(clean_url: str, info: dict[str, Any] | None, dl_dir: Path,
+                                       *, cookie_file: str = "", browser_cookies: str = "none") -> dict[str, Any]:
+    """选中轨道各自单独调用一次 yt-dlp 字幕下载并单独捕获异常；单轨失败绝不牵连另一轨。"""
+    dl_dir.mkdir(parents=True, exist_ok=True)
+    selection = _select_subtitle_tracks(info, clean_url)
+    tracks: dict[str, dict[str, Any]] = {}
+    for role in ("zh", "en"):
+        cand = selection.get(role)
+        entry: dict[str, Any] = {"path": None, "lang": "", "origin": "", "source": ""}
+        if cand:
+            tmp_dir = dl_dir / f"_sub_{role}"
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                try:
+                    opts = _subtitle_only_opts(tmp_dir, str(cand["key"]), cookie_file=cookie_file, browser_cookies=browser_cookies)
+                    with yt_dlp.YoutubeDL(opts) as ydl:
+                        ydl.extract_info(clean_url, download=True)
+                except Exception as exc:
+                    if browser_cookies in _SUPPORTED_BROWSERS and _is_cookie_db_error(exc):
+                        opts = _subtitle_only_opts(tmp_dir, str(cand["key"]), cookie_file="", browser_cookies="none")
+                        with yt_dlp.YoutubeDL(opts) as ydl:
+                            ydl.extract_info(clean_url, download=True)
+                    else:
+                        raise
+                found = _find_subtitle_file(tmp_dir)
+                if found is not None:
+                    safe_key = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(cand["key"])) or role
+                    dst = dl_dir / f"source.{safe_key}{found.suffix.lower()}"
+                    if dst.exists():
+                        dst.unlink()
+                    shutil.move(str(found), str(dst))
+                    entry.update({"path": dst, "lang": str(cand["lang"]), "origin": str(cand["origin"]),
+                                  "source": str(cand["source"])})
+            except Exception:
+                entry.update({"path": None, "lang": "", "origin": "", "source": ""})
+            finally:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+        tracks[role] = entry
+    main_role = "zh" if tracks["zh"]["path"] is not None else ("en" if tracks["en"]["path"] is not None else "")
+    main = tracks[main_role] if main_role else None
+    soft_meta = {
+        "main_lang": str((main or {}).get("lang") or ""),
+        "main_origin": str((main or {}).get("origin") or ""),
+        "main_source": str((main or {}).get("source") or ""),
+        "en_lang": str(tracks["en"]["lang"]) if tracks["en"]["path"] is not None else "",
+        "en_origin": str(tracks["en"]["origin"]) if tracks["en"]["path"] is not None else "",
+        "en_source": str(tracks["en"]["source"]) if tracks["en"]["path"] is not None else "",
+        "audio_is_en": selection.get("audio_is_en"),
+        "audio_lang": str(selection.get("audio_lang") or ""),
+        "lang": str((main or {}).get("lang") or ""),
+        "origin": str((main or {}).get("origin") or ""),
+        "lang_en": str(tracks["en"]["lang"]) if tracks["en"]["path"] is not None else "",
+        "origin_en": str(tracks["en"]["origin"]) if tracks["en"]["path"] is not None else "",
+        "subtitle_lang_pref": "zh_first",
+        "subtitle_notice": "",
+    }
+    return {"tracks": tracks, "sub_path": (main or {}).get("path"), "sub_path_en": tracks["en"]["path"],
+            "soft_meta": soft_meta, "audio_is_en": selection.get("audio_is_en"),
+            "audio_lang": str(selection.get("audio_lang") or ""),
+            "selected_zh": selection.get("zh"), "selected_en": selection.get("en")}
+
+
+def _load_track_dicts(path: Path | None, origin: str, lang: str) -> list[dict[str, Any]]:
+    if path is None or not Path(path).is_file():
+        return []
+    src = _origin_to_source(origin)
+    out: list[dict[str, Any]] = []
+    for s in load_subtitles(Path(path)):
+        out.append({
+            "start_sec": round(s.start_sec, 2), "end_sec": round(s.end_sec, 2),
+            "start_str": fmt_ts(s.start_sec), "end_str": fmt_ts(s.end_sec),
+            "text": s.text, "source": src, "origin": origin, "lang": lang,
+        })
+    return out
+
+
+def _empty_fetch_result(note: str) -> dict[str, Any]:
+    return {
+        "soft_subtitles": [], "soft_subtitles_en": [], "soft_tracks": {},
+        "soft_meta": {"main_lang": "", "main_origin": "", "main_source": "",
+                      "en_lang": "", "en_origin": "", "en_source": "",
+                      "audio_is_en": None, "audio_lang": ""},
+        "note": note,
+    }
+
+
+def fetch_soft_subtitle_tracks(url: str, out_dir: Path, browser_cookies: str = "none",
+                               cookies_file: str = "", progress_cb: ProgressCallback | None = None) -> dict[str, Any]:
+    """轻量重拉中英双轨软字幕：先取 info，再逐条确切键单独下载并保留 origin。"""
     if yt_dlp is None:
-        return [], "未安装 yt-dlp，无法重拉官方软字幕"
+        return _empty_fetch_result("未安装 yt-dlp，无法重拉官方软字幕")
     clean_url = normalize_video_url(url)
     dl_dir = out_dir / "_sub_tmp"
     shutil.rmtree(dl_dir, ignore_errors=True)
@@ -1724,19 +2281,9 @@ def fetch_soft_subtitles_only(
     has_cookie_file = bool(cookie_file_clean and Path(cookie_file_clean).expanduser().is_file())
     has_browser_cookie = browser_cookies in _SUPPORTED_BROWSERS and not has_cookie_file
 
-    def _build_opts(use_auth: bool) -> dict[str, Any]:
-        opts: dict[str, Any] = {
-            "skip_download": True,
-            "writesubtitles": True,
-            "writeautomaticsub": True,
-            "subtitleslangs": ["ai-zh", "zh-Hans", "zh-CN", "zh", "en.*", "en"],
-            "subtitlesformat": "srt/vtt/best",
-            "outtmpl": str(dl_dir / "source.%(ext)s"),
-            "noplaylist": True,
-            "quiet": True,
-            "no_warnings": True,
-            "noprogress": True,
-        }
+    def _info_opts(use_auth: bool) -> dict[str, Any]:
+        opts: dict[str, Any] = {"skip_download": True, "noplaylist": True, "quiet": True,
+                                "no_warnings": True, "noprogress": True}
         if use_auth:
             if has_cookie_file:
                 opts["cookiefile"] = str(Path(cookie_file_clean).expanduser())
@@ -1746,35 +2293,57 @@ def fetch_soft_subtitles_only(
 
     try:
         try:
-            with yt_dlp.YoutubeDL(_build_opts(use_auth=has_cookie_file or has_browser_cookie)) as ydl:
-                ydl.extract_info(clean_url, download=True)
+            _emit(progress_cb, 0, 50, "正在轻量解析视频字幕轨道信息...")
+            with yt_dlp.YoutubeDL(_info_opts(has_cookie_file or has_browser_cookie)) as ydl:
+                info = ydl.extract_info(clean_url, download=False)
         except Exception as exc:
             if has_browser_cookie and _is_cookie_db_error(exc):
                 _emit(progress_cb, 0, 50, "浏览器 Cookie 库被锁定，已切换游客态重拉软字幕...")
-                with yt_dlp.YoutubeDL(_build_opts(use_auth=False)) as ydl:
-                    ydl.extract_info(clean_url, download=True)
+                with yt_dlp.YoutubeDL(_info_opts(False)) as ydl:
+                    info = ydl.extract_info(clean_url, download=False)
             else:
                 raise
-        sub_path = _pick_best_subtitle(dl_dir)
-        if sub_path is None:
-            return [], "该视频当前登录态下未返回可用官方软字幕"
-        subs = load_subtitles(sub_path)
-        dicts = [
-            {
-                "start_sec": round(s.start_sec, 2),
-                "end_sec": round(s.end_sec, 2),
-                "start_str": fmt_ts(s.start_sec),
-                "end_str": fmt_ts(s.end_sec),
-                "text": s.text,
-                "source": "soft_official",
-            }
-            for s in subs
-        ]
-        return dicts, f"已重拉官方软字幕 {len(dicts)} 条（{sub_path.name}）"
+        sub = _download_selected_subtitle_tracks(
+            clean_url, info or {}, dl_dir,
+            cookie_file=cookie_file_clean if has_cookie_file else "",
+            browser_cookies=browser_cookies if has_browser_cookie else "none",
+        )
+        zt = sub["tracks"]["zh"]
+        et = sub["tracks"]["en"]
+        zh = _load_track_dicts(zt["path"], str(zt["origin"]), str(zt["lang"]))
+        en = _load_track_dicts(et["path"], str(et["origin"]), str(et["lang"]))
+        parts = []
+        if zh:
+            parts.append(f"中文轨 {zt['lang']} {len(zh)} 条")
+        if en:
+            parts.append(f"英文轨 {et['lang']} {len(en)} 条")
+        note = ("已重拉软字幕（" + "，".join(parts) + "）") if parts else "该视频当前登录态下未返回可用官方软字幕"
+        tracks_info = {
+            role: {"lang": str(t["lang"]), "origin": str(t["origin"]), "source": str(t["source"])}
+            for role, t in sub["tracks"].items() if t.get("path") is not None
+        }
+        return {"soft_subtitles": zh or en, "soft_subtitles_en": en, "soft_tracks": tracks_info,
+                "soft_meta": dict(sub["soft_meta"]), "note": note}
     except Exception as exc:
-        return [], f"重拉官方软字幕失败（{type(exc).__name__}）"
+        return _empty_fetch_result(f"重拉官方软字幕失败（{type(exc).__name__}）")
     finally:
         shutil.rmtree(dl_dir, ignore_errors=True)
+
+
+def fetch_soft_subtitles_only(
+    url: str,
+    out_dir: Path,
+    browser_cookies: str = "none",
+    cookies_file: str = "",
+    progress_cb: ProgressCallback | None = None,
+    result_out: dict[str, Any] | None = None,
+) -> tuple[list[dict[str, Any]], str]:
+    """仅轻量调用 yt-dlp --skip-download 重拉软字幕（零视频流下载）；result_out 可选带回英文轨与元数据。"""
+    result = fetch_soft_subtitle_tracks(url, out_dir, browser_cookies=browser_cookies,
+                                        cookies_file=cookies_file, progress_cb=progress_cb)
+    if isinstance(result_out, dict):
+        result_out.update(result)
+    return list(result.get("soft_subtitles") or []), str(result.get("note") or "")
 
 
 def _sanitize_gpu_error_reason(exc: Exception) -> str:
@@ -3344,15 +3913,7 @@ def download_video_with_ytdlp(
         }
         if ffmpeg_bin:
             opts["ffmpeg_location"] = str(Path(ffmpeg_bin).parent)
-        if with_subs:
-            opts.update(
-                {
-                    "writesubtitles": True,
-                    "writeautomaticsub": True,
-                    "subtitleslangs": ["ai-zh", "zh-Hans", "zh-CN", "zh", "en.*", "en"],
-                    "subtitlesformat": "srt/vtt/best",
-                }
-            )
+        # 字幕不再随视频一起按通配符抓取，统一由 _download_selected_subtitle_tracks 逐条确切键隔离下载。
         if use_auth:
             if has_cookie_file:
                 opts["cookiefile"] = str(Path(cookie_file_clean).expanduser())
@@ -3407,49 +3968,35 @@ def download_video_with_ytdlp(
             )
             video_path = dst_video
             fast_label = f"B 站{mode_name} {dl_stat['threads']} 线程，约 {dl_stat['speed_mbps']:.1f} MB/s"
-            # 轻量独立拉取字幕（失败不阻断）
-            try:
-                with yt_dlp.YoutubeDL(_build_opts(with_subs=True, use_auth=effective_auth, skip_download=True)) as ydl:
-                    ydl.extract_info(clean_url, download=True)
-            except Exception:
-                pass
         except Exception as fast_exc:
             _check_cancel(cancel_event)
             _emit(progress_cb, 0, 4, f"[0/4] B 站多线程加速未命中（{type(fast_exc).__name__}），无缝回退原生 yt-dlp...")
             video_path = None
 
-    # 原生 yt-dlp 兜底路径（非 B 站、选原生或快速路径回退）
+    # 原生 yt-dlp 兜底路径（非 B 站、选原生或快速路径回退）：只下视频，字幕随后按确切键逐条隔离下载
     if video_path is None:
         _emit(progress_cb, 0, 2, f"[0/4] 正在通过原生 yt-dlp 解析链接（清晰度 {quality}）...")
         try:
-            info = _extract_once(with_subs=True, use_auth=effective_auth)
+            info = _extract_once(with_subs=False, use_auth=effective_auth)
         except Exception as exc:
             if has_browser_cookie and effective_auth and _is_cookie_db_error(exc):
                 _emit(progress_cb, 0, 4, f"[0/4] {downgrade_msg}")
                 effective_auth = False
-                try:
-                    info = _extract_once(with_subs=True, use_auth=False)
-                except Exception:
-                    if _pick_downloaded_video(dl_dir) is None:
-                        _emit(progress_cb, 0, 5, "[0/4] 无登录态字幕拉取失败，继续仅下载游客视频流...")
-                        info = _extract_once(with_subs=False, use_auth=False)
-            elif _pick_downloaded_video(dl_dir) is None:
-                _emit(progress_cb, 0, 4, "[0/4] 字幕拉取失败，回退为仅下载视频流...")
-                try:
-                    info = _extract_once(with_subs=False, use_auth=effective_auth)
-                except Exception as exc2:
-                    if has_browser_cookie and effective_auth and _is_cookie_db_error(exc2):
-                        _emit(progress_cb, 0, 5, f"[0/4] {downgrade_msg}")
-                        info = _extract_once(with_subs=False, use_auth=False)
-                    else:
-                        raise
+                info = _extract_once(with_subs=False, use_auth=False)
+            else:
+                raise
         video_path = _pick_downloaded_video(dl_dir)
         if video_path is None:
             raise RuntimeError("yt-dlp 未产出可用视频文件")
         fast_label = "原生 yt-dlp"
 
     _check_cancel(cancel_event)
-    sub_path = _pick_best_subtitle(dl_dir)
+    subtitle_tracks = _download_selected_subtitle_tracks(
+        clean_url, info or {}, dl_dir,
+        cookie_file=cookie_file_clean if (effective_auth and has_cookie_file) else "",
+        browser_cookies=browser_cookies if (effective_auth and has_browser_cookie) else "none",
+    )
+    sub_path = subtitle_tracks.get("sub_path")
     stage0_sec = round(time.perf_counter() - t0, 2)
     sub_hint = f"命中字幕 {sub_path.name}" if sub_path is not None else "无公开字幕，已平滑跳过"
     _emit(progress_cb, 0, 20, f"[0/4] 完成，耗时 {stage0_sec:.1f}s（{fast_label}｜{sub_hint}）")
@@ -3464,9 +4011,24 @@ def download_video_with_ytdlp(
     raw_aid = (info or {}).get("aid") or (info or {}).get("id")
     aid_val = int(raw_aid) if isinstance(raw_aid, int) or (isinstance(raw_aid, str) and raw_aid.isdigit()) else None
 
+    tracks_map = subtitle_tracks.get("tracks") or {}
+    zh_track = tracks_map.get("zh") or {}
+    en_track = tracks_map.get("en") or {}
+    main_track = zh_track if zh_track.get("path") is not None else en_track
+    soft_main_out = _load_track_dicts(main_track.get("path"), str(main_track.get("origin") or ""),
+                                      str(main_track.get("lang") or ""))
+    soft_en_out = _load_track_dicts(en_track.get("path"), str(en_track.get("origin") or ""),
+                                    str(en_track.get("lang") or ""))
     return {
         "video_path": video_path,
         "sub_path": sub_path,
+        "sub_path_en": subtitle_tracks.get("sub_path_en"),
+        "soft_subtitles": soft_main_out,
+        "soft_subtitles_en": soft_en_out,
+        "soft_tracks": tracks_map,
+        "soft_meta": subtitle_tracks.get("soft_meta") or {},
+        "audio_is_en": subtitle_tracks.get("audio_is_en"),
+        "audio_lang": subtitle_tracks.get("audio_lang") or "",
         "dl_dir": dl_dir,
         "stage0_sec": stage0_sec,
         "aid": aid_val,
@@ -4291,19 +4853,30 @@ def merge_timeline_markdown(
     dedup_rolling_subs: bool = True,
     export_mode: str = "compact",
     screen_stats: dict[str, Any] | None = None,
+    soft_subtitles: list[dict[str, Any]] | None = None,
+    soft_subtitles_en: list[dict[str, Any]] | None = None,
+    soft_meta: dict[str, Any] | None = None,
+    subtitle_lang_pref: str = "zh_first",
 ) -> tuple[Path, Path, str]:
     comments_list = comments or []
-    soft_dicts = [
-        {
-            "start_sec": round(s.start_sec, 2),
-            "end_sec": round(s.end_sec, 2),
-            "start_str": fmt_ts(s.start_sec),
-            "end_str": fmt_ts(s.end_sec),
-            "text": s.text,
-            "source": "soft_ai" if soft_is_ai else "soft_official",
-        }
-        for s in subtitles
-    ]
+    if soft_subtitles is not None:
+        soft_dicts = [dict(s) for s in soft_subtitles if isinstance(s, dict)]
+    else:
+        soft_dicts = [
+            {
+                "start_sec": round(s.start_sec, 2),
+                "end_sec": round(s.end_sec, 2),
+                "start_str": fmt_ts(s.start_sec),
+                "end_str": fmt_ts(s.end_sec),
+                "text": s.text,
+                "source": "soft_ai" if soft_is_ai else "soft_official",
+            }
+            for s in subtitles
+        ]
+    soft_en_list = [dict(s) for s in (soft_subtitles_en or []) if isinstance(s, dict)]
+    meta_in = dict(soft_meta or {})
+    pref = _normalize_subtitle_lang_pref(subtitle_lang_pref or meta_in.get("subtitle_lang_pref"))
+    audio_is_en = meta_in.get("audio_is_en") if meta_in.get("audio_is_en") in (True, False, None) else None
     hard_list = (
         hard_subtitles
         if hard_subtitles is not None
@@ -4321,9 +4894,20 @@ def merge_timeline_markdown(
         soft_is_ai=soft_is_ai,
         subtitle_priority=subtitle_priority,
         asr_subs=asr_subtitles,
+        soft_en_dicts=soft_en_list,
+        subtitle_lang_pref=pref,
+        audio_is_en=audio_is_en,
     )
     raw_primary = auto_primary
     primary_source = subtitle_source_label or auto_label
+    soft_meta_out = build_soft_meta(
+        soft_dicts, soft_en_list, audio_is_en=audio_is_en,
+        audio_lang=str(meta_in.get("audio_lang") or ""), subtitle_lang_pref=pref,
+        primary_subs=raw_primary, prior=meta_in,
+    )
+    primary_source_code = resolve_subtitle_source_code(
+        primary_source, raw_primary, origin=str(soft_meta_out.get("main_origin") or ""),
+    )
     display_subs = polished_subtitles if polished_subtitles else raw_primary
     polish_tag = "（已整理）" if polished_subtitles else ""
 
@@ -4551,9 +5135,12 @@ def merge_timeline_markdown(
                 "video": str(video_path),
                 "sub_band": [round(sub_band[0], 3), round(sub_band[1], 3)],
                 "primary_subtitle_source": primary_source,
+                "primary_subtitle_source_code": primary_source_code,
+                "soft_meta": soft_meta_out,
                 "keyframes": [asdict(k) for k in keyframes],
                 "subtitles": [asdict(s) for s in subtitles],
                 "soft_subtitles": soft_dicts,
+                "soft_subtitles_en": soft_en_list,
                 "hard_subtitles": hard_list,
                 "asr_subtitles": list(asr_subtitles or []),
                 "raw_subtitles": raw_primary,
@@ -4633,6 +5220,10 @@ def run_pipeline(
     allow_local_vlm: bool = True,
     local_vlm_block_reason: str = "",
     game_coexist: bool = False,
+    subtitle_lang_pref: str = "zh_first",
+    sub_path_en: Path | None = None,
+    soft_meta: dict[str, Any] | None = None,
+    subtitle_local_upload: bool = False,
 ) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     stage_cache = Path(cache_dir) if cache_dir is not None else (out_dir / ".hatldw_cache")
@@ -4775,13 +5366,74 @@ def run_pipeline(
     _check_cancel(cancel_event)
     t4 = time.perf_counter()
     _emit(progress_cb, 4, 88, "[4/4] 正在按时间戳合并字幕、去水印与精简档案...")
+    pref = _normalize_subtitle_lang_pref(subtitle_lang_pref)
+    meta_in = dict(soft_meta or {})
+    audio_is_en = meta_in.get("audio_is_en") if meta_in.get("audio_is_en") in (True, False, None) else None
+    audio_lang = str(meta_in.get("audio_lang") or "")
     subs = load_subtitles(sub_path)
-    detected_soft_ai = bool(soft_is_ai) if soft_is_ai is not None else is_ai_subtitle_path(sub_path)
+    if subtitle_local_upload:
+        main_origin = "local_upload"
+        main_lang = ""
+    else:
+        main_origin = _normalize_subtitle_origin(meta_in.get("main_origin"))
+        main_lang = str(meta_in.get("main_lang") or "")
+        if not main_origin:
+            main_origin = "manual" if soft_is_ai is False else "auto_orig"
+    soft_dicts = [
+        {
+            "start_sec": round(s.start_sec, 2),
+            "end_sec": round(s.end_sec, 2),
+            "start_str": fmt_ts(s.start_sec),
+            "end_str": fmt_ts(s.end_sec),
+            "text": s.text,
+            "source": _origin_to_source(main_origin),
+            "origin": main_origin,
+            "lang": main_lang,
+        }
+        for s in subs
+    ]
+    soft_en_dicts: list[dict[str, Any]] = []
+    if sub_path_en is not None:
+        same_en_path = sub_path is not None and Path(sub_path_en).resolve() == Path(sub_path).resolve()
+        if same_en_path:
+            if _is_english_subtitles(soft_dicts):
+                soft_en_dicts = [dict(s) for s in soft_dicts]
+        elif Path(sub_path_en).is_file():
+            en_origin = _normalize_subtitle_origin(meta_in.get("en_origin")) or "auto_orig"
+            en_lang = str(meta_in.get("en_lang") or "")
+            soft_en_dicts = [
+                {
+                    "start_sec": round(s.start_sec, 2),
+                    "end_sec": round(s.end_sec, 2),
+                    "start_str": fmt_ts(s.start_sec),
+                    "end_str": fmt_ts(s.end_sec),
+                    "text": s.text,
+                    "source": _origin_to_source(en_origin),
+                    "origin": en_origin,
+                    "lang": en_lang,
+                }
+                for s in load_subtitles(Path(sub_path_en))
+            ]
+    if not soft_dicts and soft_en_dicts:
+        soft_dicts = [dict(s) for s in soft_en_dicts]
+        if not main_origin:
+            main_origin = str(soft_en_dicts[0].get("origin") or "auto_orig")
+    detected_soft_ai = bool(soft_dicts) and all(str(s.get("source") or "") == "soft_ai" for s in soft_dicts)
+    has_local_cn = any(_normalize_subtitle_origin(s.get("origin")) == "local_upload" for s in soft_dicts) and _is_chinese_subtitles(soft_dicts)
+    has_manual_cn = any(_normalize_subtitle_origin(s.get("origin")) == "manual" for s in soft_dicts) and _is_chinese_subtitles(soft_dicts)
+    has_local_en = any(_normalize_subtitle_origin(s.get("origin")) == "local_upload" for s in soft_dicts) and _is_english_subtitles(soft_dicts)
+    has_manual_en = any(_normalize_subtitle_origin(s.get("origin")) == "manual" for s in soft_dicts) and _is_english_subtitles(soft_dicts)
+    if soft_en_dicts:
+        has_manual_cn = has_manual_cn or (any(_normalize_subtitle_origin(s.get("origin")) == "manual" for s in soft_en_dicts) and _is_chinese_subtitles(soft_en_dicts))
+        has_manual_en = has_manual_en or (any(_normalize_subtitle_origin(s.get("origin")) == "manual" for s in soft_en_dicts) and _is_english_subtitles(soft_en_dicts))
+    if pref == "original_en":
+        skip_asr = has_local_en or has_manual_en or audio_is_en is False
+    else:
+        skip_asr = has_local_cn or has_manual_cn
     asr_subs: list[dict[str, Any]] = []
     asr_sec = 0.0
     asr_result: dict[str, Any] = {"status": "skipped", "reason": "未启用", "subtitles_count": 0, "source": ""}
-    official_soft = bool(subs) and not detected_soft_ai
-    if asr_enabled and pool_client is not None and not official_soft:
+    if asr_enabled and pool_client is not None and not skip_asr:
         try:
             has_asr_nodes = bool(pool_client.available_nodes(capability="asr"))
         except Exception:
@@ -4814,8 +5466,8 @@ def run_pipeline(
                 asr_result = {"status": "failed", "reason": f"调用异常（{type(exc).__name__}）",
                               "subtitles_count": 0, "source": "在线免费 ASR 轮换池", "stats": {}}
             asr_sec = round(time.perf_counter() - ta, 2)
-    elif official_soft:
-        asr_result["reason"] = "官方人工软字幕优先"
+    elif asr_enabled and pool_client is not None and skip_asr:
+        asr_result["reason"] = "优先字幕已命中，已跳过在线听写"
     wm_stats: dict[str, Any] = {"removed_count": 0, "samples": []}
     if ocr_enabled:
         hard_subs = split_ocr_subtitle_and_screen(
@@ -4830,23 +5482,22 @@ def run_pipeline(
     else:
         raw_vlm_subs = extract_vlm_hard_subtitles(kfs)
         hard_subs = _dedup_hard_subtitles(raw_vlm_subs) if dedup_rolling_subs else raw_vlm_subs
-    soft_dicts = [
-        {
-            "start_sec": round(s.start_sec, 2),
-            "end_sec": round(s.end_sec, 2),
-            "start_str": fmt_ts(s.start_sec),
-            "end_str": fmt_ts(s.end_sec),
-            "text": s.text,
-            "source": "soft_ai" if detected_soft_ai else "soft_official",
-        }
-        for s in subs
-    ]
     primary_subs, primary_source = merge_authoritative_subtitles(
         soft_dicts,
         hard_subs,
         soft_is_ai=detected_soft_ai,
         subtitle_priority=subtitle_priority,
         asr_subs=asr_subs,
+        soft_en_dicts=soft_en_dicts,
+        subtitle_lang_pref=pref,
+        audio_is_en=audio_is_en,
+    )
+    soft_meta_out = build_soft_meta(
+        soft_dicts, soft_en_dicts, audio_is_en=audio_is_en, audio_lang=audio_lang,
+        subtitle_lang_pref=pref, primary_subs=primary_subs, prior=meta_in,
+    )
+    primary_source_code = resolve_subtitle_source_code(
+        primary_source, primary_subs, origin=str(soft_meta_out.get("main_origin") or ""),
     )
     md_path, json_path, md_text = merge_timeline_markdown(
         video_path,
@@ -4866,6 +5517,10 @@ def run_pipeline(
         dedup_rolling_subs=dedup_rolling_subs,
         export_mode=export_mode,
         screen_stats=wm_stats,
+        soft_subtitles=soft_dicts,
+        soft_subtitles_en=soft_en_dicts,
+        soft_meta=soft_meta_out,
+        subtitle_lang_pref=pref,
     )
     md_compact = (out_dir / "timeline_report_compact.md").read_text(encoding="utf-8")
     md_full = (out_dir / "timeline_report_full.md").read_text(encoding="utf-8")
@@ -4901,12 +5556,15 @@ def run_pipeline(
         "subtitles_count": len(primary_subs),
         "subtitles": [asdict(s) for s in subs],
         "soft_subtitles": soft_dicts,
+        "soft_subtitles_en": soft_en_dicts,
+        "soft_meta": soft_meta_out,
         "hard_subtitles": hard_subs,
         "asr_subtitles": asr_subs,
         "asr": asr_result,
         "raw_subtitles": primary_subs,
         "polished_subtitles": [],
         "primary_subtitle_source": primary_source,
+        "primary_subtitle_source_code": primary_source_code,
         "sub_band": [round(HARD_SUB_BAND[0], 3), round(HARD_SUB_BAND[1], 3)],
         "comments_count": len(comments_list),
         "comments": [asdict(c) for c in comments_list],
