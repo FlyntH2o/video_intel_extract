@@ -107,6 +107,7 @@ export function switchSettingsTab(tabName) {
   });
   document.querySelector('.vie-settings-body').scrollTop = 0;
   if (target === 'vision' && !state.remote) renderPoolModal();
+  if (target === 'vision') loadHardwareInfo(false);
 }
 
 export function openSettingsModal(tabName) {
@@ -908,7 +909,10 @@ export function bindSubAndCommentAndPoolControls() {
     try {
       await navigator.clipboard.writeText(text);
       const btn = $('copySubBtn');
+      btn.style.transition = 'none';
       btn.classList.add('is-copied');
+      void btn.offsetWidth;
+      requestAnimationFrame(() => { btn.style.transition = ''; });
       setTimeout(() => btn.classList.remove('is-copied'), 1200);
     } catch (err) {
       setError(`复制纯字幕失败：${err.message}`);
@@ -944,6 +948,10 @@ export function bindSubAndCommentAndPoolControls() {
       $('poolSaveHint').textContent = `复制失败：${err.message}`;
     }
   });
+  $('refreshHardwareBtn')?.addEventListener('click', () => loadHardwareInfo(true));
+  $('hardwareTierSelect')?.addEventListener('change', saveHardwareControls);
+  $('gameCoexistToggle')?.addEventListener('change', saveHardwareControls);
+  $('applyHardwareBtn')?.addEventListener('click', applyHardwareRecommendation);
 }
 
 export function bindDrawerAndPills() {
@@ -1226,5 +1234,126 @@ export async function refreshLocalModelsStatus() {
     box.textContent = lines.join('\n');
   } catch (err) {
     box.textContent = '检测异常：' + (err && err.message ? err.message : '网络错误');
+  }
+}
+
+let hardwareInfo = null;
+let hardwareLoading = false;
+
+function renderHardwareInfo(data) {
+  const profile = data.profile || {};
+  const rec = data.recommendation || profile.recommendation || {};
+  const adapter = profile.adapter || {};
+  const kind = profile.is_discrete ? '独立显卡' : (profile.is_integrated ? '核显/集成显卡' : '未确认独显（按低显存处理）');
+  const name = adapter.name || '未探测到可用适配器';
+  const vram = Number(profile.vram_gib || 0).toFixed(2);
+  const lines = [
+    `自动识别：${name} · ${vram} GiB · ${kind}`,
+    `自动推荐：档 ${data.auto_tier} · ${rec.local_vision_allowed ? '本地视觉放行' : '本地视觉拦截 / 云端视觉池'}`,
+    `当前生效：档 ${data.effective_tier} · ${data.manual_tier === null || data.manual_tier === undefined ? '自动推荐' : '手动覆盖'} · ${data.game_coexist ? '游戏共存' : '专注提取'}`,
+    data.allow_local_vlm
+      ? '本地视觉：允许（档 2 及以上且未开启游戏共存）'
+      : `本地视觉：已拦截 · ${data.local_vlm_block_reason || ''}`,
+  ];
+  const recOcr = rec.ocr && rec.ocr.summary ? rec.ocr.summary : '—';
+  const recVision = rec.recommended && rec.recommended.model
+    ? `推荐视觉模型：${rec.recommended.model} ${rec.recommended.quant || ''}`.trim()
+    : '视觉建议：免费云端视觉池';
+  lines.push(`推荐 OCR：${recOcr} · ${recVision}`);
+  $('hardwareStatus').textContent = lines.join('\n');
+  const tierSelect = $('hardwareTierSelect');
+  if (tierSelect) tierSelect.value = data.manual_tier === null || data.manual_tier === undefined ? 'auto' : String(data.manual_tier);
+  if ($('gameCoexistToggle')) $('gameCoexistToggle').checked = Boolean(data.game_coexist);
+  const manual = data.manual_tier;
+  const low = !profile.is_discrete || Number(profile.vram_gib || 0) < 3.5 || Number(data.auto_tier) < 2;
+  if ($('hardwareRiskWarning')) $('hardwareRiskWarning').hidden = !(typeof manual === 'number' && manual >= 2 && low);
+  if ($('hardwareGateHint')) $('hardwareGateHint').textContent = data.allow_local_vlm ? '本地视觉：放行' : '本地视觉：已拦截';
+}
+
+export async function loadHardwareInfo(refresh = false) {
+  const box = $('hardwareStatus');
+  if (!box) return hardwareInfo;
+  if (hardwareInfo && !refresh) {
+    renderHardwareInfo(hardwareInfo);
+    return hardwareInfo;
+  }
+  if (hardwareLoading) return hardwareInfo;
+  hardwareLoading = true;
+  try {
+    box.textContent = '正在探测显卡、显存与推荐档位…';
+    const resp = await fetch('/api/hardware' + (refresh ? '?refresh=1' : ''), { cache: 'no-store', signal: AbortSignal.timeout(20000) });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data.ok) {
+      box.textContent = (resp.status === 403 || resp.status === 401)
+        ? '硬件探测仅限本机设置中心使用。'
+        : `硬件探测暂不可用：${data.error || ('HTTP ' + resp.status)}`;
+      return hardwareInfo;
+    }
+    hardwareInfo = data;
+    renderHardwareInfo(data);
+    return data;
+  } catch (err) {
+    box.textContent = '硬件探测暂不可用：' + (err && err.message ? err.message : '网络错误');
+    return hardwareInfo;
+  } finally {
+    hardwareLoading = false;
+  }
+}
+
+async function saveHardwarePreferences(manualTier, gameCoexist) {
+  const controls = [$('hardwareTierSelect'), $('gameCoexistToggle'), $('applyHardwareBtn')].filter(Boolean);
+  controls.forEach((el) => { el.disabled = true; });
+  try {
+    const resp = await fetch('/api/hardware', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ manual_tier: manualTier, game_coexist: gameCoexist }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data.ok) throw new Error(data.error || ('HTTP ' + resp.status));
+    hardwareInfo = data;
+    renderHardwareInfo(data);
+    return data;
+  } catch (err) {
+    if (hardwareInfo) renderHardwareInfo(hardwareInfo);
+    if ($('hardwareStatus')) $('hardwareStatus').textContent += '\n保存失败：' + (err && err.message ? err.message : '网络错误');
+    return null;
+  } finally {
+    controls.forEach((el) => { el.disabled = false; });
+  }
+}
+
+export async function saveHardwareControls() {
+  const raw = $('hardwareTierSelect') ? $('hardwareTierSelect').value : 'auto';
+  const manualTier = raw === 'auto' ? null : Number(raw);
+  await saveHardwarePreferences(manualTier, Boolean($('gameCoexistToggle') && $('gameCoexistToggle').checked));
+}
+
+export async function applyHardwareRecommendation() {
+  const data = await saveHardwarePreferences(null, Boolean($('gameCoexistToggle') && $('gameCoexistToggle').checked));
+  if (!data) return;
+  const rec = data.recommendation || {};
+  const ocr = rec.ocr || {};
+  if ($('ocrToggle')) $('ocrToggle').checked = true;
+  if ($('ocrFields')) $('ocrFields').hidden = false;
+  if ($('ocrDevice')) $('ocrDevice').value = ocr.mode === 'cpu' ? 'cpu' : 'auto';
+  state.params.ocrThreads = ocr.threads === 'limited' ? 2 : 4;
+  if (!data.allow_local_vlm) {
+    if (state.vlmSource === 'manual') {
+      state.vlmSourceTouched = true;
+      setVlmSourceUI(state.poolVisionCount > 0 ? 'pool' : 'off');
+    }
+  } else if (state.vlmSource === 'off') {
+    state.vlmSourceTouched = true;
+    setVlmSourceUI('manual');
+    if ($('vlmUrlInput') && !$('vlmUrlInput').value.trim()) $('vlmUrlInput').value = 'http://127.0.0.1:1234/v1';
+    if ($('vlmModelInput')) $('vlmModelInput').value = String((rec.recommended && rec.recommended.model) || 'qwen3.5-9b').toLowerCase();
+  }
+  if ($('vlmNoThinkToggle')) $('vlmNoThinkToggle').checked = true;
+  renderParams();
+  updateStatusPills();
+  savePreferences();
+  if ($('hardwareStatus')) {
+    $('hardwareStatus').textContent += `\n已应用推荐参数：OCR ${ocr.mode === 'cpu' ? '纯 CPU' : '自动设备'} / ${state.params.ocrThreads} 线程；本地视觉${data.allow_local_vlm ? '放行' : '保持拦截'}。`;
   }
 }

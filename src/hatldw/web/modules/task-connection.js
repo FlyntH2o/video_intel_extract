@@ -727,7 +727,11 @@ export function bindRunControls() {
 
       clearTimeout(copyTimer);
 
+      // 复制反馈立即定格按钮位置，避免按压回弹尾帧与“已复制”轻回弹叠加造成亚像素漂移。
+      btn.style.transition = 'none';
       btn.classList.add('is-copied');
+      void btn.offsetWidth;
+      requestAnimationFrame(() => { btn.style.transition = ''; });
 
       copyTimer = setTimeout(() => btn.classList.remove('is-copied'), 1200);
 

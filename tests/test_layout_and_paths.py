@@ -29,7 +29,7 @@ ROOT = Path(__file__).resolve().parent.parent
 PACKAGE_DIR = ROOT / "src" / "hatldw"
 FORWARDERS = ("server.py", "mcp_server.py", "video_intel_extract.py", "api_pool.py",
               "asr_router.py", "library_tools.py", "pack_portable.py")
-EXPECTED_VERSION = "0.1.3-alpha.6"
+EXPECTED_VERSION = "0.1.3-alpha.7"
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
@@ -275,6 +275,27 @@ class LayoutAndPathsTests(unittest.TestCase):
                              or leaf == "cookies.txt" or leaf.startswith(".env") or leaf.endswith("_cookies.txt"), item)
         self.assertIn("models/README.txt", manifest)
         self.assertEqual(pkg_video.APP_VERSION, EXPECTED_VERSION)
+
+    def test_08_portable_excludes_local_data_and_tmp_files(self):
+        import pack_portable as root_pack
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            excluded = [
+                "data/api_pool.local.tmp.local",
+                "data/history.json",
+                "sample.tmp.local",
+                "blocked_paths.local.json",
+            ]
+            for rel in excluded:
+                target = root / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("fixture", encoding="utf-8")
+            keep = root / "src" / "keep.py"
+            keep.parent.mkdir(parents=True)
+            keep.write_text("fixture", encoding="utf-8")
+            found = {p.relative_to(root).as_posix() for p in root_pack.collect_portable_files(root)}
+            self.assertEqual(found, {"src/keep.py"})
 
 
     def test_07_verify_anchor_env_and_marker_fail_closed(self):

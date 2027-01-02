@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""哈基米省流 HaTLDW 无头 MCP v2 协议层（stdio，0.1.3-alpha.6）。
+"""哈基米省流 HaTLDW 无头 MCP v2 协议层（stdio，0.1.3-alpha.7）。
 
 - 只暴露 4 个工具：extract_video / get_task_status / get_result_markdown / search_library
 - 所有返回值与错误消息统一脱敏（密钥、Cookie、邮箱、本机绝对路径）
@@ -7,9 +7,16 @@
 """
 from __future__ import annotations
 
+import sys
+
+# 必须在 MCP / hatldw / cv2 / onnxruntime 之前分流，严禁污染 stdio fd 1。
+if "--ocr-worker-job" in sys.argv:
+    from hatldw.ocr_worker import main as _ocr_worker_main
+
+    raise SystemExit(_ocr_worker_main())
+
 import logging
 import re
-import sys
 from typing import Any
 
 from hatldw import library_tools as library
@@ -122,6 +129,12 @@ def _extract_video(url_or_bv: Any, quality: Any, preset: Any, ocr_enabled: Any, 
         **PRESETS[preset_key],
     }
     params = server.parse_common_params(body, remote=False)
+    gate = server.local_vision_gate()
+    params.update({
+        "allow_local_vlm": bool(gate["allow_local_vlm"]),
+        "local_vlm_block_reason": str(gate["local_vlm_block_reason"]),
+        "game_coexist": bool(gate["game_coexist"]),
+    })
     job_id = server._enqueue_job(dict(params, video_url=url), has_stage0=True)
     with server._JOBS_LOCK:
         job = server._JOBS.get(job_id) or {}

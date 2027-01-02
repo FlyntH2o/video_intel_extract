@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-视频内容多模态提取工具本地 Web 服务（0.1.3-alpha.6）
+视频内容多模态提取工具本地 Web 服务（0.1.3-alpha.7）
 - 仅使用 Python 标准库（ThreadingHTTPServer），严格绑定 127.0.0.1
 - 支持链接直扒（yt-dlp＋B 站多 CDN＋多级树状热评）与本地视频/字幕上传双模式
 - 预留 POST /api/ingest/bilibili 接收队列，并支持 POST /api/ingest/bilibili/run 一键触发提取
@@ -8,7 +8,16 @@
 
 from __future__ import annotations
 
+import sys
+
+# 必须早于任何 hatldw / cv2 / onnxruntime 导入，供冻结态与 Web 入口直接分流 OCR worker。
+if "--ocr-worker-job" in sys.argv:
+    from hatldw.ocr_worker import main as _ocr_worker_main
+
+    raise SystemExit(_ocr_worker_main())
+
 import argparse
+import copy
 import ipaddress
 import errno
 import socket
@@ -26,7 +35,6 @@ import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from hatldw import library_tools as library
 import time
-import sys
 import uuid
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -39,6 +47,13 @@ from hatldw.api_pool import (
     load_pool_config,
     sanitize_pool_for_api,
     save_pool_config,
+)
+from hatldw.hardware_profile import (
+    build_recommendation,
+    detect_hardware_profile,
+    effective_hardware_state,
+    load_hardware_preferences,
+    save_hardware_preferences,
 )
 from hatldw.runtime import get_shared_runtime
 from hatldw.video_intel_extract import (
@@ -80,6 +95,8 @@ INGEST_DIR = _RUNTIME.ingest_dir
 POOL_CONFIG_PATH = _RUNTIME.pool_config_path
 _POOL_CLIENT = _RUNTIME.pool_client
 log = logging.getLogger("video_intel_extract.server")
+_HARDWARE_LOCK = threading.Lock()
+_HARDWARE_PROBE_CACHE: dict[str, Any] | None = None
 
 _FAVICON_SVG = (
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
@@ -100,7 +117,24 @@ ALLOWED_VLM_SOURCES = {"pool", "manual", "off"}
 ALLOWED_COMMENT_SORTS = {"hot", "replies", "likes"}
 ALLOWED_SUB_PRIORITIES = {"hard_first", "soft_first"}
 ALLOWED_EXPORT_MODES = {"compact", "full"}
-BLOCKED_PATH_PARTS = {".secrets", "token.json", "00_运行手册", "enti-ub", "05_数据备份"}
+GENERIC_BLOCKED_PATH_PARTS = {".secrets", "token.json", "auth.json", ".env", "credentials.json", "client_secret.json"}
+BLOCKED_PATHS_FILE = BASE_DIR / "blocked_paths.local.json"
+
+
+def load_blocked_paths(path: Path) -> set[str]:
+    """加载本机受保护目录配置；文件存在但不可解析或结构非法时拒绝启动。"""
+    if not path.exists():
+        return set()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"受保护目录配置无效，拒绝启动: {path.name}") from exc
+    if not isinstance(raw, list) or any(not isinstance(item, str) or not item.strip() for item in raw):
+        raise RuntimeError(f"受保护目录配置结构非法，拒绝启动: {path.name}")
+    return {item.strip().lower() for item in raw}
+
+
+BLOCKED_PATH_PARTS = GENERIC_BLOCKED_PATH_PARTS | load_blocked_paths(BLOCKED_PATHS_FILE)
 MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB
 MAX_JSON_BYTES = 16 * 1024 * 1024  # 16 MiB
 _JOB_ID_RE = re.compile(r"^[a-f0-9]{12}$")
@@ -361,6 +395,7 @@ def _run_job(job_id: str, params: dict[str, Any]) -> None:
         cancel_event: threading.Event | None = _JOBS.get(job_id, {}).get("cancel_event")
         vlm_skip_event: threading.Event | None = _JOBS.get(job_id, {}).get("vlm_skip_event")
     scale_pipeline = bool(video_url or reuse_id)
+    gate = local_vision_gate()
 
     def progress_cb_stage0(event: dict[str, Any]) -> None:
         _append_log(job_id, event["stage"], event["percent"], event["message"])
@@ -487,6 +522,9 @@ def _run_job(job_id: str, params: dict[str, Any]) -> None:
             progress_cb=progress_cb_pipeline,
             preset=params.get("preset", "balanced"),
             hwaccel=params.get("hwaccel", "off"),
+            allow_local_vlm=bool(gate["allow_local_vlm"]),
+            local_vlm_block_reason=str(gate["local_vlm_block_reason"]),
+            game_coexist=bool(gate["game_coexist"]),
         )
         keyframes_ui = []
         for kf in res["keyframes"]:
@@ -791,6 +829,45 @@ def _remote_result(value):
     return value
 
 
+def _hardware_probe(refresh: bool = False) -> dict[str, Any]:
+    global _HARDWARE_PROBE_CACHE
+    with _HARDWARE_LOCK:
+        if _HARDWARE_PROBE_CACHE is None or refresh:
+            _HARDWARE_PROBE_CACHE = detect_hardware_profile()
+        return copy.deepcopy(_HARDWARE_PROBE_CACHE)
+
+
+def _hardware_payload(refresh: bool = False) -> dict[str, Any]:
+    probe = _hardware_probe(refresh=refresh)
+    preferences = load_hardware_preferences(BASE_DIR)
+    adapter = probe.get("adapter") or {}
+    recommendation = build_recommendation(
+        float(probe.get("vram_gib") or 0.0),
+        is_discrete=bool(probe.get("is_discrete")),
+        game_coexist=bool(preferences.get("game_coexist")),
+        adapter_name=str(adapter.get("name") or ""),
+        vendor_id=adapter.get("vendor_id"),
+        manual_override=str((probe.get("verification") or {}).get("confirmed_by") or "") == "manual",
+    )
+    profile = copy.deepcopy(probe)
+    profile["tier"] = recommendation["tier"]
+    profile["recommendation"] = recommendation
+    profile["game_coexist"] = bool(preferences.get("game_coexist"))
+    state = effective_hardware_state(profile, preferences)
+    return {
+        "ok": True, "profile": profile, "recommendation": recommendation,
+        "preferences": preferences, **state,
+    }
+
+
+def local_vision_gate(refresh: bool = False) -> dict[str, Any]:
+    payload = _hardware_payload(refresh=refresh)
+    return {key: payload[key] for key in (
+        "auto_tier", "manual_tier", "effective_tier", "game_coexist",
+        "allow_local_vlm", "local_vlm_block_reason",
+    )}
+
+
 def parse_common_params(body: dict[str, Any], remote: bool = False) -> dict[str, Any]:
     """把请求体规整为任务参数；Web 与无头 MCP 入口共用。"""
     vlm_enabled = bool(body.get("vlm_enabled", False))
@@ -831,7 +908,8 @@ def parse_common_params(body: dict[str, Any], remote: bool = False) -> dict[str,
     hwaccel = str(body.get("hwaccel") or "off").strip().lower()
     if hwaccel not in ("off", "d3d11va", "cuda"):
         hwaccel = "off"
-    return {
+    gate = local_vision_gate()
+    params = {
         "remote": remote,
         "fps": _clamp_float(body.get("fps"), 1.0, 0.2, 6.0),
         "diff": _clamp_float(body.get("diff"), 0.12, 0.01, 0.8),
@@ -866,7 +944,11 @@ def parse_common_params(body: dict[str, Any], remote: bool = False) -> dict[str,
         "export_mode": export_mode,
         "preset": preset,
         "hwaccel": hwaccel,
+        "allow_local_vlm": bool(gate["allow_local_vlm"]),
+        "local_vlm_block_reason": str(gate["local_vlm_block_reason"]),
+        "game_coexist": bool(gate["game_coexist"]),
     }
+    return params
 
 
 class HaTldwHTTPServer(ThreadingHTTPServer):
@@ -1025,6 +1107,17 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
         extra_headers: dict[str, str] | None = None,
     ) -> None:
         if status >= 400 and self.command == "POST":
+            if not getattr(self, "_body_consumed", False):
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                except (TypeError, ValueError):
+                    length = -1
+                if 0 < length <= 65536:
+                    try:
+                        self.rfile.read(length)
+                        self._body_consumed = True
+                    except OSError:
+                        pass
             self.close_connection = True
         self.send_response(status)
         if self.close_connection:
@@ -1162,6 +1255,15 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
             if self.remote:
                 safe = {k: safe[k] for k in ("enabled_count", "vision_enabled_count", "available_count", "vision_available_count", "asr_enabled_count", "asr_available_count", "retry_after_sec") if k in safe}
             self._send_json({"ok": True, **safe})
+            return
+
+        if path == "/api/hardware":
+            if self.remote:
+                self._deny(403, "硬件探测仅限本机")
+                return
+            query = parse_qs(parsed.query)
+            refresh = str(query.get("refresh", ["0"])[0]).lower() in ("1", "true", "yes")
+            self._send_json(_hardware_payload(refresh=refresh))
             return
 
         if path == "/api/models/status":
@@ -1467,6 +1569,36 @@ class VideoIntelHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": False, "error": conflict}, status=409)
                 return
             self._send_json({"ok": True, "job_id": job_id, "discarded": discarded})
+            return
+
+        if path == "/api/hardware":
+            if self.remote:
+                return self._deny(403, "硬件设置仅限本机")
+            try:
+                body = self._read_json_body()
+            except (ValueError, json.JSONDecodeError):
+                return self._deny(400, "请求参数无效")
+            current = load_hardware_preferences(BASE_DIR)
+            manual_raw = body.get("manual_tier", current.get("manual_tier"))
+            if manual_raw in (None, "", "auto"):
+                manual_tier = None
+            elif isinstance(manual_raw, bool):
+                return self._deny(400, "手动档位须为自动或 0 到 4 档")
+            else:
+                try:
+                    manual_tier = int(manual_raw)
+                except (TypeError, ValueError):
+                    return self._deny(400, "手动档位须为自动或 0 到 4 档")
+                if manual_tier < 0 or manual_tier > 4:
+                    return self._deny(400, "手动档位须为自动或 0 到 4 档")
+            game = body.get("game_coexist", current.get("game_coexist", False))
+            if not isinstance(game, bool):
+                return self._deny(400, "游戏共存开关须为布尔值")
+            try:
+                save_hardware_preferences(BASE_DIR, {"manual_tier": manual_tier, "game_coexist": game})
+            except (OSError, ValueError) as exc:
+                return self._deny(500, f"保存硬件设置失败: {type(exc).__name__}")
+            self._send_json(_hardware_payload())
             return
 
         if path == "/api/pool":

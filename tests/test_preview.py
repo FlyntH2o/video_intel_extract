@@ -88,10 +88,10 @@ class Preview(unittest.TestCase):
                 self.assertIn("manifest+json", headers["Content-Type"])
                 self.assertEqual(json.loads(data)["share_target"]["method"],"GET")
             if path == "/sw.js":
-                self.assertIn(b"vie-shell-0.1.3-alpha6-v1", data)
+                self.assertIn(b"vie-shell-0.1.3-alpha7-v1", data)
             if path.endswith("health"):
                 self.assertIn("ocr_device", json.loads(data))
-                self.assertEqual(json.loads(data)["version"], "0.1.3-alpha.6")
+                self.assertEqual(json.loads(data)["version"], "0.1.3-alpha.7")
         self.assertEqual(self.request("/server.py")[0], 404)
 
     def test_frontend_layers_modules_and_traversal(self):
@@ -123,7 +123,7 @@ class Preview(unittest.TestCase):
         for path in ("/styles/base.css", "/modules/state.js"):
             self.assertEqual(self.request(path, remote=True, headers=jar)[0], 200, path)
         sw = self.request("/sw.js")[2]
-        self.assertIn(b"vie-shell-0.1.3-alpha6-v1", sw)
+        self.assertIn(b"vie-shell-0.1.3-alpha7-v1", sw)
         self.assertIn(b"styles\\/[a-z0-9-]+\\.css", sw)
         self.assertIn(b"modules\\/[a-z0-9-]+\\.js", sw)
 
@@ -364,7 +364,7 @@ class Preview(unittest.TestCase):
             cpu = create.return_value
             cpu.return_value = []
             create.side_effect = [RuntimeError("GPU unavailable"),cpu]
-            video.run_local_ocr([item], ocr_device="gpu",progress_cb=events.append)
+            video.run_local_ocr([item], ocr_device="gpu",progress_cb=events.append, isolate_gpu=False)
             self.assertFalse(cpu.call_args.kwargs["use_cls"])
             self.assertTrue(any("CPU" in e.get("ocr_device","") for e in events))
             read.reset_mock()
@@ -887,7 +887,7 @@ class Preview(unittest.TestCase):
         self.assertEqual(bearer.unredirected_hdrs.get("Authorization"), "Bearer " + key)
 
 
-    def _alpha6_min_job(self, job_id, **extra):
+    def _alpha7_min_job(self, job_id, **extra):
         job = {
             "job_id": job_id, "logs": [], "log_seq": 0, "status": "running", "stage": 0,
             "percent": 1, "cancel_event": threading.Event(), "vlm_skip_event": threading.Event(),
@@ -897,11 +897,11 @@ class Preview(unittest.TestCase):
         job.update(extra)
         return job
 
-    def test_alpha6_preserve_reuse_discard_flow(self):
+    def test_alpha7_preserve_reuse_discard_flow(self):
         with tempfile.TemporaryDirectory() as d, patch.object(server, "RUNS_DIR", Path(d)), \
                 patch.dict(server._JOBS, {}, clear=True), patch.object(server, "_REUSE_REFS", {}):
             old_id = "b" * 12
-            job = self._alpha6_min_job(old_id)
+            job = self._alpha7_min_job(old_id)
             server._JOBS[old_id] = job
 
             def fake_download(url, out_dir, **kw):
@@ -996,7 +996,7 @@ class Preview(unittest.TestCase):
             self.assertEqual(code, 403)
             job["remote"] = False
 
-    def test_alpha6_stale_preserved_cleanup_protects_active_refs(self):
+    def test_alpha7_stale_preserved_cleanup_protects_active_refs(self):
         import time as _time
         now_ms = int(_time.time() * 1000)
         old_ms = now_ms - 25 * 3600 * 1000
@@ -1041,7 +1041,7 @@ class Preview(unittest.TestCase):
             self.assertFalse((Path(d) / stale_chain / "preserved_manifest.json").exists())
             self.assertTrue((Path(d) / stale_root / "_dl_tmp" / "source.mp4").is_file())
 
-    def test_alpha6_gpu_fallback_reports_sanitized_reason(self):
+    def test_alpha7_gpu_fallback_reports_sanitized_reason(self):
         item = video.KeyframeItem(1, 0, "0", "0", 1, 1)
         events = []
         calls = {"gpu": 0, "cpu": 0}
@@ -1064,7 +1064,7 @@ class Preview(unittest.TestCase):
                 patch.object(video, "_gpu_engine", side_effect=gpu_engine), \
                 patch.object(video, "_create_rapidocr_engine", side_effect=cpu_engine), \
                 patch.object(video, "load_image_for_ocr", return_value=video.np.zeros((8, 8, 3), dtype="uint8")):
-            out = video.run_local_ocr([item], ocr_device="gpu", corner_pixel_mask=False, progress_cb=events.append)
+            out = video.run_local_ocr([item], ocr_device="gpu", corner_pixel_mask=False, progress_cb=events.append, isolate_gpu=False)
         messages = " || ".join(str(e.get("message", "")) for e in events)
         self.assertIn("DirectML GPU 推理异常（RuntimeError", messages)
         self.assertIn("已从第 1 帧平滑回退至 CPU", messages)
@@ -1074,7 +1074,7 @@ class Preview(unittest.TestCase):
         self.assertEqual(calls, {"gpu": 1, "cpu": 1})
         self.assertEqual(out[0].ocr_text, "ok")
 
-    def test_alpha6_log_epoch_ms_seq_across_midnight(self):
+    def test_alpha7_log_epoch_ms_seq_across_midnight(self):
         import time as _time
         t1 = _time.mktime((2027, 1, 1, 23, 59, 59, 0, 0, -1))
         t2 = _time.mktime((2027, 1, 2, 0, 0, 1, 0, 0, -1))
@@ -1091,7 +1091,7 @@ class Preview(unittest.TestCase):
         self.assertEqual(second["ts_ms"], int(t2 * 1000))
 
 
-    def test_alpha6_reuse_job_skips_download_and_preserves_chain(self):
+    def test_alpha7_reuse_job_skips_download_and_preserves_chain(self):
         import time as _time
         with tempfile.TemporaryDirectory() as d, patch.object(server, "RUNS_DIR", Path(d)), \
                 patch.object(server, "_JOBS", {}), patch.object(server, "_REUSE_REFS", {}):
@@ -1105,7 +1105,7 @@ class Preview(unittest.TestCase):
                         "comments": [{"rpid": "9", "author": "a", "likes": 1, "content": "c"}],
                         "source_meta": {"title": "t"}, "created_at_ms": int(_time.time() * 1000) - 1000}
             (src_dir / "preserved_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
-            job = self._alpha6_min_job(new_id, status="running", stage=1, percent=20, preserve_media=True,
+            job = self._alpha7_min_job(new_id, status="running", stage=1, percent=20, preserve_media=True,
                                        reuse_job_id=src_id, has_stage0=True)
             server._JOBS[new_id] = job
             seen = {}

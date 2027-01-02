@@ -6,7 +6,7 @@
 
 **本地优先、极度省词元的视频多模态省流工作台 —— 把长视频压成图文时间轴与精华热评**
 
-[![Version](https://img.shields.io/badge/Version-0.1.3--alpha.6-6366f1?style=flat-square)](#快速开始)
+[![Version](https://img.shields.io/badge/Version-0.1.3--alpha.7-6366f1?style=flat-square)](#快速开始)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-38bdf8?style=flat-square)](#快速开始)
 [![Mode](https://img.shields.io/badge/Local--First-Zero%20Telemetry-10b981?style=flat-square)](#隐私与安全)
 [![Suite](https://img.shields.io/badge/HaGemini%20Suite-HaTLDW-818cf8?style=flat-square)](#致谢与免责声明)
@@ -33,6 +33,15 @@
 
 ---
 
+## 0.1.3-alpha.7 检查点 2：OCR 子进程、硬件分级与本地视觉安全卸载
+
+- DirectML 离线文字识别改走独立短命子进程：命令行只传临时 JSON 路径，静态遮罩走 `.npy` 临时文件；stdout 使用纯 ASCII 协议，stderr 独立落日志，固定 `CREATE_NO_WINDOW` 并在游戏共存时降优先级；任务纳入 Windows Job Object，取消/超时直接终止整个进程组并确认退出后才归还 GPU 槽位，崩溃或异常 EOF 从当前帧回退 CPU。
+- 新增 Windows PDH 显存采样（`PdhAddEnglishCounterW` → `PdhGetCounterInfoW` → `PdhExpandWildCardPathW` → 逐项 `PdhAddCounterW`），按子进程真实 PID 与 DXGI AdapterLuid 验收专用显存回落；系统缺少计数器对象时如实标记为不可验证。
+- 视频提取任务按硬件五档拦截本地视觉：档 0/档 1 与游戏共存一律跳过或改走云端视觉节点；仅设置中心手动覆盖档 2 及以上且未开启游戏共存时放行。回环 HTTP 统一绕过系统代理，服务识别校验 `/api/ps` 与 `/api/v1/models` 响应结构，任务结束仅卸载本任务新加载的 Ollama / LM Studio 实例，预加载模型保留不动。
+- 双路径关闭思考：Ollama 在原始 HTTP 顶层与直连 SDK `extra_body` 发送 `reasoning_effort: none`，遇 400/422 剥离时记录警告并验证最终响应不含思考内容。
+- 设置中心新增硬件探测、五档生效档位、游戏共存切换与一键应用推荐参数；新增本机 `GET/POST /api/hardware`，远程访问返回 403；前端既有 0.1.2-beta.1 视觉样式与六层 CSS 顺序保持不变。
+
+[返回顶部](#哈基米省流-hatldw)
 ## 0.1.3-alpha.6 4K 抽帧性能重构与保留素材改参重跑
 
 - 阶段一抽帧改为 PyAV 帧级多线程解码（`thread_type="AUTO"`）+ 单会话复用 `VideoReformatter` 在 C 层等比缩到 320px 小图后再裁底 22%，切变阈值经 4K 真值合成片四档校准保持 27.0；非采样/非切变帧跳过拉普拉斯与 4K 原图转换，关键帧默认限宽 1920px 落盘；阶段缓存版本升至 `v: 2`。

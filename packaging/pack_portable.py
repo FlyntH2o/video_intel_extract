@@ -9,11 +9,19 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-EXCLUDE_DIRS = {".git", ".venv", "__pycache__", "runs", "ingest_queue", "dist", "build", "node_modules", ".secrets", ".pytest_cache"}
+EXCLUDE_DIRS = {".git", ".venv", "__pycache__", "runs", "ingest_queue", "dist", "build", "node_modules",
+                ".secrets", ".pytest_cache", "data", "video_extract_out", "scratch", "playwright-report",
+                "test-results"}
 EXCLUDE_NAMES = {"api_pool.local.json", "cookies.txt", ".env", ".env.local", ".DS_Store", "Thumbs.db", "desktop.ini",
-                 ".anchor-required"}
+                 ".anchor-required", ".portable", "auth.json", "token.json"}
 EXCLUDE_EXTS = {".pyc", ".pyo", ".log", ".gguf", ".safetensors", ".bin", ".pt", ".pth", ".ckpt"}
-PRIVATE_RE = re.compile(r"(?:^|/)(?:api_pool\.local\.json|.*\.local\.json|cookies\.txt|.*_cookies\.txt|\.env(?:\..*)?)$", re.I)
+PRIVATE_RE = re.compile(
+    r"(?:^|/)(?:api_pool\.local\.json|.*\.local\.json|.*\.local(?:\..*)?|"
+    r".*cookies?\.txt|.*_cookies\.txt|\.env(?:\..*)?|"
+    r"credentials.*\.json|client_secret.*\.json|"
+    r".*\.(?:tmp(?:\..*)?|part|pem|key))$",
+    re.I,
+)
 MAX_ONNX_BYTES = 50 * 1024 * 1024
 
 MODELS_GUIDE_TXT = """哈基米省流 HaTLDW · 本地 models/ 离线模型包目录说明

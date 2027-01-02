@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-视频内容多模态提取工具（本地优先、省词元原型 0.1.3-alpha.6）
+视频内容多模态提取工具（本地优先、省词元原型 0.1.3-alpha.7）
 管线流程：
 1. 低帧率扫描 + 像素差值/感知哈希去重 + 大跳变区间二分补帧 + 稳定性/清晰度过滤
 2. 本地离线 RapidOCR 提取画面文字，按文本相似度去重
@@ -19,6 +19,9 @@ import math
 import os
 import re
 import shutil
+import subprocess
+import sys
+import tempfile
 import threading
 import time
 from collections import deque
@@ -32,15 +35,27 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlencode, urlparse, urlunparse
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener, urlopen
 
 import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+from hatldw.api_pool import (
+    is_loopback_url as _is_loopback_url,
+    local_http_json,
+    local_service_kind,
+    local_service_root,
+    local_service_snapshot,
+    normalize_ollama_model_name,
+    ollama_version_diagnostic,
+)
+from hatldw.ocr_worker import OCR_PROTOCOL_PREFIX, OCR_WORKER_JOB_FLAG
 from hatldw.paths import resolve_data_dir
 
-APP_VERSION = "0.1.3-alpha.6"
+APP_VERSION = "0.1.3-alpha.7"
+OCR_WORKER_FIRST_TIMEOUT_SEC = 180.0
+OCR_WORKER_FRAME_TIMEOUT_SEC = 120.0
 # 底部硬字幕物理隔离带（占画面底部 22%，位于要求的 20%–25% 区间内）。
 HARD_SUB_BAND = (0.78, 1.0)
 CONTENT_ROI_BOTTOM_RATIO = 0.22
@@ -799,13 +814,10 @@ def _gpu_engine(provider: tuple[str, dict], threads: int, use_cls: bool):
 def default_ocr_device() -> str:
     if RapidOCR is None:
         return "未安装"
+    # 只读 EP 元数据，绝不在主进程创建 DirectML InferenceSession。
     provider = _gpu_provider()
     if provider:
-        try:
-            _gpu_engine(provider, 4, False)
-            return provider[0] + " GPU"
-        except Exception:
-            pass
+        return provider[0] + " GPU"
     return _cpu_layout(4, 4)[2]
 
 
@@ -1776,7 +1788,318 @@ def _sanitize_gpu_error_reason(exc: Exception) -> str:
     return text.strip()[:120]
 
 
-def _ocr_frames(items, max_w, static_mask, ocr_threads, ocr_device, use_cls, cancel_event, progress_cb):
+
+
+class _OcrWorkerError(RuntimeError):
+    """OCR worker 超时、握手失败或异常退出；由父进程从当前帧回退 CPU。"""
+
+
+_WORKER_JOB_OBJECT_KILL_ON_CLOSE = 0x2000
+_OLLAMA_VERSION_LOGGED = False
+
+
+def _worker_command(job_json_path: Path | str) -> list[str]:
+    path = str(job_json_path)
+    if getattr(sys, "frozen", False):
+        return [sys.executable, OCR_WORKER_JOB_FLAG, path]
+    base_executable = str(getattr(sys, "_base_executable", "") or sys.executable)
+    executable = base_executable if base_executable != sys.executable else sys.executable
+    return [executable, "-m", "hatldw.ocr_worker", path]
+
+
+def _worker_env() -> dict[str, str]:
+    env = os.environ.copy()
+    base_executable = str(getattr(sys, "_base_executable", "") or sys.executable)
+    if not getattr(sys, "frozen", False) and base_executable != sys.executable:
+        env["__PYVENV_LAUNCHER__"] = sys.executable
+    return env
+
+
+def _worker_creationflags(game_coexist: bool = False) -> int:
+    if os.name != "nt":
+        return 0
+    flags = int(getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if game_coexist:
+        flags |= int(getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0))
+    return flags
+
+
+
+
+def _create_win_job(proc: subprocess.Popen) -> int | None:
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class BASIC_LIMIT(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_longlong),
+                ("PerJobUserTimeLimit", ctypes.c_longlong),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class IO_COUNTERS(ctypes.Structure):
+            _fields_ = [(name, ctypes.c_uint64) for name in (
+                "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+                "ReadTransferCount", "WriteTransferCount", "OtherTransferCount")]
+
+        class EXTENDED_LIMIT(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", BASIC_LIMIT),
+                ("IoInfo", IO_COUNTERS),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        kernel32.SetInformationJobObject.restype = wintypes.BOOL
+        kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+        kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        kernel32.TerminateJobObject.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        info = EXTENDED_LIMIT()
+        info.BasicLimitInformation.LimitFlags = _WORKER_JOB_OBJECT_KILL_ON_CLOSE
+        if not kernel32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
+            kernel32.CloseHandle(job)
+            return None
+        handle = getattr(proc, "_handle", None)
+        if handle and kernel32.AssignProcessToJobObject(job, wintypes.HANDLE(int(handle))):
+            return int(job)
+        kernel32.CloseHandle(job)
+        return None
+    except Exception as exc:
+        log.warning("OCR worker Job Object 创建失败：%s", _sanitize_gpu_error_reason(exc))
+        return None
+
+
+def _terminate_win_job(job: int | None) -> None:
+    if job and os.name == "nt":
+        try:
+            import ctypes
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.TerminateJobObject.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+            kernel32.TerminateJobObject.restype = ctypes.c_int
+            kernel32.TerminateJobObject(ctypes.c_void_p(job), 1)
+        except Exception:
+            pass
+
+
+def _close_win_job(job: int | None) -> None:
+    if job and os.name == "nt":
+        try:
+            import ctypes
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            kernel32.CloseHandle.restype = ctypes.c_int
+            kernel32.CloseHandle(ctypes.c_void_p(job))
+        except Exception:
+            pass
+
+
+def _ensure_worker_exit(proc: subprocess.Popen | None, job: int | None) -> bool:
+    """终止整个 Job 并最多等待 2 秒；只有确认退出才允许释放 GPU 槽位。"""
+    if proc is None:
+        _close_win_job(job)
+        return True
+    try:
+        if proc.poll() is None:
+            _terminate_win_job(job)
+            if job is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                _terminate_win_job(job)
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=0.2)
+                except subprocess.TimeoutExpired:
+                    return False
+        return proc.poll() is not None
+    finally:
+        if proc.poll() is not None:
+            _close_win_job(job)
+
+
+def _decode_worker_message(line: str) -> dict[str, Any] | None:
+    text = str(line or "").strip()
+    if not text.startswith(OCR_PROTOCOL_PREFIX):
+        return None
+    try:
+        payload = json.loads(text[len(OCR_PROTOCOL_PREFIX):])
+    except json.JSONDecodeError as exc:
+        raise _OcrWorkerError("OCR worker 协议 JSON 无效") from exc
+    if not isinstance(payload, dict):
+        raise _OcrWorkerError("OCR worker 协议消息不是对象")
+    return payload
+
+
+def _worker_message(messages: Queue, proc: subprocess.Popen, cancel_event: threading.Event | None,
+                    timeout_sec: float) -> dict[str, Any]:
+    deadline = time.monotonic() + max(0.05, float(timeout_sec))
+    while True:
+        if cancel_event is not None and cancel_event.is_set():
+            raise JobCancelledError("任务已被用户中止")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise _OcrWorkerError(f"OCR worker 超时（{float(timeout_sec):g} 秒）")
+        try:
+            item = messages.get(timeout=min(0.1, remaining))
+        except Empty:
+            continue
+        if item is None:
+            raise _OcrWorkerError("OCR worker 异常 EOF")
+        if isinstance(item, BaseException):
+            raise _OcrWorkerError(f"OCR worker 输出读取失败（{type(item).__name__}）")
+        payload = _decode_worker_message(item)
+        if payload is not None:
+            return payload
+
+
+def _ocr_worker_frames(items, max_w, static_mask, ocr_threads, ocr_device, use_cls, cancel_event,
+                       progress_cb, game_coexist, provider, state):
+    """启动独立 worker 并逐帧产出；finally 中终止整个 Job，确认退出后再归还 GPU 槽。"""
+    temp_parent = Path(resolve_data_dir()) / "temp"
+    try:
+        temp_parent.mkdir(parents=True, exist_ok=True)
+        temp_dir = Path(tempfile.mkdtemp(prefix="hatldw_ocr_", dir=str(temp_parent)))
+    except OSError:
+        temp_dir = Path(tempfile.mkdtemp(prefix="hatldw_ocr_"))
+    proc: subprocess.Popen | None = None
+    job: int | None = None
+    log_handle = None
+    reader: threading.Thread | None = None
+    messages: Queue = Queue()
+    succeeded = False
+    try:
+        mask_path = ""
+        if static_mask is not None:
+            mask_path = str(temp_dir / "static_mask.npy")
+            np.save(mask_path, static_mask)
+        job_path = temp_dir / "job.json"
+        job_payload = {
+            "frames": [{"frame_path": str(Path(item.frame_path))} for item in items],
+            "max_w": int(max_w), "static_mask_path": mask_path, "ocr_threads": int(ocr_threads),
+            "ocr_device": str(ocr_device), "use_cls": bool(use_cls), "game_coexist": bool(game_coexist),
+        }
+        job_path.write_text(json.dumps(job_payload, ensure_ascii=True), encoding="utf-8")
+        log_path = temp_dir / "worker.log"
+        log_handle = log_path.open("ab", buffering=0)
+        proc = subprocess.Popen(
+            _worker_command(job_path), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=log_handle,
+            cwd=str(Path(__file__).resolve().parent), env=_worker_env(), text=True, encoding="utf-8",
+            errors="replace", bufsize=1, creationflags=_worker_creationflags(bool(game_coexist)),
+        )
+        job = _create_win_job(proc)
+
+        def pump() -> None:
+            try:
+                if proc.stdout is not None:
+                    for line in proc.stdout:
+                        messages.put(line)
+            except Exception as exc:
+                messages.put(exc)
+            finally:
+                messages.put(None)
+
+        reader = threading.Thread(target=pump, name="ocr-worker-reader", daemon=True)
+        reader.start()
+        hello = _worker_message(messages, proc, cancel_event, OCR_WORKER_FIRST_TIMEOUT_SEC)
+        if hello.get("type") == "error":
+            raise _OcrWorkerError(str(hello.get("message") or "OCR worker 启动失败"))
+        if hello.get("type") != "hello":
+            raise _OcrWorkerError("OCR worker 首条消息不是握手包")
+        if int(hello.get("pid") or 0) != int(proc.pid):
+            raise _OcrWorkerError("OCR worker 握手 PID 与实际进程不符")
+        label = str(hello.get("device") or (provider[0] + " GPU" if provider else "CPU"))
+        if provider and "GPU" not in label:
+            label = provider[0] + " GPU"
+        _emit(progress_cb, 2, 30,
+              f"{OCR_BACKEND} · {label} · 倒置检测{'开' if use_cls else '关'}",
+              ocr_device=label, ocr_worker_pid=int(proc.pid))
+        for seq in range(len(items)):
+            message = _worker_message(messages, proc, cancel_event, OCR_WORKER_FRAME_TIMEOUT_SEC)
+            if message.get("type") == "error":
+                raise _OcrWorkerError(str(message.get("message") or "OCR worker 帧处理失败"))
+            if message.get("type") != "frame" or int(message.get("seq", -1)) != seq:
+                raise _OcrWorkerError("OCR worker 帧序号不符")
+            rows = message.get("entries")
+            if not isinstance(rows, list):
+                raise _OcrWorkerError("OCR worker 结果格式无效")
+            entries: list[tuple[Any, str, float]] = []
+            for row in rows:
+                if isinstance(row, (list, tuple)) and len(row) >= 3:
+                    entries.append((row[0], str(row[1]), float(row[2])))
+            yield entries, int(message.get("h_orig") or 0), (
+                int(message.get("h_cur") or 0), int(message.get("w_cur") or 0))
+        succeeded = True
+    except Exception:
+        # 仅记录脱敏原因，不把 worker 日志原文/路径带进进度事件。
+        try:
+            detail = _sanitize_gpu_error_reason(sys.exc_info()[1] or _OcrWorkerError("unknown"))
+            if detail:
+                log.warning("OCR worker 异常：%s", detail)
+        except Exception:
+            pass
+        raise
+    finally:
+        try:
+            if proc is not None and succeeded:
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    pass
+            exited = _ensure_worker_exit(proc, job)
+            state["exited"] = bool(exited)
+            if not exited:
+                log.warning("OCR worker 在 2 秒内未确认退出，保留 GPU 槽位防止重叠占用")
+        finally:
+            if proc is not None and proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
+            if log_handle is not None:
+                try:
+                    log_handle.close()
+                except Exception:
+                    pass
+            if reader is not None:
+                reader.join(timeout=0.2)
+            try:
+                shutil.rmtree(temp_dir, ignore_errors=True)
+            except Exception:
+                pass
+
+
+def _ocr_frames(items, max_w, static_mask, ocr_threads, ocr_device, use_cls, cancel_event, progress_cb,
+                *, isolated: bool = True, game_coexist: bool = False):
+    if game_coexist:
+        ocr_threads = max(1, min(int(ocr_threads or 4), 2))
     def prepare(item):
         _check_cancel(cancel_event)
         img = load_image_for_ocr(Path(item.frame_path))
@@ -1798,9 +2121,42 @@ def _ocr_frames(items, max_w, static_mask, ocr_threads, ocr_device, use_cls, can
         return raw, height, img.shape[:2]
 
     provider = None if ocr_device == "cpu" else _gpu_provider()
+    pos = 0
+    if provider and isolated:
+        if not _GPU_SLOT.acquire(blocking=False):
+            provider = None
+        else:
+            state = {"slot_held": True, "exited": False}
+            stream = _ocr_worker_frames(
+                items, max_w, static_mask, ocr_threads, ocr_device, use_cls, cancel_event,
+                progress_cb, game_coexist, provider, state,
+            )
+            try:
+                for index, result in enumerate(stream):
+                    pos = index + 1
+                    yield result
+                return
+            except JobCancelledError:
+                raise
+            except Exception as exc:
+                reason = _sanitize_gpu_error_reason(exc)
+                detail = f"：{reason}" if reason else ""
+                _emit(
+                    progress_cb, 2, 30 + pos * 28 // max(len(items), 1),
+                    f"{provider[0]} GPU 推理异常（{type(exc).__name__}{detail}），"
+                    f"已从第 {pos + 1} 帧平滑回退至 CPU",
+                    ocr_device="CPU（GPU 回退）",
+                )
+                provider = None
+            finally:
+                try:
+                    stream.close()
+                finally:
+                    if state.get("slot_held") and state.get("exited"):
+                        _GPU_SLOT.release()
+                        state["slot_held"] = False
     if provider and not _GPU_SLOT.acquire(blocking=False):
         provider = None
-    pos = 0
     while pos < len(items):
         workers, intra, label = _cpu_layout(ocr_threads, len(items) - pos)
         if provider:
@@ -1875,6 +2231,8 @@ def run_local_ocr(
     progress_cb: ProgressCallback | None = None,
     ocr_device: str = "auto",
     use_cls: bool = False,
+    isolate_gpu: bool = True,
+    game_coexist: bool = False,
 ) -> list[KeyframeItem]:
     if RapidOCR is None:
         _emit(progress_cb, 2, 55, "未安装 RapidOCR，跳过本地 OCR 步骤。")
@@ -1895,7 +2253,10 @@ def run_local_ocr(
     last_text = ""
     total = max(len(items), 1)
 
-    frames = _ocr_frames(items, max_w, static_mask, ocr_threads, ocr_device, use_cls, cancel_event, progress_cb)
+    frames = _ocr_frames(
+        items, max_w, static_mask, ocr_threads, ocr_device, use_cls, cancel_event, progress_cb,
+        isolated=isolate_gpu, game_coexist=game_coexist,
+    )
     for pos, (raw_out, h_orig, (h_cur, w_cur)) in enumerate(frames, start=1):
         item = items[pos - 1]
         entries = _parse_ocr_entries(raw_out)
@@ -2128,6 +2489,167 @@ def extract_vlm_hard_subtitles(items: list[KeyframeItem]) -> list[dict[str, Any]
     return subs
 
 
+class _LocalVlmTracker:
+    """记录任务前本地模型快照与本次实际尝试的节点，任务结束仅卸载新增实例。"""
+
+    def __init__(self) -> None:
+        self.candidates: dict[str, dict[str, Any]] = {}
+        self.pre: dict[str, dict[str, Any]] = {}
+        self.attempted: set[str] = set()
+        self.prepared = False
+
+    def add_candidate(self, base_url: str, api_key: str = "", model: str = "") -> str:
+        if not _is_loopback_url(base_url):
+            return ""
+        root = local_service_root(base_url)
+        if not root:
+            return ""
+        candidate = self.candidates.setdefault(root, {"base_url": base_url, "api_key": api_key or "", "models": set()})
+        if api_key and not candidate["api_key"]:
+            candidate["api_key"] = api_key
+        if model:
+            candidate["models"].add(str(model))
+        return root
+
+    def prepare(self) -> None:
+        if self.prepared:
+            return
+        self.prepared = True
+        for root, candidate in self.candidates.items():
+            snapshot = local_service_snapshot(candidate["base_url"], candidate["api_key"], timeout=1.5)
+            self.pre[root] = snapshot
+            if not snapshot.get("ok"):
+                log.warning("本地视觉服务 %s 未能确认类型或读取模型快照，跳过自动卸载", root)
+
+    def mark_attempt(self, base_url: str, api_key: str = "", model: str = "") -> None:
+        root = self.add_candidate(base_url, api_key, model)
+        if root:
+            self.attempted.add(root)
+            if not self.prepared:
+                self.prepare()
+
+    def cleanup(self) -> None:
+        for root in sorted(self.attempted):
+            candidate = self.candidates.get(root)
+            snapshot = self.pre.get(root)
+            try:
+                _unload_new_local_models(snapshot, candidate)
+            except Exception as exc:
+                log.warning("本地视觉模型自动卸载失败（%s）：%s", root, type(exc).__name__)
+
+
+def _unload_new_local_models(pre: dict[str, Any] | None, candidate: dict[str, Any] | None) -> None:
+    if not pre or not candidate or not pre.get("ok"):
+        return
+    base_url = str(candidate.get("base_url") or "")
+    api_key = str(candidate.get("api_key") or "")
+    kind = str(pre.get("kind") or "unknown")
+    root = str(pre.get("root") or "")
+    if not root or not _is_loopback_url(base_url) or kind not in ("ollama", "lm_studio"):
+        return
+    post = local_service_snapshot(base_url, api_key, timeout=1.5)
+    if not post.get("ok") or post.get("kind") != kind:
+        log.warning("本地视觉服务 %s 任务后类型无法确认，跳过自动卸载", root)
+        return
+    targets = sorted(str(item) for item in (candidate.get("models") or set()) if str(item).strip())
+    if not targets:
+        return
+    if kind == "ollama":
+        pre_loaded = set(pre.get("loaded") or [])
+        post_loaded = set(post.get("loaded") or [])
+        version = ollama_version_diagnostic()
+        if version:
+            log.info("本机 Ollama 诊断版本：%s", version)
+        for target in targets:
+            normalized = normalize_ollama_model_name(target)
+            if normalized not in post_loaded:
+                log.info("Ollama 目标模型 %s 任务后未加载，无需卸载", target)
+                continue
+            if normalized in pre_loaded:
+                log.info("Ollama 模型 %s 在任务前已预加载，保留不卸载", target)
+                continue
+            status, data = local_http_json(
+                root + "/api/generate", "POST",
+                {"model": target, "prompt": "", "keep_alive": 0}, api_key=api_key, timeout=5.0,
+            )
+            if not 200 <= status < 300 or not isinstance(data, dict) or data.get("done_reason") != "unload":
+                log.warning("Ollama 卸载请求未确认 done_reason=unload（HTTP %s，模型 %s）", status, target)
+                continue
+            deadline = time.monotonic() + 5.0
+            removed = False
+            while time.monotonic() < deadline:
+                check = local_service_snapshot(base_url, api_key, timeout=1.0)
+                if (check.get("ok") and check.get("kind") == "ollama"
+                        and normalized not in set(check.get("loaded") or [])):
+                    removed = True
+                    break
+                time.sleep(0.2)
+            if removed:
+                log.info("已精准卸载本任务新加载的 Ollama 模型：%s", target)
+            else:
+                log.warning("Ollama 模型 %s 卸载后在 5 秒内仍出现在 /api/ps", target)
+        return
+    pre_ids = set(pre.get("instance_ids") or [])
+    lower_targets = [item.casefold() for item in targets]
+    for item in post.get("models") or []:
+        key = str(item.get("key") or "").strip().casefold()
+        target_match = any(
+            key and (key == target or key.endswith("/" + target) or target.endswith("/" + key))
+            for target in lower_targets
+        )
+        for instance_id in item.get("instance_ids") or []:
+            if instance_id in pre_ids:
+                continue
+            instance_lower = str(instance_id).casefold()
+            if not target_match and not any(target in instance_lower for target in lower_targets):
+                continue
+            status, _data = local_http_json(
+                root + "/api/v1/models/unload", "POST", {"instance_id": instance_id},
+                api_key=api_key, timeout=5.0,
+            )
+            if 200 <= status < 300:
+                log.info("已精准卸载本任务新加载的 LM Studio 实例：%s", instance_id)
+            else:
+                log.warning("LM Studio 卸载实例失败（HTTP %s，实例 %s）", status, instance_id)
+
+
+def _vision_pool_nodes(pool_client: Any, allow_local: bool) -> list[dict[str, Any]]:
+    if pool_client is None:
+        return []
+    try:
+        nodes = list(pool_client.available_nodes("vision", allow_local=allow_local))
+    except TypeError:
+        nodes = list(pool_client.available_nodes("vision"))
+    if not allow_local:
+        nodes = [n for n in nodes if not (
+            str(n.get("provider") or "").strip().lower() == "local"
+            and _is_loopback_url(str(n.get("base_url") or ""))
+        )]
+    return nodes
+
+
+def _pool_wait_seconds(pool_client: Any, allow_local: bool) -> int | None:
+    if allow_local:
+        return pool_client.next_available_wait_sec("vision")
+    try:
+        return pool_client.next_available_wait_sec("vision", allow_local=False)
+    except TypeError:
+        return pool_client.next_available_wait_sec("vision")
+
+
+def _extract_vlm_final_text(resp: Any) -> str:
+    choices = getattr(resp, "choices", None) or []
+    message = getattr(choices[0], "message", None) if choices else None
+    for attr in ("reasoning_content", "reasoning"):
+        if getattr(message, attr, None):
+            log.warning("视觉响应仍包含思考字段 %s，已丢弃并仅解析最终答案", attr)
+    content = str(getattr(message, "content", "") or "")
+    stripped = re.sub(r"<think>[\s\S]*?</think>", "", content, flags=re.I).strip()
+    if stripped != content.strip():
+        log.warning("视觉响应仍包含 <think> 思考段，已丢弃并仅解析最终答案")
+    return stripped
+
+
 def describe_with_vlm(
     items: list[KeyframeItem],
     base_url: str = "",
@@ -2142,6 +2664,55 @@ def describe_with_vlm(
     progress_cb: ProgressCallback | None = None,
     max_vlm_batches: int = 16,
     vlm_skip_event: threading.Event | None = None,
+    allow_local_vlm: bool = True,
+    local_vlm_block_reason: str = "",
+) -> bool:
+    """视觉调用统一入口：负责本地服务快照、客户端关闭与 try/finally 精准卸载。"""
+    tracker = _LocalVlmTracker()
+    holder: dict[str, Any] = {"client": None, "http_client": None}
+    try:
+        return _describe_with_vlm_impl(
+            items, base_url=base_url, api_key=api_key, model=model, batch_size=batch_size,
+            prompt_mode=prompt_mode, no_think=no_think, pool_client=pool_client,
+            extract_text_and_subs=extract_text_and_subs, cancel_event=cancel_event,
+            progress_cb=progress_cb, max_vlm_batches=max_vlm_batches, vlm_skip_event=vlm_skip_event,
+            allow_local_vlm=allow_local_vlm, local_vlm_block_reason=local_vlm_block_reason,
+            tracker=tracker, client_holder=holder,
+        )
+    finally:
+        client = holder.get("client") if isinstance(holder, dict) else None
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
+        http_client = holder.get("http_client") if isinstance(holder, dict) else None
+        if http_client is not None:
+            try:
+                http_client.close()
+            except Exception:
+                pass
+        tracker.cleanup()
+
+
+def _describe_with_vlm_impl(
+    items: list[KeyframeItem],
+    base_url: str = "",
+    api_key: str = "",
+    model: str = "",
+    batch_size: int = 4,
+    prompt_mode: str = "standard",
+    no_think: bool = True,
+    pool_client: Any = None,
+    extract_text_and_subs: bool = False,
+    cancel_event: threading.Event | None = None,
+    progress_cb: ProgressCallback | None = None,
+    max_vlm_batches: int = 16,
+    vlm_skip_event: threading.Event | None = None,
+    allow_local_vlm: bool = True,
+    local_vlm_block_reason: str = "",
+    tracker: _LocalVlmTracker | None = None,
+    client_holder: dict[str, Any] | None = None,
 ) -> bool:
     """批量识图；云端池默认最多 16 批，超容量时按全片时间轴均匀抽样首尾分镜。"""
     if pool_client is None and OpenAI is None:
@@ -2149,6 +2720,13 @@ def describe_with_vlm(
         return False
     if not items:
         return False
+    if not allow_local_vlm and pool_client is None and _is_loopback_url(base_url):
+        reason = local_vlm_block_reason or "当前硬件档位禁止启用本地视觉模型。"
+        _emit(progress_cb, 3, 84, f"已安全跳过本地视觉模型：{reason}",
+              vlm_cooling_down=False, can_skip_vlm=False, vlm_skipped=True)
+        return False
+    if tracker is None:
+        tracker = _LocalVlmTracker()
 
     batch_size = max(1, min(9, int(batch_size)))
     try:
@@ -2163,16 +2741,42 @@ def describe_with_vlm(
         if len(selected_items) > budget:
             idxs = sorted({int(round(i * (len(selected_items) - 1) / max(1, budget - 1))) for i in range(budget)})
             selected_items = [selected_items[i] for i in idxs]
-    client = OpenAI(base_url=base_url, api_key=api_key) if pool_client is None else None
+    client = None
+    if pool_client is None:
+        if _is_loopback_url(base_url):
+            try:
+                import httpx as http_backend
+            except ImportError:  # 当前 OpenAI SDK 3.76 使用同接口的 httpx2 后端。
+                import httpx2 as http_backend
+            http_client = http_backend.Client(trust_env=False, timeout=120.0)
+            client = OpenAI(base_url=base_url, api_key=api_key, http_client=http_client, timeout=120.0)
+            if client_holder is not None:
+                client_holder["http_client"] = http_client
+        else:
+            client = OpenAI(base_url=base_url, api_key=api_key)
+        if client_holder is not None:
+            client_holder["client"] = client
+        tracker.add_candidate(base_url, api_key, model)
     # 保留所有帧，免费池最多四帧一批，避免低清拼图和长片抽样漏帧。
     cols = 2
     interval = 2.5
     if pool_client is not None:
-        nodes = pool_client.available_nodes("vision")
+        nodes = _vision_pool_nodes(pool_client, allow_local_vlm)
+        if not nodes:
+            reason = local_vlm_block_reason if not allow_local_vlm else "没有可用视觉节点"
+            _emit(progress_cb, 3, 62, f"视觉池跳过：{reason}",
+                  vlm_cooling_down=False, can_skip_vlm=False, vlm_skipped=False)
+            return False
+        for node in nodes:
+            if (str(node.get("provider") or "").strip().lower() == "local"
+                    or _is_loopback_url(str(node.get("base_url") or ""))):
+                tracker.add_candidate(str(node.get("base_url") or ""),
+                                      str(node.get("api_key") or ""), str(node.get("model") or ""))
         if len(nodes) == 1 and nodes[0].get("provider") != "local":
             interval = 5.0
         sample_tag = f"，全片均匀抽样 {len(selected_items)}/{len(items)} 帧，最多 {max_batches} 批" if len(selected_items) < len(items) else f"，最多 {max_batches} 批"
         _emit(progress_cb, 3, 62, f"视觉池：{len(items)} 帧，2 列，每格 640px，{batch_size} 帧/批{sample_tag}")
+    tracker.prepare()
     total_batches = math.ceil(len(selected_items) / batch_size)
     mode_tag = "无障碍口述" if prompt_mode == "accessible_ad" else "标准摘要"
     if extract_text_and_subs:
@@ -2224,7 +2828,7 @@ def describe_with_vlm(
                 return finish_skipped()
             _check_cancel(cancel_event)
             if pool_client is not None:
-                wait = pool_client.next_available_wait_sec("vision")
+                wait = _pool_wait_seconds(pool_client, allow_local_vlm)
                 if wait is None or (wait and wait + 1 > budget):
                     reason = "无可用节点" if wait is None else f"剩余冷却 {wait}s 超出本批等待预算"
                     report(f"{reason}，停止识图，保留已有结果")
@@ -2246,11 +2850,16 @@ def describe_with_vlm(
             if attempt > 1:
                 report(f"重试 {attempt - 1}/2，尚缺 {len(pending)} 帧")
             try:
+                allow_kwargs = {"allow_local": False} if not allow_local_vlm else {}
                 raw, note = pool_client.chat_completion(
                     messages=payload["messages"], capability="vision",
                     thinking_override=("off" if no_think else "on"), temperature=0.2,
                     timeout=60.0, min_interval_sec=interval, max_429_retries=0,
                     cancel_event=cancel_event,
+                    on_node_attempt=lambda node: tracker.mark_attempt(
+                        str(node.get("base_url") or ""), str(node.get("api_key") or ""),
+                        str(node.get("model") or "")),
+                    **allow_kwargs,
                 )
             except InterruptedError:
                 _check_cancel(cancel_event)
@@ -2273,22 +2882,35 @@ def describe_with_vlm(
                 return finish_skipped()
             if pending:
                 report(f"重试上限，本批成功 {len(batch) - len(pending)}/{len(batch)} 帧")
-                if pool_client.next_available_wait_sec("vision") != 0:
+                if _pool_wait_seconds(pool_client, allow_local_vlm) != 0:
                     report("节点持续不可用，停止识图，保留已完成批次")
                     return False
             continue
 
         assert client is not None
+        local_direct = _is_loopback_url(base_url)
+        call_payload = dict(payload)
+        if local_direct and no_think and local_service_kind(base_url, api_key, timeout=1.0) == "ollama":
+            extra_body = dict(call_payload.get("extra_body") or {})
+            extra_body["reasoning_effort"] = "none"
+            call_payload["extra_body"] = extra_body
+            log.info("直连 Ollama 视觉请求关闭思考：extra_body.reasoning_effort=none")
+        call_extra = {"timeout": 120.0} if local_direct else {}
+        tracker.mark_attempt(base_url, api_key, model or "vision")
         try:
-            resp = client.chat.completions.create(**payload)
+            resp = client.chat.completions.create(**call_payload, **call_extra)
         except Exception as exc:
             err_msg = str(exc).lower()
-            if "extra_body" in payload and any(k in err_msg for k in ("extra_body", "enable_thinking", "chat_template_kwargs", "unknown", "unrecognized", "400", "422")):
-                fallback_payload = {k: v for k, v in payload.items() if k != "extra_body"}
-                resp = client.chat.completions.create(**fallback_payload)
+            status_code = getattr(exc, "status_code", None)
+            if "extra_body" in call_payload and (status_code in (400, 422) or any(
+                    k in err_msg for k in ("extra_body", "enable_thinking", "chat_template_kwargs",
+                                           "unknown", "unrecognized", "400", "422"))):
+                log.warning("直连视觉节点不支持 extra_body 思考控制（HTTP %s），已剥离并重试", status_code or "unknown")
+                fallback_payload = {k: v for k, v in call_payload.items() if k != "extra_body"}
+                resp = client.chat.completions.create(**fallback_payload, **call_extra)
             else:
                 raise
-        raw = (resp.choices[0].message.content or "").strip()
+        raw = _extract_vlm_final_text(resp)
         _apply_vlm_parsed_batch(batch, raw)
     return False
 
@@ -3924,7 +4546,8 @@ def _probe_vlm_endpoint(base_url: str, api_key: str) -> tuple[bool, str]:
     if api_key:
         req.add_header("Authorization", f"Bearer {api_key}")
     try:
-        with urlopen(req, timeout=4) as resp:
+        open_call = build_opener(ProxyHandler({})).open if _is_loopback_url(base_url) else urlopen
+        with open_call(req, timeout=4) as resp:
             raw = resp.read().decode("utf-8", errors="ignore")
             if resp.status >= 400:
                 return False, f"HTTP {resp.status}"
@@ -3976,6 +4599,9 @@ def run_pipeline(
     asr_language: str = "auto",
     preset: str = "balanced",
     hwaccel: str = "off",
+    allow_local_vlm: bool = True,
+    local_vlm_block_reason: str = "",
+    game_coexist: bool = False,
 ) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     stage_cache = Path(cache_dir) if cache_dir is not None else (out_dir / ".hatldw_cache")
@@ -4017,6 +4643,7 @@ def run_pipeline(
             dedup_rolling_subs=dedup_rolling_subs,
             cancel_event=cancel_event,
             progress_cb=progress_cb,
+            game_coexist=game_coexist,
         )
         stage2_sec = round(time.perf_counter() - t2, 2)
         _emit(progress_cb, 2, 60, f"[2/4] 完成，耗时 {stage2_sec:.1f}s（去重后剩 {len(kfs)} 张高信息量关键帧）")
@@ -4031,7 +4658,10 @@ def run_pipeline(
         max_batches = 16
     max_batches = max(4, min(40, max_batches))
     vsrc = str(vlm_source or "auto").strip().lower()
-    has_pool_vision = pool_client is not None and bool(pool_client.available_nodes(capability="vision"))
+    all_vision_nodes = list(pool_client.available_nodes(capability="vision")) if pool_client is not None else []
+    eligible_vision_nodes = _vision_pool_nodes(pool_client, allow_local_vlm) if pool_client is not None else []
+    has_pool_vision = bool(eligible_vision_nodes)
+    local_pool_blocked = bool(not allow_local_vlm and all_vision_nodes and not eligible_vision_nodes)
     extract_text_and_subs = not ocr_enabled
     mode_tag = "无障碍口述" if vlm_prompt_mode == "accessible_ad" else "标准摘要"
     if extract_text_and_subs:
@@ -4045,9 +4675,14 @@ def run_pipeline(
         reason = "未启用"
     elif not kfs:
         reason = "没有命中帧"
+    elif not allow_local_vlm and vsrc in ("manual", "auto") and vlm_url.strip() and _is_loopback_url(vlm_url.strip()):
+        reason = local_vlm_block_reason or "当前硬件档位禁止启用本地视觉模型，已安全跳过。"
     elif not use_pool:
         if vsrc == "pool" or not vlm_url.strip():
-            reason = "没有可用视觉节点" if vsrc == "pool" else "未配置视觉模型"
+            if local_pool_blocked:
+                reason = local_vlm_block_reason or "当前硬件档位禁止启用本地视觉模型，已安全跳过。"
+            else:
+                reason = "没有可用视觉节点" if vsrc == "pool" else "未配置视觉模型"
         elif OpenAI is None:
             reason = "缺少本地接口组件"
         else:
@@ -4074,6 +4709,8 @@ def run_pipeline(
                 progress_cb=progress_cb,
                 max_vlm_batches=max_batches,
                 vlm_skip_event=vlm_skip_event,
+                allow_local_vlm=allow_local_vlm,
+                local_vlm_block_reason=local_vlm_block_reason,
             ))
         except JobCancelledError:
             raise

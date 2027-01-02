@@ -207,7 +207,7 @@ class BrowserReview(unittest.TestCase):
         elif re.fullmatch(r"modules/[a-z0-9-]+\.js", path):
             route.fulfill(path=WEB / path, content_type="text/javascript; charset=utf-8")
         elif path == "api/health":
-            route.fulfill(json={"ok": True, "version": "0.1.3-alpha.6", "ytdlp_available": True, "ocr_backend": "rapidocr", "ocr_device": "DirectML GPU"})
+            route.fulfill(json={"ok": True, "version": "0.1.3-alpha.7", "ytdlp_available": True, "ocr_backend": "rapidocr", "ocr_device": "DirectML GPU"})
         elif path == "api/pool":
             route.fulfill(json={"ok": True, "nodes": [], "available_count": 1, "vision_available_count": 1})
         elif path == "api/extract":
@@ -308,7 +308,7 @@ class BrowserReview(unittest.TestCase):
         from threading import Thread
         import mimetypes
         old, down, count = True, False, 1
-        version = '0.1.3-alpha.6'
+        version = '0.1.3-alpha.7'
         old_worker = b"""self.oninstall=e=>e.waitUntil(caches.open('vie-shell-alpha10-v1')
           .then(c=>c.put('/',new Response('stale alpha.10'))));
           self.onactivate=e=>e.waitUntil(self.clients.claim());"""
@@ -381,7 +381,7 @@ class BrowserReview(unittest.TestCase):
                 for page in pages:
                     self.assertEqual(page.evaluate('window.checks')[2]['percent'],42)
                 self.assertFalse([k for k in a.evaluate('caches.keys()') if k.startswith('vie-shell-')])
-                self.assertIn("vie-shell-0.1.3-alpha6-v1", a.request.get(base + "sw.js").text())
+                self.assertIn("vie-shell-0.1.3-alpha7-v1", a.request.get(base + "sw.js").text())
                 a.fill('#videoUrlInput','保留输入')
                 b.reload()
                 b.click('#openLibrary')
@@ -1934,7 +1934,7 @@ class BrowserReview(unittest.TestCase):
             p.context.close()
 
 
-    def _alpha6_glow_metrics(self, p, selector):
+    def _alpha7_glow_metrics(self, p, selector):
         data = p.evaluate("""s => {
           const e = document.querySelector(s);
           if (!e) return null;
@@ -1949,7 +1949,7 @@ class BrowserReview(unittest.TestCase):
         return {"has": bool(hits), "max": max(hits) if hits else 0.0,
                 "shadow": data["shadow"], "image": data["image"], "theme": theme}
 
-    def _alpha6_inject_pressed(self, p, selectors):
+    def _alpha7_inject_pressed(self, p, selectors):
         return p.evaluate("""sels => Object.fromEntries(sels.map(s => {
           const e = document.querySelector(s);
           if (!e) return [s, null];
@@ -1962,11 +1962,11 @@ class BrowserReview(unittest.TestCase):
           return [s, out];
         }))""", selectors)
 
-    def test_alpha6_glow_wells_mist_ink_icons_copy(self):
+    def test_alpha7_glow_wells_mist_ink_icons_copy(self):
         p = self.start(1440, 900)
-        self.assertEqual(p.inner_text("#versionBadge"), "0.1.3-alpha.6")
-        self.assertIn("0.1.3-alpha.6", p.title())
-        self.assertIn("vie-shell-0.1.3-alpha6-v1", (WEB / "sw.js").read_text(encoding="utf-8"))
+        self.assertEqual(p.inner_text("#versionBadge"), "0.1.3-alpha.7")
+        self.assertIn("0.1.3-alpha.7", p.title())
+        self.assertIn("vie-shell-0.1.3-alpha7-v1", (WEB / "sw.js").read_text(encoding="utf-8"))
 
         # 1) 14 枚步进器（28 个加减按钮）全部为 24x24 居中路径
         steppers = p.evaluate("""() => [...document.querySelectorAll('.vie-stepper')].map(w => ({
@@ -2039,13 +2039,13 @@ class BrowserReview(unittest.TestCase):
             for glow in ("blue", "green", "amber", "red"):
                 panel.locator(f'[data-glow="{glow}"]').click()
                 p.wait_for_timeout(30)
-                self.assertEqual(self._alpha6_glow_metrics(p, carriers[0])["theme"], GLOW_RGB[glow])
-                high = {sel: self._alpha6_glow_metrics(p, sel) for sel in carriers}
+                self.assertEqual(self._alpha7_glow_metrics(p, carriers[0])["theme"], GLOW_RGB[glow])
+                high = {sel: self._alpha7_glow_metrics(p, sel) for sel in carriers}
                 for _ in range(glow_steps):
                     panel.locator(f'[data-param="{glow_key}"] [data-dir="-1"]').click()
                 self.assertEqual(panel.locator(glow_val).inner_text(), glow_low)
                 p.wait_for_timeout(30)
-                low = {sel: self._alpha6_glow_metrics(p, sel) for sel in carriers}
+                low = {sel: self._alpha7_glow_metrics(p, sel) for sel in carriers}
                 for _ in range(glow_steps):
                     panel.locator(f'[data-param="{glow_key}"] [data-dir="1"]').click()
                 self.assertEqual(panel.locator(glow_val).inner_text(), glow_default)
@@ -2062,7 +2062,7 @@ class BrowserReview(unittest.TestCase):
             panel.locator('[data-texture="native"]').click()
             p.wait_for_timeout(40)
             for sel in carriers:
-                info = self._alpha6_glow_metrics(p, sel)
+                info = self._alpha7_glow_metrics(p, sel)
                 self.assertFalse(info["has"], (scheme, sel, info))
         panel.locator('[data-scheme="light"]').click()
         panel.locator('[data-texture="proglow"]').click()
@@ -2194,7 +2194,7 @@ class BrowserReview(unittest.TestCase):
         self.assertEqual(active_nav["stroke"], active_nav["color"], active_nav)
         self.assertFalse(self.errors, self.errors)
 
-    def test_alpha6_press_tiers_and_preview(self):
+    def test_alpha7_press_tiers_and_preview(self):
         p = self.start(1440, 900)
         p.locator("#openSettingsBtn").click()
         p.locator("[data-settings-tab=appearance]").click()
@@ -2220,7 +2220,7 @@ class BrowserReview(unittest.TestCase):
                 self.assertTrue(state["pressed"], (tier, state))
                 self.assertEqual(state["transition"], "0s", (tier, state))
                 self.assertLess(state["indicator"], 0.01, (scheme, tier, state))
-                pressed = self._alpha6_inject_pressed(p, carriers)
+                pressed = self._alpha7_inject_pressed(p, carriers)
                 self.assertEqual(state["shadow"], pressed["#runBtn"]["shadow"], (tier, state, pressed["#runBtn"]))
                 self.assertEqual(state["shadow"], pressed["#openSettingsBtn"]["shadow"], (tier, state, pressed["#openSettingsBtn"]))
                 for sel in carriers:
@@ -2288,7 +2288,7 @@ class BrowserReview(unittest.TestCase):
                 self.assertEqual(len(set(shadows[sel])), 3, (sel, shadows[sel]))
         self.assertFalse(self.errors, self.errors)
 
-    def test_alpha6_wheel_isolation_ready(self):
+    def test_alpha7_wheel_isolation_ready(self):
         p = self.start(1440, 900)
         self.assertEqual(p.locator(".vie-results-panel.vie-surface").evaluate("el=>getComputedStyle(el,'::before').animationName"), "none")
         p.locator("#openSettingsBtn").click()
@@ -3006,9 +3006,9 @@ class BrowserReview(unittest.TestCase):
 
     def test_alpha9_surgical_frontend_finish(self):
         p = self.start(1440, 900)
-        self.assertEqual(p.inner_text("#versionBadge"), "0.1.3-alpha.6")
-        self.assertIn("0.1.3-alpha.6", p.title())
-        self.assertIn("vie-shell-0.1.3-alpha6-v1", (WEB / "sw.js").read_text(encoding="utf-8"))
+        self.assertEqual(p.inner_text("#versionBadge"), "0.1.3-alpha.7")
+        self.assertIn("0.1.3-alpha.7", p.title())
+        self.assertIn("vie-shell-0.1.3-alpha7-v1", (WEB / "sw.js").read_text(encoding="utf-8"))
 
         def bare_checkboxes():
             return p.evaluate("""() => [...document.querySelectorAll('input[type=checkbox]')]
@@ -3288,7 +3288,7 @@ class BrowserReview(unittest.TestCase):
             self.assertFalse(fog, (sel, style))
         high = {}
         for sel in glow_carriers:
-            high[sel] = self._alpha6_glow_metrics(p, sel)
+            high[sel] = self._alpha7_glow_metrics(p, sel)
             self.assertTrue(high[sel]["has"], (sel, high[sel]))
             self.assertGreater(high[sel]["max"], 0.0, (sel, high[sel]))
         for _ in range(4):
@@ -3296,7 +3296,7 @@ class BrowserReview(unittest.TestCase):
         self.assertEqual(panel.locator("#valGlowStrengthDark").inner_text(), "10")
         p.wait_for_timeout(40)
         for sel in glow_carriers:
-            low = self._alpha6_glow_metrics(p, sel)
+            low = self._alpha7_glow_metrics(p, sel)
             self.assertTrue(low["has"], (sel, low))
             self.assertGreater(low["max"], 0.0, (sel, low))
             self.assertGreater(high[sel]["max"], low["max"], (sel, high[sel], low))
@@ -3305,7 +3305,7 @@ class BrowserReview(unittest.TestCase):
         panel.locator('[data-texture="native"]').click()
         p.wait_for_timeout(60)
         for sel in flat_carriers + glow_carriers:
-            self.assertFalse(self._alpha6_glow_metrics(p, sel)["has"], sel)
+            self.assertFalse(self._alpha7_glow_metrics(p, sel)["has"], sel)
         panel.locator('[data-texture="proglow"]').click()
         panel.locator('[data-scheme="light"]').click()
         panel.locator('[data-glow="blue"]').click()
@@ -3316,7 +3316,7 @@ class BrowserReview(unittest.TestCase):
           return {bg:c.backgroundColor,shadow:c.boxShadow,image:c.backgroundImage}; }""")
         self.assertEqual(parse_css_color(light_style["bg"]), (255, 255, 255))
         self.assertIn("0.88", light_style["bg"])
-        self.assertTrue(self._alpha6_glow_metrics(p, "#openSettingsBtn")["has"])
+        self.assertTrue(self._alpha7_glow_metrics(p, "#openSettingsBtn")["has"])
         self.assertFalse([e for e in css_rgba_entries(light_style["shadow"] + " | " + light_style["image"]) if e[:3] == sec])
         panel.locator('[data-bg-choice="mesh"]').click()
         p.wait_for_timeout(340)
@@ -3464,7 +3464,7 @@ class BrowserReview(unittest.TestCase):
         self.assertFalse(self.errors, self.errors)
 
 
-    def test_alpha6_quality_lock_unlocked_hides_icons(self):
+    def test_alpha7_quality_lock_unlocked_hides_icons(self):
         p = self.start(1280, 800)
         p.locator("#openSettingsBtn").click()
 
@@ -3501,7 +3501,7 @@ class BrowserReview(unittest.TestCase):
         self.assertIn("全部画质可用", p.inner_text("#qualityLockHint"))
         self.assertFalse(self.errors, self.errors)
 
-    def test_alpha6_log_order_mixed_sources(self):
+    def test_alpha7_log_order_mixed_sources(self):
         p = self.start(1280, 800)
         result = p.evaluate("""async () => {
           const m = await import('/modules/state.js');
@@ -3526,7 +3526,7 @@ class BrowserReview(unittest.TestCase):
         self.assertTrue(all(isinstance(row["ts_ms"], int) and len(row["ts"]) == 8 for row in result["locals"]))
         self.assertFalse(self.errors, self.errors)
 
-    def test_alpha6_preserve_stop_reconfig_reuse_flow(self):
+    def test_alpha7_preserve_stop_reconfig_reuse_flow(self):
         p = self.start(1280, 800)
         old_id, new_id = "b" * 12, "c" * 12
         state = {"old": "running", "new_polls": 0}

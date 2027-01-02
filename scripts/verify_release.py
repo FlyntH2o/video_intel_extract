@@ -6,6 +6,7 @@ import argparse
 import ast
 import hashlib
 import hmac
+import json
 import os
 import py_compile
 import re
@@ -13,12 +14,20 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
+import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 ANCHOR_ENV = "HATLDW_VERIFY_ANCHOR"
 ANCHOR_MARKER = ROOT / "scripts" / ".anchor-required"
 WEB = ROOT / "src" / "hatldw" / "web"
+_DOM_ASSIGN = r"(?:[+\-*/%&|^]|<<|>>>?|\*\*|&&|\|\||\?\?)?=(?!=)"
+DOM_SINK_RE = re.compile(
+    r"\.(?:innerHTML|outerHTML)\s*" + _DOM_ASSIGN
+    + r"|\[\s*(['\"])(?:innerHTML|outerHTML)\1\s*\]\s*" + _DOM_ASSIGN
+    + r"|insertAdjacentHTML\s*\(|document\.write\s*\("
+)
 
 
 def anchor_requirement(env: dict[str, str], require_flag: bool, marker: Path) -> tuple[Path | None, bool]:
@@ -84,7 +93,6 @@ def fake_data_ranges(path: Path, text: str) -> set[int]:
 
 
 def run_privacy_scan(files: list[Path]) -> None:
-    dom_re = re.compile(r"\.(?:innerHTML|outerHTML)\s*=|insertAdjacentHTML\s*\(|document\.write\s*\(")
     email_re = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
     key_re = re.compile(r"(?:sk-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{35}|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)")
     cookie_re = re.compile(r"document\.cookie\b|(?:SESSDATA|bili_jct|DedeUserID|__Host-vie)=[A-Za-z0-9%._-]{8,}|Cookie\s*:\s*[A-Za-z0-9_%.-]{12,}")
@@ -106,7 +114,7 @@ def run_privacy_scan(files: list[Path]) -> None:
             if lineno in skipped:
                 continue
             categories: list[str] = []
-            if dom_re.search(line): categories.append("dom-sink")
+            if DOM_SINK_RE.search(line): categories.append("dom-sink")
             if email_re.search(line): categories.append("email")
             if key_re.search(line): categories.append("key")
             if cookie_re.search(line): categories.append("cookie")
@@ -158,7 +166,8 @@ def run_ast_import_boundaries(files: list[Path]) -> None:
         imported[path.relative_to(ROOT).as_posix()] = mods
     forbidden = {"hatldw.server", "hatldw.mcp_server"}
     violations = []
-    for name in ("src/hatldw/paths.py", "src/hatldw/api_pool.py", "src/hatldw/runtime.py"):
+    for name in ("src/hatldw/paths.py", "src/hatldw/api_pool.py", "src/hatldw/runtime.py",
+                 "src/hatldw/hardware_profile.py", "src/hatldw/ocr_worker.py"):
         overlap = imported.get(name, set()) & forbidden
         if overlap:
             violations.append((name, sorted(overlap)))
@@ -285,32 +294,103 @@ def run_optional_dependency_cruiser() -> None:
     say("TOOL dependency-cruiser=OK")
 
 
+UNITTEST_MODULES = ["tests.test_layout_and_paths", "tests.test_hardware_and_ocr_worker", "tests.test_mcp",
+                    "tests.test_asr_router", "tests.test_preview", "tests.test_alpha6_pipeline"]
+UNITTEST_MODULE_TIMEOUT_SEC = 600
+
+
+def assert_workspace_import_ownership() -> None:
+    """确认当前解释器导入的 hatldw 位于本工作区，防止测试/检查串到现役环境。"""
+    import hatldw
+
+    raw = getattr(hatldw, "__file__", None)
+    expected = (ROOT / "src" / "hatldw").resolve()
+    actual = Path(raw).resolve() if raw else None
+    if actual is None or not actual.is_relative_to(expected):
+        fail(f"ENV_OWNERSHIP_MISMATCH actual={actual} expected_under={expected}")
+    say(f"ENV_OWNERSHIP hatldw={actual}")
+
+
+class _StrictTestResult(unittest.TextTestResult):
+    def payload(self, module: str) -> dict:
+        return {
+            "module": module,
+            "testsRun": self.testsRun,
+            "skipped": len(self.skipped),
+            "expectedFailures": len(self.expectedFailures),
+            "unexpectedSuccesses": len(self.unexpectedSuccesses),
+            "failures": len(self.failures),
+            "errors": len(self.errors),
+            "wasSuccessful": self.wasSuccessful(),
+        }
+
+
+def _run_unittest_module_inline(module: str) -> int:
+    """由总检脚本自身在子进程中执行单个测试模块；结果行供父进程强制验收。"""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    suite = unittest.defaultTestLoader.loadTestsFromName(module)
+    runner = unittest.TextTestRunner(stream=sys.stdout, verbosity=2, resultclass=_StrictTestResult)
+    result = runner.run(suite)
+    payload = result.payload(module)
+    print("VERIFY_UNITTEST_RESULT " + json.dumps(payload, ensure_ascii=False), flush=True)
+    passed = (payload["testsRun"] > 0 and payload["skipped"] == 0 and payload["expectedFailures"] == 0
+              and payload["unexpectedSuccesses"] == 0 and payload["failures"] == 0
+              and payload["errors"] == 0 and payload["wasSuccessful"] is True)
+    return 0 if passed else 1
+
+
 def run_tests(with_browser: bool) -> None:
-    modules = ["tests.test_layout_and_paths", "tests.test_mcp", "tests.test_asr_router", "tests.test_preview",
-               "tests.test_alpha6_pipeline"]
+    modules = list(UNITTEST_MODULES)
     if with_browser:
         modules.append("tests.test_browser")
     env = os.environ.copy()
     env["PYTHONUTF8"] = "1"
-    proc = subprocess.run([sys.executable, "-m", "unittest", "-v", *modules], cwd=ROOT, env=env,
-                          capture_output=True, text=True, encoding="utf-8", errors="replace")
-    output = (proc.stdout or "") + (proc.stderr or "")
-    match = re.search(r"Ran (\d+) tests? in ([0-9.]+)s", output)
-    ran = match.group(1) if match else "?"
-    seconds = match.group(2) if match else "?"
-    if proc.returncode != 0:
-        tail = "\n".join(output.splitlines()[-120:])
-        say(f"UNITTEST_FAIL output_tail:\n{tail}")
-        fail("offline unit/browser tests failed")
+    total = 0
+    for module in modules:
+        started = time.perf_counter()
+        cmd = [sys.executable, str(Path(__file__).resolve()), "--_run-test-module", module, "--port", "0"]
+        try:
+            proc = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True, encoding="utf-8",
+                                  errors="replace", timeout=UNITTEST_MODULE_TIMEOUT_SEC)
+        except subprocess.TimeoutExpired:
+            fail(f"unittest module timed out after {UNITTEST_MODULE_TIMEOUT_SEC}s: {module}")
+        output = (proc.stdout or "") + (proc.stderr or "")
+        payload = None
+        prefix = "VERIFY_UNITTEST_RESULT "
+        for line in reversed(output.splitlines()):
+            if line.startswith(prefix):
+                try:
+                    payload = json.loads(line[len(prefix):])
+                except json.JSONDecodeError:
+                    payload = None
+                break
+        strict_ok = bool(payload and payload.get("module") == module and payload.get("testsRun", 0) > 0
+                         and payload.get("skipped") == 0 and payload.get("expectedFailures") == 0
+                         and payload.get("unexpectedSuccesses") == 0 and payload.get("failures") == 0
+                         and payload.get("errors") == 0 and payload.get("wasSuccessful") is True)
+        if proc.returncode != 0 or not strict_ok:
+            tail = "\n".join(output.splitlines()[-160:])
+            say(f"UNITTEST_FAIL module={module} result={payload} output_tail:\n{tail}")
+            fail(f"offline unit/browser tests failed for module {module}")
+        total += int(payload["testsRun"])
+        say(f"UNITTEST_MODULE_OK module={module} tests={payload['testsRun']} skipped=0 expectedFailures=0 "
+            f"seconds={time.perf_counter() - started:.2f}")
     mode = "once-with-full-browser" if with_browser else "offline"
-    say(f"UNITTEST_OK mode={mode} tests={ran} seconds={seconds}")
+    say(f"UNITTEST_OK mode={mode} modules={len(modules)} tests={total}")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="HaTLDW release verifier")
     parser.add_argument("--with-browser", action="store_true", help="run the complete browser suite once")
     parser.add_argument("--require-anchor", action="store_true", help="fail closed when the external anchor is missing")
+    parser.add_argument("--_run-test-module", dest="run_test_module", help=argparse.SUPPRESS)
+    parser.add_argument("--port", type=int, default=None, help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.run_test_module:
+        if args.port != 0:
+            fail("internal unittest runner requires --port 0")
+        raise SystemExit(_run_unittest_module_inline(args.run_test_module))
     own_hash = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
     say(f"VERIFY_SELF_SHA256={own_hash}")
     anchor_path, anchor_required = anchor_requirement(os.environ, args.require_anchor, ANCHOR_MARKER)
@@ -320,6 +400,7 @@ def main() -> None:
     say(anchor_line)
     if anchor_code:
         raise SystemExit(anchor_code)
+    assert_workspace_import_ownership()
     files = tracked_and_new_files()
     run_python_compile(files)
     run_node_check(files)

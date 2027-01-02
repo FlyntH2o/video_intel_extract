@@ -10,19 +10,27 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
+import shutil
+import subprocess
 import threading
 import time
 import uuid
 from pathlib import Path
 from typing import Any, Callable
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlparse
-from urllib.request import Request, urlopen
+from urllib.parse import quote, urlparse, urlunparse
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener, urlopen
 from email.utils import parsedate_to_datetime
 from math import ceil
 
 ProgressCallback = Callable[[dict[str, Any]], None]
+log = logging.getLogger("hatldw.api_pool")
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+_LOCAL_SERVICE_CACHE: dict[tuple[str, str], tuple[str, float]] = {}
+_LOCAL_SERVICE_CACHE_LOCK = threading.Lock()
+_LOCAL_SERVICE_CACHE_TTL = 10.0
 
 FREE_API_PRESETS: list[dict[str, Any]] = [
     {
@@ -581,7 +589,7 @@ def sanitize_pool_for_api(cfg: dict[str, Any], cooldown_map: dict[str, float] | 
                 "thinking_mode": n.get("thinking_mode", "off"),
                 "enabled": bool(n.get("enabled", False)),
                 "priority": int(n.get("priority", 50)),
-                "has_key": bool(raw_key),
+                "has_key": bool(raw_key) or str(n.get("provider") or "").strip().lower() in ("local", "ollama"),
                 "masked_key": mask_api_key(raw_key),
                 "cooldown_sec": cooldown_left,
                 "protocol": n.get("protocol", "openai"),
@@ -621,6 +629,172 @@ def sanitize_pool_for_api(cfg: dict[str, Any], cooldown_map: dict[str, float] | 
         ),
         "presets": FREE_API_PRESETS,
     }
+
+
+def is_loopback_url(url: str) -> bool:
+    try:
+        parsed = urlparse(str(url or "").strip())
+        return parsed.scheme in ("http", "https") and (parsed.hostname or "").lower() in _LOOPBACK_HOSTS
+    except ValueError:
+        return False
+
+
+def local_service_root(base_url: str) -> str:
+    parsed = urlparse(str(base_url or "").strip())
+    if not parsed.scheme or not parsed.netloc:
+        return ""
+    path = parsed.path.rstrip("/")
+    if path.endswith("/chat/completions"):
+        path = path[: -len("/chat/completions")]
+    if path.endswith("/v1"):
+        path = path[:-3]
+    elif "/v1/" in path:
+        path = path.split("/v1/", 1)[0]
+    return urlunparse((parsed.scheme, parsed.netloc, path.rstrip("/"), "", "", ""))
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def local_http_json(url: str, method: str = "GET", payload: dict[str, Any] | None = None,
+                    api_key: str = "", timeout: float = 5.0) -> tuple[int, Any]:
+    """回环地址专用 JSON 请求：强制绕过系统代理、不跟随重定向，密钥不进入普通头。"""
+    if not is_loopback_url(url):
+        raise ValueError("仅允许本地回环地址")
+    headers = {"Accept": "application/json"}
+    body = None
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = Request(url, data=body, headers=headers, method=method)
+    if api_key:
+        req.add_unredirected_header("Authorization", f"Bearer {api_key}")
+    opener = build_opener(ProxyHandler({}), _NoRedirect())
+    try:
+        with opener.open(req, timeout=max(0.1, float(timeout))) as resp:
+            raw = resp.read(4 * 1024 * 1024).decode("utf-8", errors="replace")
+            try:
+                data = json.loads(raw) if raw.strip() else None
+            except json.JSONDecodeError:
+                # Ollama /api/generate 默认可能按 NDJSON 流式返回；取最后一条 JSON。
+                rows: list[Any] = []
+                try:
+                    for line in raw.splitlines():
+                        if line.strip():
+                            rows.append(json.loads(line))
+                except json.JSONDecodeError:
+                    return int(getattr(resp, "status", 0) or 0), None
+                data = rows[-1] if rows else None
+            return int(getattr(resp, "status", 200) or 200), data
+    except HTTPError as exc:
+        try:
+            exc.read(1024)
+            exc.close()
+        except Exception:
+            pass
+        return int(exc.code or 0), None
+    except (URLError, TimeoutError, OSError, ValueError):
+        return 0, None
+
+
+def normalize_ollama_model_name(name: str) -> str:
+    text = str(name or "").strip().lower()
+    for prefix in ("registry.ollama.ai/", "library/"):
+        if text.startswith(prefix):
+            text = text[len(prefix):]
+    if "/library/" in text:
+        text = text.replace("/library/", "/", 1)
+    tail = text.rsplit("/", 1)[-1]
+    if ":" not in tail:
+        text += ":latest"
+    return text
+
+
+def _ollama_ps_names(data: Any) -> list[str] | None:
+    if not isinstance(data, dict) or not isinstance(data.get("models"), list):
+        return None
+    names: list[str] = []
+    for item in data["models"]:
+        if not isinstance(item, dict):
+            return None
+        name = item.get("name") or item.get("model")
+        if not isinstance(name, str) or not name.strip():
+            return None
+        names.append(name.strip())
+    return names
+
+
+def _lmstudio_models(data: Any) -> list[dict[str, Any]] | None:
+    if not isinstance(data, dict) or not isinstance(data.get("models"), list):
+        return None
+    models: list[dict[str, Any]] = []
+    for item in data["models"]:
+        if not isinstance(item, dict):
+            return None
+        instances = item.get("loaded_instances")
+        if not isinstance(instances, list):
+            return None
+        ids: list[str] = []
+        for instance in instances:
+            if not isinstance(instance, dict) or not isinstance(instance.get("id"), str):
+                return None
+            ids.append(instance["id"])
+        key = str(item.get("key") or item.get("id") or item.get("model") or "")
+        models.append({"key": key, "instance_ids": ids})
+    return models
+
+
+def local_service_snapshot(base_url: str, api_key: str = "", timeout: float = 1.5) -> dict[str, Any]:
+    """识别回环服务并返回已加载模型快照；响应结构不符一律判为 unknown。"""
+    root = local_service_root(base_url)
+    base = {"ok": False, "kind": "unknown", "root": root, "loaded": [], "models": [], "instance_ids": []}
+    if not root or not is_loopback_url(base_url):
+        base["kind"] = "remote"
+        return base
+    _, data = local_http_json(root + "/api/ps", api_key=api_key, timeout=timeout)
+    names = _ollama_ps_names(data)
+    if names is not None:
+        return {**base, "ok": True, "kind": "ollama",
+                "loaded": sorted({normalize_ollama_model_name(name) for name in names})}
+    _, data = local_http_json(root + "/api/v1/models", api_key=api_key, timeout=timeout)
+    models = _lmstudio_models(data)
+    if models is not None:
+        instance_ids = sorted({iid for model in models for iid in model["instance_ids"]})
+        return {**base, "ok": True, "kind": "lm_studio", "models": models, "instance_ids": instance_ids}
+    return base
+
+
+def local_service_kind(base_url: str, api_key: str = "", *, use_cache: bool = True, timeout: float = 1.0) -> str:
+    if not is_loopback_url(base_url):
+        return "remote"
+    root = local_service_root(base_url)
+    key = (root, api_key or "")
+    now = time.time()
+    if use_cache:
+        with _LOCAL_SERVICE_CACHE_LOCK:
+            cached = _LOCAL_SERVICE_CACHE.get(key)
+            if cached and now - cached[1] < _LOCAL_SERVICE_CACHE_TTL:
+                return cached[0]
+    kind = str(local_service_snapshot(base_url, api_key=api_key, timeout=timeout).get("kind") or "unknown")
+    with _LOCAL_SERVICE_CACHE_LOCK:
+        _LOCAL_SERVICE_CACHE[key] = (kind, now)
+    return kind
+
+
+def ollama_version_diagnostic() -> str:
+    exe = shutil.which("ollama")
+    if not exe:
+        return ""
+    try:
+        proc = subprocess.run([exe, "--version"], capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", timeout=3, check=False,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        text = (proc.stdout or proc.stderr or "").strip().splitlines()
+        return _sanitize_error_text(text[0] if text else "")[:120]
+    except (OSError, subprocess.SubprocessError):
+        return ""
 
 
 def build_thinking_extra_body(provider: str, mode: str) -> dict[str, Any] | None:
@@ -757,7 +931,9 @@ class ApiPoolClient:
             secret_headers["Authorization"] = f"Bearer {api_key}"
         for name, value in secret_headers.items():
             req.add_unredirected_header(name, value)
-        with urlopen(req, timeout=timeout) as resp:
+        opener = build_opener(ProxyHandler({})) if is_loopback_url(url) else None
+        open_call = opener.open if opener is not None else urlopen
+        with open_call(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="ignore")
             return json.loads(raw) if raw.strip() else {}
 
@@ -842,11 +1018,15 @@ class ApiPoolClient:
             raise RuntimeError("节点缺少 base_url")
         endpoint = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
         api_key = str(node.get("api_key") or "").strip()
-        if not api_key and node.get("provider") != "local":
+        if not api_key and str(node.get("provider") or "").strip().lower() not in ("local", "ollama"):
             raise RuntimeError("节点未配置 API Key")
+        local = is_loopback_url(base_url)
+        effective_timeout = max(float(timeout), 120.0) if local else float(timeout)
+        provider = str(node.get("provider") or "").strip().lower()
+        is_ollama = provider == "ollama" or (local and local_service_kind(base_url, api_key, timeout=1.0) == "ollama")
 
         if _is_google_native_node(node):
-            return self._call_google_native(node, messages, thinking_mode, temperature, max_tokens, timeout)
+            return self._call_google_native(node, messages, thinking_mode, temperature, max_tokens, effective_timeout)
 
         payload: dict[str, Any] = {
             "model": node.get("model") or "",
@@ -862,19 +1042,26 @@ class ApiPoolClient:
         extra = None if skip_extra else build_thinking_extra_body(node.get("provider", ""), thinking_mode)
         if extra:
             payload.update(extra)
+        thinking_fields: set[str] = set(extra or {})
+        if is_ollama and thinking_mode == "off" and not skip_extra:
+            payload["reasoning_effort"] = "none"
+            thinking_fields.add("reasoning_effort")
+            log.info("本地视觉节点 %s 关闭思考：发送 reasoning_effort=none", node.get("name") or node_id)
 
         try:
-            data = self._http_post_json(endpoint, api_key, payload, timeout=timeout)
+            data = self._http_post_json(endpoint, api_key, payload, timeout=effective_timeout)
         except HTTPError as exc:
             _read_http_error(exc, (api_key,))
             exc.close()
-            if exc.code in (400, 422) and extra:
+            if exc.code in (400, 422) and thinking_fields:
                 # 自动剥离不被支持的思考模式参数并记住该节点
                 with self._lock:
                     self._no_extra_body.add(node_id)
-                clean_payload = {k: v for k, v in payload.items() if k not in extra}
+                log.warning("节点 %s 不支持思考控制字段 %s（HTTP %s），已剥离并重试",
+                            node.get("name") or node_id, sorted(thinking_fields), exc.code)
+                clean_payload = {k: v for k, v in payload.items() if k not in thinking_fields}
                 try:
-                    data = self._http_post_json(endpoint, api_key, clean_payload, timeout=timeout)
+                    data = self._http_post_json(endpoint, api_key, clean_payload, timeout=effective_timeout)
                 except HTTPError as retry_exc:
                     _read_http_error(retry_exc, (api_key,))
                     retry_exc.close()
@@ -887,25 +1074,31 @@ class ApiPoolClient:
             raise RuntimeError("接口未返回有效 choices")
         msg = choices[0].get("message") or {}
         content = msg.get("content")
+        if is_ollama and msg.get("reasoning_content") or is_ollama and msg.get("reasoning"):
+            log.warning("本地 Ollama 节点 %s 在关闭思考后仍返回思考内容，已忽略思考字段", node.get("name") or node_id)
         return str(content or "").strip()
 
-    def available_nodes(self, capability: str = "text") -> list[dict[str, Any]]:
+    def available_nodes(self, capability: str = "text", allow_local: bool = True) -> list[dict[str, Any]]:
         cfg = self.get_config()
         cands = [
             n
             for n in cfg.get("nodes", [])
             if n.get("enabled")
             and capability in (n.get("capabilities") or ["text"])
-            and (n.get("api_key") or n.get("provider") == "local")
+            and (n.get("api_key") or str(n.get("provider") or "").strip().lower() in ("local", "ollama"))
             and n.get("base_url")
             and n.get("model")
+            and (allow_local or not (
+                str(n.get("provider") or "").strip().lower() == "local"
+                and is_loopback_url(str(n.get("base_url") or ""))
+            ))
         ]
         cands.sort(key=lambda x: int(x.get("priority", 50)))
         return cands
 
-    def next_available_wait_sec(self, capability: str = "vision") -> int | None:
+    def next_available_wait_sec(self, capability: str = "vision", allow_local: bool = True) -> int | None:
         """无配置返回 None，至少一个就绪返回 0；否则取最早解封时刻。"""
-        nodes = self.available_nodes(capability)
+        nodes = self.available_nodes(capability, allow_local=allow_local)
         if not nodes:
             return None
         with self._lock:
@@ -932,10 +1125,12 @@ class ApiPoolClient:
         max_429_retries: int = 0,
         cancel_event: Any = None,
         log_fn: Callable[[str], None] | None = None,
+        allow_local: bool = True,
+        on_node_attempt: Callable[[dict[str, Any]], None] | None = None,
     ) -> tuple[str | None, str]:
         """按优先级轮换调用免费 API 池；支持节流间隔与 429 短退避重试，全部失败不阻断主流程。"""
         cfg = self.get_config()
-        cands = self.available_nodes(capability=capability)
+        cands = self.available_nodes(capability=capability, allow_local=allow_local)
         if not cands:
             return None, f"未启用具备 {capability} 能力的可用 API 节点"
 
@@ -969,6 +1164,11 @@ class ApiPoolClient:
                     errors.append("节点冷却中")
                     break
                 try:
+                    if on_node_attempt is not None:
+                        try:
+                            on_node_attempt(node)
+                        except Exception as hook_exc:
+                            log.warning("视觉节点调用前回调失败：%s", type(hook_exc).__name__)
                     content = self._call_single_node(
                         node,
                         messages,
